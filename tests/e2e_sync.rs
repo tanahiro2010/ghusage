@@ -2929,7 +2929,11 @@ async fn repository_details_are_looked_up_concurrently() {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), group.len(), "{owner}: {lookups:?}");
-        assert_eq!(group.len(), N as usize, "{owner}: {lookups:?}");
+        assert_eq!(
+            u64::try_from(group.len()).unwrap(),
+            N,
+            "{owner}: {lookups:?}"
+        );
         // All lookups start before the first one is answered; one after
         // another they would be at least `delay` apart.
         let first = group.iter().map(|(_, t)| *t).min().unwrap();
