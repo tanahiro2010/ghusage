@@ -1,12 +1,6 @@
 //! The UI reading a real on-disk cache through an offline session.
 
-#[expect(
-    dead_code,
-    reason = "Shared fixtures are compiled separately for each integration test target, and this target uses only a subset."
-)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_app::paths;
 use ghusage_app::session::{Session, SessionConfig};
 use ghusage_app::sync::{META_VIEWER_ID, META_VIEWER_LOGIN};

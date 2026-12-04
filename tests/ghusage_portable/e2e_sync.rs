@@ -5,10 +5,8 @@
 //! The fixture is described in `support::World::base`. Expected numbers
 //! below are derived by hand from that description.
 
-mod support;
-
+use crate::support::*;
 use serde_json::{Value, json};
-use support::*;
 use wiremock::matchers::{
     body_partial_json, body_string_contains, method, path, query_param, query_param_contains,
     query_param_is_missing,

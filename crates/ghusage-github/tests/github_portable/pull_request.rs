@@ -1,8 +1,6 @@
 //! Pull request fetching and normalization, issues and repositories.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_core::coverage::CoverageStatus;
 use ghusage_core::model::{
     ActorKind, CheckOutcome, Collection, EventId, EventType, PrState, ReviewState, Source,

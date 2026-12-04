@@ -6,12 +6,10 @@
 //! description and the metric definitions in `docs/reference/metrics.md`,
 //! not from the implementation.
 
-mod support;
-
 use std::collections::BTreeMap;
 
+use crate::support::*;
 use serde_json::{Value, json};
-use support::*;
 use wiremock::matchers::{method, path, query_param, query_param_contains};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

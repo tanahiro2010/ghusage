@@ -1,13 +1,7 @@
 //! Dashboard, detail screens (day, repository, issue) and the navigation
 //! between them.
 
-#[expect(
-    dead_code,
-    reason = "Shared fixtures are compiled separately for each integration test target, and this target uses only a subset."
-)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_app::report;
 use ghusage_core::metrics::{Dataset, ReviewDirection};
 use ghusage_core::model::{EventMeta, EventType, Issue};
@@ -315,7 +309,7 @@ fn changing_the_time_range_leaves_a_day_detail() {
     app.handle_key(key('t'));
     assert_eq!(app.screen, Screen::Daily);
     // Repository details survive a new range; their numbers follow it.
-    let mut app = common::app();
+    let mut app = crate::common::app();
     press(&mut app, "4");
     enter(&mut app);
     assert_eq!(app.screen, Screen::RepoDetail);
