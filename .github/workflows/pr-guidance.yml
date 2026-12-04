@@ -30,7 +30,7 @@ jobs:
           sparse-checkout: .github/scripts/pr-guidance.cjs
           sparse-checkout-cone-mode: false
       - name: Update guidance comment
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           script: |
             const { runGuidance } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-guidance.cjs`);

@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/perf-bench.cjs
           sparse-checkout-cone-mode: false
-      - uses: actions/github-script@v8
+      - uses: actions/github-script@v9
         with:
           script: |
             const { offer } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/perf-bench.cjs`);
@@ -70,7 +70,7 @@ jobs:
           sparse-checkout: .github/scripts/perf-bench.cjs
           sparse-checkout-cone-mode: false
       - id: gate
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           script: |
             const { gate } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/perf-bench.cjs`);
@@ -172,12 +172,12 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/perf-bench.cjs
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         if: needs.bench.result == 'success'
         with:
           name: perf-bench-report
           path: ${{ runner.temp }}/report
-      - uses: actions/github-script@v8
+      - uses: actions/github-script@v9
         env:
           NUMBER: ${{ needs.gate.outputs.number }}
           HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
