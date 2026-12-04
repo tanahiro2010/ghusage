@@ -2802,3 +2802,158 @@ async fn reported_items(env: &Env) -> Value {
     o.expect_code(0);
     o.json()["metrics"].clone()
 }
+
+/// Records when each `RepositoryDetail` query arrives, by `owner/name`, and
+/// answers it after `delay` with that repository's fixture.
+struct RepositoryLookups {
+    repos: std::collections::HashMap<String, Value>,
+    at: std::sync::Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>,
+    delay: std::time::Duration,
+}
+
+impl wiremock::Respond for RepositoryLookups {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let vars = &body["variables"];
+        let full = format!(
+            "{}/{}",
+            vars["owner"].as_str().unwrap(),
+            vars["name"].as_str().unwrap()
+        );
+        self.at
+            .lock()
+            .unwrap()
+            .push((full.clone(), std::time::Instant::now()));
+        let repo = self.repos.get(&full).cloned().unwrap_or(Value::Null);
+        ResponseTemplate::new(200)
+            .set_body_json(json!({ "data": { "repository": repo } }))
+            .set_delay(self.delay)
+    }
+}
+
+/// A repository I am not known to be related to, as fixture.
+fn outside_repo(id: &str, owner: &str, name: &str) -> RepoFixture {
+    let rest = rest_repo(id, owner, "User", name, false);
+    RepoFixture {
+        owner: owner.into(),
+        name: name.into(),
+        gql: gql_repo(id, user(owner), name, "PUBLIC", "READ"),
+        listed: listed_repo(&rest, "pull", "2024-03-09T00:00:00Z"),
+        default_branch: vec![],
+        rest,
+    }
+}
+
+/// My merged pull request `owner/name#number`, a copy of [`pr_b`] with its
+/// own ids and head commit `sha(head)`.
+fn pr_in(owner: &str, name: &str, number: u64, head: u64) -> PrFixture {
+    let base = pr_b();
+    let full = format!("{owner}/{name}");
+    let text = base
+        .gql
+        .to_string()
+        .replace("me/dotfiles/pull/3", &format!("{full}/pull/{number}"))
+        .replace("me/dotfiles", &full)
+        .replace(&sha(21), &sha(head))
+        .replace("\"PR_B\"", &format!("\"PR_{name}\""))
+        .replace("\"ME_B\"", &format!("\"ME_{name}\""))
+        .replace("\"CE_B\"", &format!("\"CE_{name}\""));
+    let mut gql: Value = serde_json::from_str(&text).unwrap();
+    gql["number"] = json!(number);
+    PrFixture {
+        owner: owner.into(),
+        name: name.into(),
+        number,
+        node_id: format!("PR_{name}"),
+        gql,
+        ..base
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repository_details_are_looked_up_concurrently() {
+    const N: u64 = 4;
+    let delay = std::time::Duration::from_millis(800);
+    let mut world = World::base();
+    let mine = Some((ME, ME_ID, "User"));
+    // N repositories outside my repository list where I opened a pull
+    // request, and N others where search finds one commit of mine each.
+    // The repository of each must be looked up.
+    for i in 0..N {
+        let name = format!("tool{i}");
+        world
+            .repos
+            .push(outside_repo(&format!("R_tool{i}"), "upstream", &name));
+        world.prs.push(pr_in("upstream", &name, 100 + i, 500 + i));
+        let other = outside_repo(&format!("R_patched{i}"), "someone", &format!("patched{i}"));
+        world.commits.push(search_commit(
+            &other.rest,
+            &sha(600 + i),
+            mine,
+            "2024-03-07T12:00:00Z",
+            1,
+        ));
+        world.repos.push(other);
+    }
+    let server = serve(&world).await;
+    mount_base_repo_list(&server).await;
+    let at = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query RepositoryDetail"))
+        .respond_with(RepositoryLookups {
+            repos: world
+                .repos
+                .iter()
+                .map(|r| (format!("{}/{}", r.owner, r.name), r.gql.clone()))
+                .collect(),
+            at: std::sync::Arc::clone(&at),
+            delay,
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["status"], "complete");
+    let lookups = at.lock().unwrap().clone();
+    for owner in ["upstream", "someone"] {
+        let group: Vec<_> = lookups
+            .iter()
+            .filter(|(full, _)| full.starts_with(&format!("{owner}/")))
+            .collect();
+        // Each repository once.
+        let mut names: Vec<&str> = group.iter().map(|(full, _)| full.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), group.len(), "{owner}: {lookups:?}");
+        assert_eq!(group.len(), N as usize, "{owner}: {lookups:?}");
+        // All lookups start before the first one is answered; one after
+        // another they would be at least `delay` apart.
+        let first = group.iter().map(|(_, t)| *t).min().unwrap();
+        let last = group.iter().map(|(_, t)| *t).max().unwrap();
+        assert!(
+            last - first < delay / 2,
+            "{owner}: lookups did not overlap: {:?}",
+            last - first
+        );
+    }
+
+    let o = env.offline_json(&["overview"]).await.json();
+    // The base 6, sha 500..503 of the pull requests and sha 600..603 found
+    // by search.
+    assert_eq!(o["metrics"]["commits"], 6 + 2 * N);
+    assert_eq!(coverage_status(&o, "commits"), "complete");
+    let names = repository_names(&o);
+    for i in 0..N {
+        assert!(names.contains(&format!("upstream/tool{i}")), "{names:?}");
+        assert!(names.contains(&format!("someone/patched{i}")), "{names:?}");
+    }
+    // Syncing the same data again changes nothing.
+    env.sync(&["--full"]).await.expect_code(0).assert_clean();
+    let again = env.offline_json(&["overview"]).await.json();
+    assert_eq!(again["metrics"], o["metrics"]);
+    assert_eq!(repository_names(&again), names);
+}
