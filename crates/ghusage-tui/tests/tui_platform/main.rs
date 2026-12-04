@@ -11,4 +11,3 @@ mod common;
 mod background_sync;
 mod cache_session;
 mod run_errors;
-mod worker;

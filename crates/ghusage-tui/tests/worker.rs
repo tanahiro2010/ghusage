@@ -2,11 +2,17 @@
 //! they are computed, and results made stale by a reload or a newer request
 //! are thrown away.
 
+#[expect(
+    dead_code,
+    reason = "Shared fixtures are compiled separately for each integration test target, and this target uses only a subset."
+)]
+mod common;
+
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::common::*;
+use common::*;
 use ghusage_core::metrics::Dataset;
 use ghusage_core::time::Period;
 use ghusage_tui::app::{Screen, TimeRange};

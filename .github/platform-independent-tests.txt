@@ -22,9 +22,10 @@
 # package are modules of a few targets: `<name>_portable/main.rs` is listed
 # here and `<name>_platform/main.rs` is not. Add a new test file as a module
 # of the target that matches what it checks. A test that changes
-# process-wide state (such as the panic hook) or asserts tight timings keeps
-# its own target, so tests of other files running in the same process
-# cannot disturb it.
+# process-wide state or asserts tight timings keeps its own target, so tests
+# of other files running in the same process cannot disturb it: `terminal`
+# (the panic hook), `performance` (100k-event latency), `worker` (each key
+# handled within 50 ms) and `search_rate_limit` (request spacing).
 #
 # Format:
 #   <package> <test target>              the target is platform-independent
