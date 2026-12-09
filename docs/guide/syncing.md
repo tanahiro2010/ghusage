@@ -18,6 +18,14 @@ Each pull request and issue is written in its own transaction, so an
 interrupted sync keeps everything written so far and the next run continues
 with what is missing.
 
+Pull requests are fetched up to five per GraphQL query, as long as enough
+queries remain to run `--jobs` of them at once. Further pages of a pull
+request's commits, reviews, comments and timeline, and its head commit's
+checks when they come from REST, are fetched per pull request. If GitHub's
+answer to such a query cannot be attributed to single pull requests (for
+example the request fails), those pull requests are fetched again one by
+one.
+
 ### How commits are found
 
 GitHub's commit search index can silently miss commits, even in repositories
@@ -62,11 +70,19 @@ lines each of your commits added and deleted.
 - **Commits inside pull requests** and each **pull request's diff** come
   with the pull request query of every sync. They cost no extra requests.
 - **Other commits** (found only on default branches) need
-  `ghusage sync --diff-stats`. After the normal sync, it looks for your
+  `ghusage sync --diff-stats`. The first sync of an account (syncs that
+  failed, or in which one data kind failed as a whole, do not count), and
+  every sync in CI (when `CI` is set, as GitHub Actions does), fetch them without the
+  flag; this includes the sync a report runs on its own. `--no-diff-stats`
+  turns that off. Fetched this way, a failure only prints a warning and the
+  sync or report still succeeds. Syncs of the [terminal UI](./tui.md) do
+  not fetch line counts this way; a report with `--no-cache` starts from an
+  empty cache every time, so each such report is a first sync and fetches
+  them. After the normal sync, it looks for your
   non-merge commits in the period (by committer or author date) whose line
   counts are not in the cache yet, and fetches them through GraphQL, 100
   commits per query, with several queries in parallel (up to
-  `--concurrency`). Commits whose changes are
+  `--jobs`). Commits whose changes are
   [counted through other commits](../reference/metrics.md#commits-counted-through-other-commits)
   are skipped, because they do not go into the totals; so are commits of
   non-public repositories with `--public-only`.
@@ -115,7 +131,7 @@ Exit codes of `sync`:
 - `0`: everything was fetched completely;
 - `4`: the sync finished but some data could not be fetched completely
   (failed or partially fetched pull requests or issues, repositories whose
-  commits could not be listed, search caps);
+  commits could not be listed, search caps, a search that failed);
   the `incomplete:` lines explain what is missing;
 - `6` instead of `4` when `--require-complete` is given;
 - `3`: authentication failed; `5`: cache error (including another sync
@@ -131,6 +147,10 @@ authentication, they print a warning and show what is in the cache:
 ```text
 warning: sync failed, showing cached data: ...
 ```
+
+If only some of the data could be fetched, they print what is missing as
+warnings (for example `warning: issue sync failed: ...`) and show the
+report, whose coverage tells which data kinds are incomplete.
 
 ### Recently synced data
 
@@ -149,12 +169,13 @@ The period then ends at that sync. `--max-age` (default `5m`, or the
 ### Progress
 
 While a sync runs and stderr is a terminal, `ghusage` shows a spinner with
-how many requests run in parallel (out of `--concurrency`), how many have
+how many requests run in parallel (out of `--jobs`), how many have
 finished, and the state of pull requests, commits and issues. Below it are
 the requests in flight with how long each has been running (up to four, the
 rest counted), and the latest step (the repository or pull request just
-fetched). All of it is erased when the sync ends, so the report output stays
-clean.
+fetched). A query for several pull requests shows the first one and how many
+more, for example `octo/app#16 +4`. All of it is erased when the sync ends,
+so the report output stays clean.
 
 ```text
 ⠹ Syncing with GitHub 0:04 · 6/8 in parallel · 31 requests done · pull requests 1/2 · commits 9/22
@@ -210,9 +231,11 @@ fetched and how completely. This is the coverage of the cache.
 GitHub's `updated:` search qualifier matches a pull request's or issue's
 *current* update time. A pull request that was active last month and updated
 again today would not be found by a search for last month. To compensate,
-`ghusage` searches pull requests and issues from the start of the missing
-range up to now, and then counts each event by the time it actually
-happened.
+`ghusage` searches pull requests and issues updated at or after the start
+of the missing range, with no upper bound, and then counts each event by the
+time it actually happened. Without an upper bound, an item updated while the
+sync runs (for example while a search waits for a rate limit) is still
+found.
 
 GitHub returns at most 1000 results per search query. When a query has more,
 `ghusage` splits the time range in halves until each part fits. If even a
@@ -226,7 +249,7 @@ Every report shows coverage per data kind for the requested period:
 | Status | Meaning |
 |---|---|
 | `complete` | Everything in scope was fetched for the whole range. |
-| `partial` | Something is missing: a search hit a cap, GitHub reported incomplete results, a repository's commits could not be listed, a pull request or issue failed or was only partially fetched. The reason is shown. |
+| `partial` | Something is missing: a search hit a cap or failed, GitHub reported incomplete results, a repository's commits could not be listed, a pull request or issue failed or was only partially fetched. The reason is shown. |
 | `not_yet_synced` | The range has never been synced for this account. |
 | `not_available` | The data cannot be obtained. |
 | `unknown` | The status could not be determined. |
@@ -353,12 +376,46 @@ deleting a repository that was already in the account's cache.
 
 ## Network behavior
 
-- Up to `--concurrency` requests run in parallel (default 8, maximum 16).
+- Up to `--jobs` requests run in parallel (default 8, maximum 16).
 - Each request times out after 30 seconds and is retried up to 5 attempts in
   total with exponential backoff for timeouts, network errors and HTTP
   500/502/503/504.
 - When the primary rate limit is exhausted, `ghusage` waits for the reset if
-  it is at most 15 minutes away; otherwise it stops with a rate-limit error.
-  Secondary rate limits and `Retry-After` are honored.
+  it is at most 15 minutes away; otherwise the request fails with a
+  rate-limit error. Secondary rate limits and `Retry-After` are honored.
+- Pull requests, commits and issues are synced at the same time. If one of
+  them fails as a whole, for example because its search keeps failing (a
+  rate limit too far away, or an error that persists after the retries),
+  only that data kind is marked `partial`, with the error as reason, and the
+  others are still fetched to the end. The error is printed as
+  `warning: <kind> sync failed: ...` on stderr and listed in `failures`,
+  `sync` exits with code 4, and `cache status` shows the run as
+  `incomplete`. Commits use the
+  repositories found by the pull request and issue searches, so when one of
+  those fails, commits coverage is `partial` as well and says which
+  repositories are unknown. The next sync fetches what is missing. A
+  rejected token (HTTP 401) stops the whole sync with exit code 3.
+- While a search waits for the secondary rate limit, work that does not need
+  its results goes on. For example, the default branches of the repositories
+  from step 1 of [How commits are found](#how-commits-are-found) are listed
+  without waiting for the commit, pull request and issue searches, and the
+  pull requests found by the `involves:` search are fetched while the
+  `reviewed-by:` search waits. The totals shown for commits and pull requests
+  in the progress can therefore grow once the searches finish.
 - `GHUSAGE_LOG=debug` (or any `tracing` filter such as
   `ghusage_github=debug`) prints diagnostic logs to stderr.
+  At the debug level each GitHub request is logged with its method, path,
+  GraphQL operation name, status, duration and size, and a GraphQL query
+  also with the rate-limit points it used (`graphql_cost`). A 403 or 429 response
+  also shows the `x-ratelimit-*` and `Retry-After` headers and a shortened
+  error message, including a 403 that is not a rate limit (for example
+  missing permission). A retry for a rate limit shows the same details and
+  which limit is waited for (`primary`, `secondary`, `retry-after` or
+  `too-many-requests`). The token
+  and GraphQL variables are never logged, but request paths contain
+  repository names, so review a log before sharing it.
+- At the debug level, a search held back because another search was rate
+  limited shows how long it was held (`search_gate_ms`), and a rate-limit
+  retry of a search shows how long all searches are held
+  (`search_pause_ms`). See
+  [Rate limits and network](../reference/limitations.md#rate-limits-and-network).

@@ -234,9 +234,25 @@ fn apply_batch(tx: &Transaction<'_>, b: &WriteBatch) -> Result<()> {
             .as_deref()
             .is_some_and(|id| viewed_prs.contains(id))
             || viewed_commit_events.contains(e.event_id.as_str());
-        let changed = upsert_event(tx, e, viewed_detail)?;
+        let owner = owning_pull_request(tx, e, viewed_detail)?;
+        let reattributed;
+        let stored = match &owner {
+            Some(owner) if e.parent_pr_id.as_deref() != Some(owner.as_str()) => {
+                reattributed = ActivityEvent {
+                    parent_pr_id: Some(owner.clone()),
+                    ..e.clone()
+                };
+                &reattributed
+            }
+            _ => e,
+        };
+        let changed = upsert_event(tx, stored, viewed_detail)?;
         if changed || !viewed_detail {
-            project_event(tx, e)?;
+            project_event(tx, stored)?;
+        } else if let Some(owner) = &owner {
+            // A viewed copy leaves the stored event as it is, except for
+            // its owner between pull requests that were only viewed.
+            set_owner(tx, e.event_id.as_str(), owner)?;
         }
         if !viewed_detail && e
             .parent_pr_id
@@ -540,6 +556,58 @@ fn upsert_thread(
     Ok(())
 }
 
+/// The pull request an event is stored under. An event seen through two
+/// pull requests (the checks of a head commit they share) keeps one owner
+/// whatever the order they are fetched in: a pull request synced by an
+/// account before one only viewed, then the lowest number, then the lowest
+/// id. A viewed copy never takes an event from a synced pull request.
+/// `None` keeps the stored owner (or the event's own parent when new).
+fn owning_pull_request(
+    tx: &Transaction<'_>,
+    e: &ActivityEvent,
+    viewed_detail: bool,
+) -> Result<Option<String>> {
+    let Some(incoming) = e.parent_pr_id.as_deref() else {
+        return Ok(None);
+    };
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT parent_pr_id FROM activity_events WHERE event_id = ?1",
+            params![e.event_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(existing) = existing.filter(|x| x != incoming) else {
+        return Ok(None);
+    };
+    let owner: Option<String> = tx
+        .query_row(
+            "SELECT id FROM pull_requests p WHERE id IN (?1, ?2) \
+             ORDER BY NOT EXISTS (SELECT 1 FROM account_pull_requests ap \
+                 WHERE ap.pr_id = p.id AND ap.viewed = 0), number, id LIMIT 1",
+            params![existing, incoming],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(owner.filter(|o| *o != existing || !viewed_detail))
+}
+
+/// Moves a stored event, and its entity projection, to another pull request.
+fn set_owner(tx: &Transaction<'_>, event_id: &str, pr_id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE activity_events SET parent_pr_id = ?2 WHERE event_id = ?1",
+        params![event_id, pr_id],
+    )?;
+    for table in ["pull_request_reviews", "pull_request_comments", "check_runs"] {
+        tx.execute(
+            &format!("UPDATE {table} SET pr_id = ?2 WHERE event_id = ?1"),
+            params![event_id, pr_id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Upserts an event by id. A removal observation already stored is kept
 /// (the earliest one wins); only a complete resync clears it. A commit
 /// author date already stored is kept when the new copy has none.
@@ -746,6 +814,25 @@ fn mark_removed(tx: &Transaction<'_>, event_id: &str, at: Timestamp) -> Result<(
     Ok(())
 }
 
+/// The stored events a pull request snapshot is compared with (?1 the pull
+/// request, ?2 its repository, ?3 its lower-case head SHA, ?4 and ?5 the
+/// check event types): its own events, and the checks of its head commit
+/// stored under another pull request of the repository that has that
+/// commit. Both halves look events up by `activity_events_parent_pr`; the
+/// `+` on `repository_id` keeps SQLite from scanning every event of the
+/// repository through `activity_events_repository` instead.
+const SNAPSHOT_EVENTS_SQL: &str = "SELECT event_id, event_type, removed_observed_at IS NOT NULL, \
+     json_extract(meta, '$.sha') FROM activity_events WHERE parent_pr_id = ?1 \
+     UNION ALL \
+     SELECT event_id, event_type, removed_observed_at IS NOT NULL, \
+     json_extract(meta, '$.sha') FROM activity_events \
+     WHERE parent_pr_id IN ( \
+         SELECT pr_id FROM pull_request_commits WHERE repository_id = ?2 AND sha = ?3 \
+         UNION SELECT id FROM pull_requests \
+         WHERE repository_id = ?2 AND lower(head_sha) = ?3) \
+     AND parent_pr_id <> ?1 AND +repository_id = ?2 AND event_type IN (?4, ?5) \
+     AND lower(json_extract(meta, '$.sha')) = ?3";
+
 fn apply_snapshot(
     tx: &Transaction<'_>,
     s: &PrSnapshot,
@@ -757,26 +844,32 @@ fn apply_snapshot(
     let complete: HashSet<Collection> = s.complete_collections.iter().copied().collect();
     // Checks are only fetched for the current head commit, so a complete
     // checks fetch says nothing about the checks of earlier heads.
-    let head_sha: Option<String> = if complete.contains(&Collection::Checks) {
+    let head: Option<(String, String)> = if complete.contains(&Collection::Checks) {
         tx.query_row(
-            "SELECT head_sha FROM pull_requests WHERE id = ?1",
+            "SELECT repository_id, head_sha FROM pull_requests WHERE id = ?1",
             params![s.pr_id],
-            |r| r.get::<_, Option<String>>(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
         )
         .optional()?
-        .flatten()
-        .map(|h| h.to_ascii_lowercase())
+        .and_then(|(repo, sha)| Some((repo, sha?.to_ascii_lowercase())))
     } else {
         None
     };
+    let head_sha = head.as_ref().map(|(_, sha)| sha.clone());
+    // Checks belong to the commit, so this fetch also sees the checks of
+    // its head stored under another pull request.
     let stored: Vec<(String, String, bool, Option<String>)> = {
-        let mut stmt = tx.prepare(
-            "SELECT event_id, event_type, removed_observed_at IS NOT NULL, \
-             json_extract(meta, '$.sha') FROM activity_events WHERE parent_pr_id = ?1",
-        )?;
-        stmt.query_map(params![s.pr_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
+        let mut stmt = tx.prepare(SNAPSHOT_EVENTS_SQL)?;
+        stmt.query_map(
+            params![
+                s.pr_id,
+                head.as_ref().map(|(repo, _)| repo.as_str()),
+                head_sha,
+                EventType::CheckRun.as_str(),
+                EventType::CommitStatus.as_str(),
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?
         .collect::<rusqlite::Result<_>>()?
     };
     for (id, ty, removed, sha) in stored {

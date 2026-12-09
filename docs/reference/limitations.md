@@ -67,8 +67,8 @@ before relying on the numbers.
 
 See [Lines changed](./metrics.md#lines-changed) for the definitions.
 
-- **The rule for commits counted through other commits is provisional.** It
-  decides from the synced pull requests only, and can be wrong:
+- **The rule for commits counted through other commits** decides from the
+  synced pull requests only, and can be wrong:
   - a commit pushed directly to the default branch that is also part of a
     pull request merged by squash or rebase is left out, although it reached
     the default branch itself;
@@ -77,15 +77,18 @@ See [Lines changed](./metrics.md#lines-changed) for the definitions.
     ever reached the default branch;
   - pull requests synced before `ghusage` recorded the merge method have an
     unknown merge method, so their commits are left out. Run
-    `ghusage sync --full` for the period to record it.
-
-  The rule may be refined in a future version.
+    `ghusage sync --full` for the period to record it;
+  - when someone else's pull request that contains your commits is merged by
+    rebase, the rebased copies of your commits are still yours, so your
+    changes are counted twice: once for your commits in the pull request and
+    once for the copies.
 - **GitHub's numbers are used as they are.** The line counts of a commit are
   what GitHub reports. For a merge commit, they are against its first
   parent, which is why merge commits are left out of the totals. Binary
   files, renames and generated files are counted as GitHub counts them.
-- **Line counts of commits outside pull requests are fetched only on
-  request** (`ghusage sync --diff-stats`). Until then the totals are
+- **Line counts of commits outside pull requests are fetched only on the
+  first sync of an account, in CI, or on request** (`ghusage sync
+  --diff-stats`). Until then the totals are
   `partial` or `unavailable`, never zero.
 - **Pull request changes are a snapshot.** A pull request's diff is the one
   seen at the last sync and changes with pushes, force pushes and updates of
@@ -96,9 +99,11 @@ See [Lines changed](./metrics.md#lines-changed) for the definitions.
 - **`updated:` matches the current update time.** GitHub's issue and pull
   request search filters on the time an item was *last* updated. A pull
   request that was active in March and updated again in May does not match a
-  search for March. `ghusage` compensates by searching from the start of the
-  missing range up to now, so the pull request is found and its March events
-  are counted in March. The cost is larger searches for old periods.
+  search for March. `ghusage` compensates by searching for items updated at
+  or after the start of the missing range, with no upper bound, so the pull
+  request is found and its March events are counted in March. An item updated
+  while the sync runs is found the same way. The cost is larger searches for
+  old periods.
 - **1000-result cap.** GitHub returns at most 1000 results per search query.
   `ghusage` splits the time range until each part has at most 1000 results.
   If a one-second range still has more, only 1000 are available and coverage
@@ -132,6 +137,11 @@ the API does not keep cannot be recovered later:
   refetches the pull request completely. They are then marked removed and
   excluded from counts. The deletion time is not known; only the time the
   removal was observed is recorded.
+- Deleted CI results (for example a deleted workflow run) are noticed only
+  when a pull request whose head is still that commit is refetched with all
+  of its checks. When pull requests share a head commit, refetching any
+  of them is enough. Results of earlier head commits are never marked
+  removed.
 - A period that is already fully covered is not refetched automatically, so
   deletions and state changes there are only noticed when the pull request
   is refetched (for example after `ghusage sync`, which refreshes pull
@@ -146,6 +156,11 @@ the API does not keep cannot be recovered later:
   statuses are fetched for each pull request's current head commit. Results
   for earlier commits of the pull request are not fetched; those stored by
   an earlier sync, while the commit was the head, are kept.
+  When pull requests share a head commit, its results are listed under one
+  of them only (see [CI results](metrics.md#ci-results)). In a cache
+  written by an earlier version, which one can depend on the order of
+  earlier syncs until both pull requests are fetched again (for example by
+  `ghusage sync --full`).
 - **Comments nested under reviews.** Inline comments are read from review
   threads (all pages). Comments listed under each review are only used as a
   secondary source (first 20 per review) to fill gaps.
@@ -183,11 +198,22 @@ the API does not keep cannot be recovered later:
   30 requests per minute for authenticated users, so large first syncs
   over long periods take time.
 - When the primary rate limit is exhausted, `ghusage` waits for the reset if
-  it is at most 15 minutes away; otherwise the sync stops with an API error
-  (exit code 4). Everything fetched so far is kept and the next run
+  it is at most 15 minutes away; otherwise the search or request fails with
+  an API error. A data kind (pull requests, commits or issues) whose search
+  fails is marked `partial`; the other kinds are still fetched, and the sync
+  exits with code 4. Everything fetched so far is kept and the next run
   continues.
 - Secondary rate limits are honored with waits of up to 60 seconds.
   `Retry-After` is honored when given in seconds.
+- All searches share one rate limit. When a search is rate limited (a
+  secondary limit, `Retry-After`, the exhausted search limit, or a plain
+  429 response), every search waits until the end of that wait, including
+  searches started during it. After the wait, searches are sent one at a
+  time, 2 seconds apart, for one minute, so the retried searches do not hit
+  the limit again together. Searches that were already waiting when the
+  minute ends are still sent 2 seconds apart. Other requests (repository
+  lists, GraphQL) are not held, and searches that are never rate limited
+  are not slowed down.
 - Waiting for an exhausted primary rate limit has been checked against the
   real API by using up the search limit. Secondary rate limits and resets
   more than 15 minutes away are covered only by automated tests that
@@ -236,7 +262,10 @@ the API does not keep cannot be recovered later:
 
 ## Cache files
 
-- New data directories are created readable only by you (`0700`) and the
-  database as `0600`. An existing directory keeps its permissions; on a
-  shared machine, check them with `ls -ld` and tighten them with
-  `chmod 700` if needed.
+- On macOS and Linux, the default data directory is kept readable only by
+  you (`0700`): `ghusage` creates it that way and tightens an existing one
+  when it opens the cache. The database is kept as `0600`.
+- A directory you choose with `--data-dir` or `GHUSAGE_DATA_DIR`, or a
+  symbolic link in place of the default directory, keeps its permissions.
+  When other users can access it, `ghusage` prints a warning; tighten it
+  with `chmod 700` if needed. Directories are not changed on Windows.

@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use ghusage_app::report::{self, QueryContext, ReportKind};
 use ghusage_app::session::{Session, SessionConfig};
+use ghusage_app::sync::SyncReport;
 use ghusage_app::{AppError, Result, commands, csv_out, exit};
 use ghusage_core::coverage::CoverageStatus;
 use ghusage_core::metrics::{
@@ -84,7 +85,7 @@ fn session_config(g: &GlobalArgs) -> SessionConfig {
         user: g.user.clone(),
         token_file: g.token_file.clone(),
         public_only: g.public_only,
-        client: ghusage_app::session::client_config(g.concurrency as usize),
+        client: ghusage_app::session::client_config(g.jobs as usize),
     }
 }
 
@@ -348,14 +349,18 @@ async fn run(cli: Cli) -> Result<i32> {
 /// period to report: when the cache was synced within `--max-age`, it ends
 /// at that sync instead of fetching the last few minutes again.
 async fn prepared_session(g: &GlobalArgs, period: Period, zone: Zone) -> Result<(Session, Period)> {
-    let mut s = Session::open(session_config(g)).await?;
-    if let Some(reason) = &s.offline_state().reason {
-        eprintln!(
-            "warning: GitHub is not reachable ({}); showing cached data",
-            clean(reason)
-        );
-    }
-    if !s.is_offline() && s.needs_sync(period)? {
+    // A remembered viewer is checked at the same time as the sync starts;
+    // when nothing is synced, it is checked before the cache is shown.
+    let mut s = Session::open_deferred(session_config(g)).await?;
+    let mut shown = period;
+    loop {
+        if s.is_offline() || !s.needs_sync(period)? {
+            if s.is_unconfirmed() {
+                s.confirm_subject().await?;
+                continue;
+            }
+            break;
+        }
         let now = Timestamp::now();
         let max_age =
             SignedDuration::from_secs(i64::try_from(g.max_age.as_secs()).unwrap_or(i64::MAX));
@@ -363,6 +368,10 @@ async fn prepared_session(g: &GlobalArgs, period: Period, zone: Zone) -> Result<
             && until < period.end
             && until.duration_until(now) <= max_age
         {
+            if s.is_unconfirmed() {
+                s.confirm_subject().await?;
+                continue;
+            }
             let mins = until.duration_until(now).as_secs() / 60;
             eprintln!(
                 "note: showing data synced {} ago (up to {}); use --max-age 0 to fetch the latest",
@@ -373,28 +382,89 @@ async fn prepared_session(g: &GlobalArgs, period: Period, zone: Zone) -> Result<
                 },
                 zone.format(until, "%Y-%m-%d %H:%M")
             );
-            return Ok((s, Period::new(period.start, until)?));
+            shown = Period::new(period.start, until)?;
+            break;
         }
         let progress = progress::Progress::start(s.api_activity());
         let synced = s
-            .sync(period, false, g.concurrency as usize, &|p| {
+            .sync(period, false, g.jobs as usize, &|p| {
                 progress.update(p);
             })
             .await;
+        let counted = match synced {
+            Ok(_) if auto_diff_stats(g, &s)? => {
+                Some(s.fetch_line_counts(period, &|p| progress.update(p)).await)
+            }
+            _ => None,
+        };
         drop(progress);
         match synced {
             Ok(r) => {
-                for f in r.failures.iter().take(5) {
+                // Failed phases first: they must not be hidden behind the
+                // failures of single pull requests or issues.
+                let single = r.failures.iter().filter(|f| !r.failed_phases.contains(f));
+                for f in r.failed_phases.iter().chain(single.take(5)) {
                     eprintln!("warning: {}", ghusage_core::sanitize::sanitize_line(f));
+                }
+                match counted {
+                    Some(Err(e @ (AppError::AuthRejected(_) | AppError::Auth(_)))) => {
+                        return Err(e);
+                    }
+                    Some(Err(e)) => eprintln!("warning: line counts not fetched: {}", clean(&e)),
+                    _ => {}
                 }
             }
             Err(e @ (AppError::AuthRejected(_) | AppError::Auth(_))) => return Err(e),
+            // The sync failed before the account was checked (for example
+            // another sync holds the lock): check it now, then show the
+            // cache as for any failed sync. A failed check fails the report.
+            // When the token belongs to another account, decide again
+            // whether that account needs a sync.
+            Err(e) if s.is_unconfirmed() => {
+                if s.confirm_subject().await? {
+                    continue;
+                }
+                if s.offline_state().reason.is_none() {
+                    eprintln!("warning: sync failed, showing cached data: {}", clean(&e));
+                }
+            }
+            // GitHub turned out to be unreachable; reported below.
+            Err(_) if s.offline_state().reason.is_some() => {}
             Err(e) => {
                 eprintln!("warning: sync failed, showing cached data: {}", clean(&e));
             }
         }
+        break;
     }
-    Ok((s, period))
+    if let Some(reason) = &s.offline_state().reason {
+        eprintln!(
+            "warning: GitHub is not reachable ({}); showing cached data",
+            clean(reason)
+        );
+    }
+    Ok((s, shown))
+}
+
+/// Whether a sync also fetches line counts without `--diff-stats`: on the
+/// first sync of an account (the sync just run is its only finished one)
+/// and in CI, unless `--no-diff-stats` is given.
+fn auto_diff_stats(g: &GlobalArgs, s: &Session) -> Result<bool> {
+    if g.no_diff_stats {
+        return Ok(false);
+    }
+    Ok(in_ci() || s.completed_syncs()? <= 1)
+}
+
+/// Whether ghusage runs in CI: `CI` is set to anything but empty, `false`
+/// or `0` (GitHub Actions and most CI services set `CI=true`).
+fn in_ci() -> bool {
+    std::env::var("CI")
+        .is_ok_and(|v| !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false")))
+}
+
+/// Copies the request totals of the whole session into a sync report.
+fn update_api_stats(r: &mut SyncReport, s: &Session) {
+    r.api = s.api_stats();
 }
 
 fn require_complete(g: &GlobalArgs, status: CoverageStatus) -> i32 {
@@ -548,13 +618,13 @@ async fn sync_cmd(
         ));
     }
     let period = period(g, cmd, &zone)?;
-    let mut s = Session::open(session_config(g)).await?;
+    let mut s = Session::open_deferred(session_config(g)).await?;
     if let Some(error) = s.offline_error() {
         return Err(error);
     }
     let progress = progress::Progress::start(s.api_activity());
     let synced = s
-        .sync(period, full, g.concurrency as usize, &|p| {
+        .sync(period, full, g.jobs as usize, &|p| {
             progress.update(p);
         })
         .await;
@@ -563,12 +633,24 @@ async fn sync_cmd(
             let counts = s.fetch_line_counts(period, &|p| progress.update(p)).await;
             counts.map(|c| {
                 r.diff_stats = Some(c);
-                let stats = s.api_stats();
-                r.api.requests = stats.requests;
-                r.api.retries = stats.retries;
-                r.api.total_api_time_ms = stats.total_api_time_ms;
+                update_api_stats(&mut r, &s);
                 r
             })
+        }
+        // Fetched by default; a failure only warns, the sync itself worked.
+        Ok(mut r) if auto_diff_stats(g, &s)? => {
+            match s.fetch_line_counts(period, &|p| progress.update(p)).await {
+                Ok(c) => {
+                    r.diff_stats = Some(c);
+                    update_api_stats(&mut r, &s);
+                    Ok(r)
+                }
+                Err(e @ (AppError::AuthRejected(_) | AppError::Auth(_))) => Err(e),
+                Err(e) => {
+                    eprintln!("warning: line counts not fetched: {}", clean(&e));
+                    Ok(r)
+                }
+            }
         }
         other => other,
     };
@@ -584,6 +666,9 @@ async fn sync_cmd(
                 if let Some(reason) = &c.reason {
                     c.reason = Some(report::scrub_names(reason, &public));
                 }
+            }
+            for f in &mut r.failed_phases {
+                *f = report::scrub_names(f, &public);
             }
         }
         to_json(&r)?
@@ -622,6 +707,11 @@ async fn sync_cmd(
         o
     };
     print_stdout(&out)?;
+    // The other phases still ran, so this is not an error, but it must not
+    // go unnoticed either (JSON output on stdout may not be read by a person).
+    for f in &r.failed_phases {
+        eprintln!("warning: {}", ghusage_core::sanitize::sanitize_line(f));
+    }
     let status = if r.is_complete() {
         CoverageStatus::Complete
     } else {
@@ -657,7 +747,7 @@ async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {
         filter: filter(g),
         session: cfg,
         background_sync: online,
-        concurrency: g.concurrency as usize,
+        concurrency: g.jobs as usize,
         commit_basis: commit_basis(g),
     };
     drop(s);

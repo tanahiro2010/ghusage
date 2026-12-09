@@ -1,8 +1,9 @@
-/// Finds issues updated in `ranges` and fetches the changed ones. The
-/// repositories of the issues found are sent to `issue_repos` as soon as
-/// every range was searched.
+/// Finds issues updated in `ranges` and fetches the changed ones. Like
+/// pull requests, each range is searched from its start with no upper
+/// bound (see [`search_prs`]). The repositories of the issues found are
+/// sent to `issue_repos` as soon as every range was searched.
 async fn sync_issues(
-    sh: &Shared<'_, '_>,
+    sh: &Shared<'_, '_, '_>,
     ranges: &[Period],
     issue_repos: tokio::sync::oneshot::Sender<Vec<RepositoryRef>>,
 ) -> Result<()> {
@@ -18,7 +19,7 @@ async fn sync_issues(
             .search_issues(
                 &format!("involves:{}", subject.login),
                 IssueKind::Issue,
-                search_window(range, opts),
+                range.start,
                 opts.public_only,
             )
             .await?;
@@ -84,6 +85,7 @@ async fn sync_issues(
                     } else {
                         Vec::new()
                     };
+                    sh.writable().await?;
                     sh.store.borrow_mut().apply(&WriteBatch {
                         account: subject.login.clone(),
                         repositories: vec![bundle.repository],
@@ -97,6 +99,7 @@ async fn sync_issues(
                 Err(e @ ApiError::Unauthorized) => return Err(e.into()),
                 Err(e) => {
                     if matches!(e, ApiError::NotFound(_) | ApiError::Forbidden(_)) {
+                        sh.writable().await?;
                         sh.store
                             .borrow_mut()
                             .set_repository_accessible(&r.owner, &r.name, false)?;
@@ -117,6 +120,7 @@ async fn sync_issues(
         };
         let reason = (!reasons.is_empty()).then(|| reasons.join("; "));
         let rec = record(DataKind::Issues, range, status, reason, subject, opts);
+        sh.writable().await?;
         sh.store.borrow_mut().apply(&WriteBatch {
             account: subject.login.clone(),
             coverage: vec![rec.clone()],

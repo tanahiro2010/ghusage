@@ -61,21 +61,58 @@ fn coverage_description(kind: DataKind, subject: &Subject, opts: &SyncOptions) -
     }
 }
 
+/// `GET /user` for a sync that started with the viewer remembered from the
+/// cache instead of waiting for it (see `Session::open_deferred`).
+pub type ViewerCheck<'a> =
+    futures::future::Shared<futures::future::LocalBoxFuture<'a, std::result::Result<Viewer, ApiError>>>;
+
+/// Whether `viewer` is the same account as `subject`, by id and login.
+#[must_use]
+pub fn is_viewer(subject: &Subject, viewer: &Viewer) -> bool {
+    subject.id.as_deref() == Some(viewer.id.as_str()) && subject.login == viewer.login
+}
+
+/// Whether `check` (if any) confirms `subject` as the authenticated user.
+async fn confirmed(check: Option<&ViewerCheck<'_>>, subject: &Subject) -> bool {
+    match check {
+        None => true,
+        Some(check) => check.clone().await.is_ok_and(|v| is_viewer(subject, &v)),
+    }
+}
+
 /// Runs a sync for `subject`. The caller holds the sync lock.
+///
+/// With `check`, `subject` is not confirmed yet: requests start at once,
+/// but nothing is written (not even the sync record) before `check`
+/// confirms it, and nothing at all when it does not.
 pub async fn run(
     client: &GitHubClient,
     store: &mut Store,
     subject: &Subject,
     opts: &SyncOptions,
     progress: &dyn Fn(SyncProgress),
+    check: Option<ViewerCheck<'_>>,
 ) -> Result<SyncReport> {
-    let run_id = store.begin_sync_run(&subject.login, Some(opts.period), opts.now)?;
-    let result = run_inner(client, store, subject, opts, progress).await;
+    let run_id = Cell::new(None);
+    let result = run_inner(client, store, subject, opts, progress, check.clone(), &run_id).await;
+    if !confirmed(check.as_ref(), subject).await {
+        return result.and(Err(AppError::Other(UNCONFIRMED.into())));
+    }
+    let run_id = match run_id.get() {
+        Some(id) => id,
+        None => store.begin_sync_run(&subject.login, Some(opts.period), opts.now)?,
+    };
     let finished = Timestamp::now();
     match &result {
         Ok(report) => {
             let stats = serde_json::to_string(&report.api).ok();
-            let sync_status = if report.is_complete() {
+            // A run in which a whole phase failed is not counted as a
+            // finished sync (see `Store::completed_sync_runs`): it did not
+            // fetch what it was asked for, so a sync that does is still the
+            // first one.
+            let sync_status = if !report.failed_phases.is_empty() {
+                "incomplete"
+            } else if report.is_complete() {
                 "success"
             } else {
                 "partial"
@@ -104,12 +141,18 @@ pub async fn run(
     result
 }
 
+/// Error of a sync whose subject turned out not to be the authenticated
+/// user; the session runs it again for the right account.
+const UNCONFIRMED: &str = "the authenticated account is not the cached one";
+
 async fn run_inner(
     client: &GitHubClient,
     store: &mut Store,
     subject: &Subject,
     opts: &SyncOptions,
     progress: &dyn Fn(SyncProgress),
+    check: Option<ViewerCheck<'_>>,
+    run_id: &Cell<Option<i64>>,
 ) -> Result<SyncReport> {
     let existing = applicable_coverage(store.coverage(&subject.login)?, opts.public_only);
     let probe = Period::new(opts.now, opts.now + SignedDuration::from_secs(1))?;
@@ -156,6 +199,8 @@ async fn run_inner(
         subject,
         opts,
         progress,
+        check,
+        run_id,
     };
     // Commit search does not depend on the pull request search, so it starts
     // right away; only listing the default branches of pull request
@@ -163,35 +208,69 @@ async fn run_inner(
     // waits for the repositories that pull request and issue search found.
     let (pr_repos_tx, pr_repos_rx) = tokio::sync::oneshot::channel();
     let (issue_repos_tx, issue_repos_rx) = tokio::sync::oneshot::channel();
+    // Pull requests are fetched while the remaining searches run.
+    //
+    // A phase that fails (a search GitHub keeps refusing, or a rate limit
+    // too far away to wait for) is recorded as incomplete and the other
+    // phases go on; only errors that make every request fail, such as a
+    // rejected token, stop the whole sync.
     let prs = async {
-        let (refs, search_status) = search_prs(&shared, &pr_ranges).await?;
-        let mut pr_repos: Vec<RepositoryRef> = Vec::new();
-        let mut seen_names = HashSet::new();
-        for r in refs.values() {
-            let repo = RepositoryRef::new(r.owner.clone(), r.name.clone());
-            if seen_names.insert(repo.clone()) {
-                pr_repos.push(repo);
+        let (queue, queued_prs) = futures::channel::mpsc::unbounded();
+        let queued = Cell::new(0);
+        // Pull requests queued before the search failed are still fetched.
+        let search = async {
+            phase_result(
+                search_prs(
+                    &shared,
+                    &pr_ranges,
+                    &pr_states,
+                    stale_open,
+                    pr_repos_tx,
+                    queue,
+                    &queued,
+                )
+                .await,
+            )
+        };
+        let (search_status, (failures, partial)) =
+            tokio::try_join!(search, fetch_prs(&shared, queued_prs, &queued))?;
+        match search_status {
+            Ok(status) => record_pr_coverage(&shared, status, failures, partial).await,
+            Err(e) => {
+                {
+                    let mut report = shared.report.borrow_mut();
+                    report.failures.extend(failures);
+                    report.failures.extend(partial);
+                }
+                phase_failed(&shared, &existing, DataKind::PullRequests, &e).await
             }
         }
-        drop(pr_repos_tx.send(pr_repos));
-        fetch_prs(&shared, &refs, search_status, &pr_states, stale_open).await
     };
     // Commits: commit search plus the default branches of repositories the
     // subject pushed to or took part in through pull requests.
-    let commits = sync_commits(
-        &shared,
-        &commit_ranges,
-        &cached_prs,
-        &cached_issue_repos,
-        pr_repos_rx,
-        issue_repos_rx,
-        known_repos,
-    );
-    tokio::try_join!(
-        prs,
-        commits,
-        sync_issues(&shared, &issue_ranges, issue_repos_tx)
-    )?;
+    let commits = async {
+        let synced = sync_commits(
+            &shared,
+            &commit_ranges,
+            &cached_prs,
+            &cached_issue_repos,
+            pr_repos_rx,
+            issue_repos_rx,
+            known_repos,
+        )
+        .await;
+        match phase_result(synced)? {
+            Ok(()) => Ok(()),
+            Err(e) => phase_failed(&shared, &existing, DataKind::Commits, &e).await,
+        }
+    };
+    let issues = async {
+        match phase_result(sync_issues(&shared, &issue_ranges, issue_repos_tx).await)? {
+            Ok(()) => Ok(()),
+            Err(e) => phase_failed(&shared, &existing, DataKind::Issues, &e).await,
+        }
+    };
+    tokio::try_join!(prs, commits, issues)?;
 
     let mut report = report.into_inner();
     report.api = client.stats();
@@ -203,16 +282,74 @@ async fn run_inner(
     Ok(report)
 }
 
+/// Separates the failure of one phase from errors that end the sync.
+///
+/// An API error other than a rejected token only fails the phase it
+/// happened in (`Ok(Err(_))`); every other error, such as a rejected token
+/// or a cache that cannot be written, is returned as `Err` and ends the
+/// sync.
+fn phase_result<T>(result: Result<T>) -> Result<std::result::Result<T, ApiError>> {
+    match result {
+        Ok(v) => Ok(Ok(v)),
+        Err(AppError::Api(e)) => Ok(Err(e)),
+        Err(e) => Err(e),
+    }
+}
+
+/// The phase of `kind`, as named in failure messages.
+const fn phase_name(kind: DataKind) -> &'static str {
+    match kind {
+        DataKind::Commits => "commit sync",
+        DataKind::PullRequests => "pull request sync",
+        DataKind::Issues => "issue sync",
+    }
+}
+
+/// Records that the phase of `kind` failed with `error`: a failure in the
+/// report, and partial coverage with the error as reason for the part of
+/// the period not already covered completely by an earlier sync (that data
+/// is still in the cache, so it stays complete).
+async fn phase_failed(
+    sh: &Shared<'_, '_, '_>,
+    existing: &[CoverageRecord],
+    kind: DataKind,
+    error: &ApiError,
+) -> Result<()> {
+    let (subject, opts) = (sh.subject, sh.opts);
+    let message = format!("{} failed: {error}", phase_name(kind));
+    let summary = coverage::summarize(existing, kind, opts.period.start, opts.period.end);
+    let records: Vec<CoverageRecord> = summary
+        .gaps()
+        .filter_map(|g| Period::new(g.start, g.end).ok())
+        .map(|p| {
+            record(
+                kind,
+                p,
+                CoverageStatus::Partial,
+                Some(message.clone()),
+                subject,
+                opts,
+            )
+        })
+        .collect();
+    if !records.is_empty() {
+        sh.writable().await?;
+        sh.store.borrow_mut().apply(&WriteBatch {
+            account: subject.login.clone(),
+            coverage: records.clone(),
+            ..Default::default()
+        })?;
+    }
+    let mut report = sh.report.borrow_mut();
+    report.coverage.extend(records);
+    report.failures.push(message.clone());
+    report.failed_phases.push(message);
+    Ok(())
+}
+
 /// Sync cursor holding the update time of an issue's last complete fetch.
 fn issue_cursor(node_id: &str) -> String {
     format!("issue_updated_at:{node_id}")
-}
-
-/// Search window for pull requests and issues. GitHub matches `updated:`
-/// against the current update time, so anything active in `range` but
-/// updated again later is only found when the window extends to now.
-fn search_window(range: Period, opts: &SyncOptions) -> Period {
-    Period::new(range.start, opts.now.max(range.end)).unwrap_or(range)
 }
 
 fn add_commits(batch: &mut WriteBatch, commits: Vec<CommitRecord>) {

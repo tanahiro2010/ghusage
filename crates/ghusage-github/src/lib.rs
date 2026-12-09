@@ -32,6 +32,10 @@ pub use auth::{AuthError, Credentials, Secret, TokenSource, gh_cli_token, resolv
 pub use line_counts::CommitRef;
 pub use url::{parse_commit_ref, parse_pr_url};
 
+/// Most pull requests [`GitHubClient::fetch_pull_requests`] asks for in one
+/// query.
+pub const PULL_REQUEST_BATCH: usize = pull_request::BATCH;
+
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
@@ -145,6 +149,9 @@ pub struct ApiStats {
     pub total_api_time_ms: u64,
     /// Total response bytes received.
     pub bytes_received: u64,
+    /// GraphQL rate-limit points used: the sum of the `rateLimit.cost` each
+    /// GraphQL response reports.
+    pub graphql_points: u64,
 }
 
 /// Identity of the authenticated GitHub account.
@@ -449,16 +456,20 @@ impl GitHubClient {
     }
 
     /// Pull requests or issues matching `qualifiers` (e.g.
-    /// `involves:octocat`) updated in `period` via `GET /search/issues`,
-    /// with the same splitting and completeness rules.
+    /// `involves:octocat`) updated at or after `since` via
+    /// `GET /search/issues`, with the same splitting and completeness
+    /// rules. The search has no upper bound: GitHub matches `updated:`
+    /// against the current update time, so an item updated again while the
+    /// search runs (for example while it waits for a rate limit) would
+    /// otherwise drop out of it.
     pub async fn search_issues(
         &self,
         qualifiers: &str,
         kind: IssueKind,
-        period: Period,
+        since: Timestamp,
         public_only: bool,
     ) -> Result<Fetched<Vec<IssueRef>>, ApiError> {
-        search::issues(&self.transport, qualifiers, kind, period, public_only).await
+        search::issues(&self.transport, qualifiers, kind, since, public_only).await
     }
 
     /// Fetches a pull request with every page of commits, reviews, review
@@ -473,6 +484,21 @@ impl GitHubClient {
         number: u64,
     ) -> Result<PrBundle, ApiError> {
         pull_request::fetch(&self.transport, owner, name, number).await
+    }
+
+    /// Fetches pull requests (`owner`, `name`, `number`) like
+    /// [`Self::fetch_pull_request`], asking for up to
+    /// [`PULL_REQUEST_BATCH`] of them in one query. Results are in the order
+    /// of `prs`. When a batched response cannot be attributed to single pull
+    /// requests (a failed request, an error without a path, a pull request
+    /// left out without an error), the pull requests concerned are fetched
+    /// again one by one; rejected credentials and exhausted rate limits fail
+    /// all of them.
+    pub async fn fetch_pull_requests(
+        &self,
+        prs: &[(&str, &str, u64)],
+    ) -> Vec<Result<PrBundle, ApiError>> {
+        pull_request::fetch_many(&self.transport, prs).await
     }
 
     /// Fetches an issue with its open/close/reopen history (GraphQL).

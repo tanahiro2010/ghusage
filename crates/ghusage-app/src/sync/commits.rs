@@ -19,7 +19,7 @@ fn name_repos(names: &[String]) -> String {
     s
 }
 async fn persist_commit_range(
-    sh: &Shared<'_, '_>,
+    sh: &Shared<'_, '_, '_>,
     range: Period,
     mut found: BTreeMap<EventId, CommitRecord>,
     unconfirmed: Vec<CommitRecord>,
@@ -66,6 +66,7 @@ async fn persist_commit_range(
         .collect();
     if !inaccessible.is_empty() {
         for repo in &inaccessible {
+            sh.writable().await?;
             sh.store
                 .borrow_mut()
                 .set_repository_accessible(&repo.owner, &repo.name, false)?;
@@ -95,16 +96,25 @@ async fn persist_commit_range(
         ..Default::default()
     };
     add_commits(&mut batch, found.into_values().collect());
+    // Repositories whose permission is unknown are looked up concurrently,
+    // and the answers used in the order of the batch.
+    let lookups: Vec<RepositoryRef> = batch
+        .repositories
+        .iter()
+        .filter(|repo| {
+            known_permission(known_repos, repo).is_none() && repo.viewer_permission.is_none()
+        })
+        .map(|repo| RepositoryRef::new(repo.owner.clone(), repo.name.clone()))
+        .collect();
+    let mut details = repository_details(client, opts, lookups).await.into_iter();
     for repo in &mut batch.repositories {
-        if let Some(known) = known_repos.get(&repo.id)
-            && known.viewer_permission.is_some()
-        {
-            repo.viewer_permission.clone_from(&known.viewer_permission);
+        if let Some(permission) = known_permission(known_repos, repo) {
+            repo.viewer_permission = Some(permission);
             repo.accessible = true;
             continue;
         }
         if repo.viewer_permission.is_none() {
-            match client.repository(&repo.owner, &repo.name).await {
+            match details.next().expect("one lookup per repository") {
                 Ok(full) => *repo = full,
                 Err(e @ ApiError::Unauthorized) => return Err(e.into()),
                 Err(_) => {}
@@ -117,14 +127,27 @@ async fn persist_commit_range(
     let rec = record(DataKind::Commits, range, status, reason, subject, opts);
     batch.coverage.push(rec.clone());
     if !stale_copies.is_empty() {
+        sh.writable().await?;
         sh.store
             .borrow_mut()
             .remove_listed_commits(&subject.login, &stale_copies)?;
     }
+    sh.writable().await?;
     sh.store.borrow_mut().apply(&batch)?;
     sh.report.borrow_mut().coverage.push(rec);
     Ok(())
 }
+
+/// The viewer's permission on `repo` if a known repository has it.
+fn known_permission(
+    known_repos: &HashMap<String, Repository>,
+    repo: &Repository,
+) -> Option<String> {
+    known_repos
+        .get(&repo.id)
+        .and_then(|known| known.viewer_permission.clone())
+}
+
 /// Finds a repository by owner and name among known ones.
 fn find_repo<'a>(
     repos: &'a HashMap<String, Repository>,
@@ -170,15 +193,38 @@ impl Related<'_> {
     }
 }
 
+/// Repository details of `repos`, looked up concurrently (up to the
+/// sync's concurrency), in the order of `repos`.
+async fn repository_details(
+    client: &GitHubClient,
+    opts: &SyncOptions,
+    repos: Vec<RepositoryRef>,
+) -> Vec<std::result::Result<Repository, ApiError>> {
+    futures::stream::iter(
+        repos
+            .into_iter()
+            .map(|r| async move { client.repository(&r.owner, &r.name).await }),
+    )
+    .buffered(opts.concurrency.clamp(1, 16))
+    .collect()
+    .await
+}
+
 /// Resolves repositories referenced by pull requests into repository ids.
+/// Those not known locally are looked up concurrently, each name once.
 async fn resolve_pr_repositories(
     client: &GitHubClient,
+    opts: &SyncOptions,
     known_repos: &mut HashMap<String, Repository>,
     pushed: &[PushedRepository],
     pr_repos: &[RepositoryRef],
 ) -> Result<(HashSet<String>, Vec<String>)> {
     let mut ids = HashSet::new();
-    let mut unresolved = Vec::new();
+    // References not known locally with their lowercase names, and the
+    // repositories to look up, one per name.
+    let mut remote = Vec::new();
+    let mut lookups: Vec<RepositoryRef> = Vec::new();
+    let mut lookup_names: Vec<String> = Vec::new();
     for reference in pr_repos {
         let (owner, name) = (&reference.owner, &reference.name);
         let local = find_repo(known_repos, owner, name).cloned().or_else(|| {
@@ -193,13 +239,31 @@ async fn resolve_pr_repositories(
             known_repos.entry(repo.id.clone()).or_insert(repo);
             continue;
         }
-        match client.repository(owner, name).await {
+        let key = format!("{owner}/{name}").to_ascii_lowercase();
+        if !lookup_names.contains(&key) {
+            lookup_names.push(key.clone());
+            lookups.push(reference.clone());
+        }
+        remote.push((reference, key));
+    }
+    let details: HashMap<String, _> = lookup_names
+        .into_iter()
+        .zip(repository_details(client, opts, lookups).await)
+        .collect();
+    if details
+        .values()
+        .any(|d| matches!(d, Err(ApiError::Unauthorized)))
+    {
+        return Err(ApiError::Unauthorized.into());
+    }
+    let mut unresolved = Vec::new();
+    for (reference, key) in remote {
+        match &details[&key] {
             Ok(repo) => {
                 ids.insert(repo.id.clone());
-                known_repos.insert(repo.id.clone(), repo);
+                known_repos.insert(repo.id.clone(), repo.clone());
             }
-            Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized.into()),
-            Err(_) => unresolved.push(format!("{owner}/{name}")),
+            Err(_) => unresolved.push(format!("{}/{}", reference.owner, reference.name)),
         }
     }
     Ok((ids, unresolved))
@@ -221,7 +285,7 @@ fn commit_sha(c: &CommitRecord) -> Option<&str> {
 /// stored once. In repositories that are not [`Related`], search results
 /// are used as they are, without listing, and copies are left out.
 async fn sync_commits(
-    sh: &Shared<'_, '_>,
+    sh: &Shared<'_, '_, '_>,
     ranges: &[Period],
     cached_prs: &[CachedPr],
     cached_issue_repos: &HashSet<String>,
@@ -241,29 +305,62 @@ async fn sync_commits(
         "listing repositories with recent pushes".into(),
     ));
     progress(SyncProgress::Detail("searching commits".into()));
-    // The repository list and every range's commit search run at once.
-    let (listing, searches) = tokio::join!(
-        client.pushed_repositories(user, earliest),
-        futures::future::try_join_all(ranges.iter().map(|range| client.search_commits(
-            &subject.login,
-            *range,
-            opts.public_only
-        )),),
-    );
-    let mut searches = searches?.into_iter();
-    let (pushed, listing_failure) = match listing {
-        Ok(list) => (list, None),
-        Err(e @ ApiError::Unauthorized) => return Err(e.into()),
-        Err(e) => (Vec::new(), Some(format!("repository list failed: {e}"))),
+    // Every range's commit search runs alongside the repository list and the
+    // listing of the default branches of the repositories in it, which
+    // depend on no search. A search that waits for a rate limit (this one or
+    // that of pull requests or issues) does not hold them up.
+    let searches = async {
+        futures::future::try_join_all(
+            ranges
+                .iter()
+                .map(|range| client.search_commits(&subject.login, *range, opts.public_only)),
+        )
+        .await
+        .map_err(AppError::from)
     };
-    // A failed pull request search fails the whole sync elsewhere; here it
-    // just means no pull request repositories.
-    let pr_repos = pr_repos.await.unwrap_or_default();
+    let pushed_listings = async {
+        let (pushed, listing_failure) = match client.pushed_repositories(user, earliest).await {
+            Ok(list) => (list, None),
+            Err(e @ ApiError::Unauthorized) => return Err(e.into()),
+            Err(e) => (Vec::new(), Some(format!("repository list failed: {e}"))),
+        };
+        let mut listings = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let candidates = pushed_candidates(&pushed, *range);
+            let mut listed = Listings {
+                repository_ids: candidates.keys().cloned().collect(),
+                ..Listings::default()
+            };
+            let to_list = listable(candidates.into_values(), opts);
+            let total = to_list.len();
+            list_default_branches(sh, *range, to_list, total, &mut listed).await?;
+            listings.push(listed);
+        }
+        Ok((pushed, listing_failure, listings))
+    };
+    let (searches, (pushed, listing_failure, listings)) =
+        tokio::try_join!(searches, pushed_listings)?;
+    let mut searches = searches.into_iter();
+    let mut listings = listings.into_iter();
+    // A pull request or issue search that failed sends nothing. Its phase
+    // records the failure; here the repositories it would have found are
+    // unknown, so the commits are not complete: some repositories may not be
+    // listed, or not be known to be related.
+    let mut unknown_relations = Vec::new();
+    let pr_repos = pr_repos.await.unwrap_or_else(|_| {
+        unknown_relations.push(
+            "repositories of pull requests unknown (pull request search failed)".to_owned(),
+        );
+        Vec::new()
+    });
     // Repositories of pull requests found by this sync.
     let (pr_repo_ids, unresolved) =
-        resolve_pr_repositories(client, known_repos, &pushed, &pr_repos).await?;
-    // A failed issue search fails the whole sync elsewhere too.
-    let issue_repos = issue_repos.await.unwrap_or_default();
+        resolve_pr_repositories(client, opts, known_repos, &pushed, &pr_repos).await?;
+    let issue_repos = issue_repos.await.unwrap_or_else(|_| {
+        unknown_relations
+            .push("repositories of issues unknown (issue search failed)".to_owned());
+        Vec::new()
+    });
     let related = Related {
         login: &subject.login,
         ids: pushed
@@ -284,15 +381,18 @@ async fn sync_commits(
     for range in ranges {
         let range = *range;
         let fetched = searches.next().expect("one commit search per range");
+        let listed = listings.next().expect("one listing per range");
         sync_commit_range(
             sh,
             range,
             fetched,
+            listed,
             &pushed,
             &pr_repo_ids,
             cached_prs,
             listing_failure.as_ref(),
             &unresolved,
+            &unknown_relations,
             &related,
             known_repos,
         )
@@ -302,18 +402,20 @@ async fn sync_commits(
 }
 
 async fn sync_commit_range(
-    sh: &Shared<'_, '_>,
+    sh: &Shared<'_, '_, '_>,
     range: Period,
     fetched: ghusage_github::Fetched<Vec<CommitRecord>>,
+    mut listed: Listings,
     pushed: &[PushedRepository],
     pr_repo_ids: &HashSet<String>,
     cached_prs: &[CachedPr],
     listing_failure: Option<&String>,
     unresolved: &[String],
+    unknown_relations: &[String],
     related: &Related<'_>,
     known_repos: &mut HashMap<String, Repository>,
 ) -> Result<()> {
-    let (client, subject, opts, progress) = (sh.client, sh.subject, sh.opts, sh.progress);
+    let (subject, opts) = (sh.subject, sh.opts);
             // Search results in repositories not known to be related are used as
         // they are: listing their default branches could fail or take long
         // for a huge copy, and could not tell copies apart either.
@@ -328,6 +430,10 @@ async fn sync_commit_range(
             statuses.push(CoverageStatus::Partial);
             reasons.push(f.clone());
         }
+        for unknown in unknown_relations {
+            statuses.push(CoverageStatus::Partial);
+            reasons.push(unknown.clone());
+        }
         if !unresolved.is_empty() {
             statuses.push(CoverageStatus::Partial);
             reasons.push(format!(
@@ -336,13 +442,9 @@ async fn sync_commit_range(
             ));
         }
 
-        // Candidate repositories for this range.
-        let mut candidates: BTreeMap<String, Repository> = BTreeMap::new();
-        for p in pushed {
-            if p.pushed_at.is_some_and(|t| t >= range.start) {
-                candidates.insert(p.repository.id.clone(), p.repository.clone());
-            }
-        }
+        // Candidate repositories for this range. Those from the repository
+        // list come first and were listed already.
+        let mut candidates = pushed_candidates(pushed, range);
         for c in &items {
             candidates
                 .entry(c.repository.id.clone())
@@ -359,67 +461,20 @@ async fn sync_commit_range(
                 candidates.entry(id.clone()).or_insert_with(|| r.clone());
             }
         }
-        // Forks repeat the commits of their upstream repository, and commit
-        // search leaves them out too.
-        let to_list: Vec<Repository> = candidates
-            .into_values()
-            .filter(|r| !r.is_fork)
-            .filter(|r| !opts.public_only || r.visibility.is_public())
-            .collect();
+        candidates.retain(|id, _| !listed.repository_ids.contains(id));
+        let to_list = listable(candidates.into_values(), opts);
+        let total = listed.done + to_list.len();
+        list_default_branches(sh, range, to_list, total, &mut listed).await?;
 
-        let total = to_list.len();
-        let mut done = 0;
-        progress(SyncProgress::Fetching {
-            kind: DataKind::Commits,
-            done,
-            total,
-        });
         let mut found: BTreeMap<EventId, CommitRecord> = BTreeMap::new();
         for c in items {
             found.insert(c.event.event_id.clone(), c);
         }
-        let mut inaccessible: Vec<RepositoryRef> = Vec::new();
-        let mut failed: Vec<String> = Vec::new();
-        let mut stream = futures::stream::iter(to_list.into_iter().map(|repo| async move {
-            let res = client
-                .default_branch_commits(&repo, &subject.login, range)
-                .await;
-            (repo, res)
-        }))
-        .buffer_unordered(opts.concurrency.clamp(1, 16));
-        while let Some((repo, res)) = stream.next().await {
-            done += 1;
-            progress(SyncProgress::Fetching {
-                kind: DataKind::Commits,
-                done,
-                total,
-            });
-            progress(SyncProgress::Detail(res.as_ref().map_or_else(
-                |_| format!("commits in {}: failed", repo.full_name()),
-                |listed| {
-                    format!(
-                        "commits in {}: {} found",
-                        repo.full_name(),
-                        listed.items.len()
-                    )
-                },
-            )));
-            match res {
-                Ok(listed) => {
-                    statuses.push(listed.status);
-                    reasons.extend(listed.reason);
-                    for c in listed.items {
-                        found.entry(c.event.event_id.clone()).or_insert(c);
-                    }
-                }
-                Err(e @ ApiError::Unauthorized) => return Err(e.into()),
-                Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => {
-                    inaccessible.push(RepositoryRef::new(repo.owner.clone(), repo.name));
-                }
-                Err(e) => failed.push(format!("{}: {e}", repo.full_name())),
-            }
+        for c in listed.found {
+            found.entry(c.event.event_id.clone()).or_insert(c);
         }
-        drop(stream);
+        statuses.extend(listed.statuses);
+        reasons.extend(listed.reasons);
 
         persist_commit_range(
             sh,
@@ -431,9 +486,99 @@ async fn sync_commit_range(
             known_repos,
             statuses,
             reasons,
-            inaccessible,
-            failed,
+            listed.inaccessible,
+            listed.failed,
         )
     .await?;
+    Ok(())
+}
+
+/// Repositories of the repository list pushed to since the start of `range`,
+/// by id.
+fn pushed_candidates(pushed: &[PushedRepository], range: Period) -> BTreeMap<String, Repository> {
+    pushed
+        .iter()
+        .filter(|p| p.pushed_at.is_some_and(|t| t >= range.start))
+        .map(|p| (p.repository.id.clone(), p.repository.clone()))
+        .collect()
+}
+
+/// The candidates whose default branch is listed. Forks repeat the commits
+/// of their upstream repository, and commit search leaves them out too.
+fn listable(candidates: impl Iterator<Item = Repository>, opts: &SyncOptions) -> Vec<Repository> {
+    candidates
+        .filter(|r| !r.is_fork)
+        .filter(|r| !opts.public_only || r.visibility.is_public())
+        .collect()
+}
+
+/// Default branch listings of one range.
+#[derive(Default)]
+struct Listings {
+    /// Candidate repositories already handled, listed or not.
+    repository_ids: HashSet<String>,
+    /// Repositories listed so far.
+    done: usize,
+    found: Vec<CommitRecord>,
+    statuses: Vec<CoverageStatus>,
+    reasons: Vec<String>,
+    inaccessible: Vec<RepositoryRef>,
+    failed: Vec<String>,
+}
+
+/// Lists the subject's commits on the default branches of `repos` in
+/// `range` into `listed`, `total` being the number of listings of the range.
+async fn list_default_branches(
+    sh: &Shared<'_, '_, '_>,
+    range: Period,
+    repos: Vec<Repository>,
+    total: usize,
+    listed: &mut Listings,
+) -> Result<()> {
+    let (client, subject, opts, progress) = (sh.client, sh.subject, sh.opts, sh.progress);
+    progress(SyncProgress::Fetching {
+        kind: DataKind::Commits,
+        done: listed.done,
+        total,
+    });
+    let mut stream = futures::stream::iter(repos.into_iter().map(|repo| async move {
+        let res = client
+            .default_branch_commits(&repo, &subject.login, range)
+            .await;
+        (repo, res)
+    }))
+    .buffer_unordered(opts.concurrency.clamp(1, 16));
+    while let Some((repo, res)) = stream.next().await {
+        listed.done += 1;
+        progress(SyncProgress::Fetching {
+            kind: DataKind::Commits,
+            done: listed.done,
+            total,
+        });
+        progress(SyncProgress::Detail(res.as_ref().map_or_else(
+            |_| format!("commits in {}: failed", repo.full_name()),
+            |found| {
+                format!(
+                    "commits in {}: {} found",
+                    repo.full_name(),
+                    found.items.len()
+                )
+            },
+        )));
+        match res {
+            Ok(found) => {
+                listed.statuses.push(found.status);
+                listed.reasons.extend(found.reason);
+                listed.found.extend(found.items);
+            }
+            Err(e @ ApiError::Unauthorized) => return Err(e.into()),
+            Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => {
+                listed
+                    .inaccessible
+                    .push(RepositoryRef::new(repo.owner.clone(), repo.name));
+            }
+            Err(e) => listed.failed.push(format!("{}: {e}", repo.full_name())),
+        }
+    }
     Ok(())
 }

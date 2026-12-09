@@ -5,7 +5,7 @@
 //! with what is missing. Coverage records describe exactly which ranges
 //! were fetched and how completely.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use futures::StreamExt;
@@ -19,8 +19,8 @@ use ghusage_core::model::{
 };
 use ghusage_core::time::Period;
 use ghusage_github::{
-    ApiError, ApiStats, CommitRecord, CommitRef, GitHubClient, IssueKind, IssueRef, PrBundle,
-    PushedRepository,
+    ApiError, ApiStats, CommitRecord, CommitRef, GitHubClient, IssueKind, IssueRef,
+    PULL_REQUEST_BATCH, PrBundle, PushedRepository, Viewer,
 };
 use ghusage_storage::{CommitStats, PrCommitLink, PrSnapshot, Store, WriteBatch};
 use jiff::{SignedDuration, Timestamp};
@@ -115,6 +115,11 @@ pub struct SyncReport {
     pub issues_unchanged: u64,
     /// Errors encountered while fetching individual resources.
     pub failures: Vec<String>,
+    /// Phases (pull requests, commits or issues) that failed as a whole,
+    /// with the error, such as `issue sync failed: ...`. Each is in `failures` too; the other phases still
+    /// ran to the end.
+    #[serde(skip)]
+    pub failed_phases: Vec<String>,
     /// Coverage records written by the run.
     pub coverage: Vec<CoverageRecord>,
     /// API request statistics for the run.

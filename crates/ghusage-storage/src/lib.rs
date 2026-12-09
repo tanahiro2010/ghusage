@@ -212,7 +212,9 @@ pub struct SyncRun {
     pub started_at: Timestamp,
     /// Run completion time, when finished.
     pub finished_at: Option<Timestamp>,
-    /// `running`, `success`, `partial`, `failed`.
+    /// `running`, `success`, `partial` (finished with some data missing),
+    /// `incomplete` (a whole phase, such as the issue search, failed; the
+    /// others finished) or `failed`.
     pub status: String,
     /// Start of the requested period, when supplied.
     pub period_start: Option<Timestamp>,
@@ -267,6 +269,7 @@ pub struct Store {
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const SQLITE_CACHE_SIZE_KIB: i32 = 32 * 1024;
 
 /// Turns SQLite corruption codes into [`StorageError::Corrupt`] with a
 /// message that tells the user what to do.
@@ -288,6 +291,8 @@ fn configure(conn: &Connection) -> Result<()> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    // A larger page cache reduces repeated reads when the TUI loads reports.
+    conn.pragma_update(None, "cache_size", -SQLITE_CACHE_SIZE_KIB)?;
     Ok(())
 }
 
@@ -341,8 +346,61 @@ pub fn create_private_dir(dir: &Path) -> Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(dir)?;
-    restrict_to_user(dir, 0o700);
+    restrict_dir_to_user(dir);
     Ok(())
+}
+
+/// Like [`create_private_dir`], but also makes an existing `dir` readable
+/// only by the user. Only for a directory that ghusage owns, never for one
+/// the user chose.
+pub fn create_or_restrict_private_dir(dir: &Path) -> Result<()> {
+    create_private_dir(dir)?;
+    restrict_dir_to_user(dir);
+    Ok(())
+}
+
+/// Best effort: on Unix, makes the directory `dir` readable only by the
+/// user (`0700`). A symbolic link at `dir` is never followed: the directory
+/// is opened without following one and its permissions are changed through
+/// that handle, so replacing `dir` with a link cannot redirect the change.
+fn restrict_dir_to_user(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let Ok(handle) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir)
+        else {
+            return;
+        };
+        if let Ok(meta) = handle.metadata()
+            && meta.is_dir()
+            && meta.permissions().mode() & 0o777 != 0o700
+            && meta.permissions().mode() & 0o200 != 0
+        {
+            drop(handle.set_permissions(std::fs::Permissions::from_mode(0o700)));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// On Unix, returns the permission bits of `dir` when other users (its
+/// group or everyone) can access it. `None` elsewhere or when it is private.
+#[must_use]
+pub fn shared_dir_mode(dir: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir).ok()?.permissions().mode() & 0o777;
+        (mode & 0o077 != 0).then_some(mode)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
 }
 
 /// Best effort: on Unix, sets `path`'s permission bits to `mode`. Fails
@@ -428,6 +486,30 @@ mod tests {
         .unwrap();
         assert!(
             plan[0].contains("activity_events_parent_pr"),
+            "unexpected plan: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn snapshot_events_are_found_through_the_parent_index_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let plan: Vec<String> = query_list(
+            &store.conn,
+            &format!("EXPLAIN QUERY PLAN {SNAPSHOT_EVENTS_SQL}"),
+            params!["PR_x", "R_x", "abc", "check_run", "commit_status"],
+            |r| Ok(r.get::<_, String>(3)?),
+        )
+        .unwrap();
+        let events: Vec<&String> = plan
+            .iter()
+            .filter(|step| step.contains(" activity_events"))
+            .collect();
+        assert_eq!(events.len(), 2, "unexpected plan: {plan:?}");
+        assert!(
+            events
+                .iter()
+                .all(|step| step.contains("USING INDEX activity_events_parent_pr")),
             "unexpected plan: {plan:?}"
         );
     }

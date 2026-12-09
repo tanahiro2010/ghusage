@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
@@ -14,7 +14,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValu
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::activity::{self, Activity};
 use crate::{ApiError, ApiStats, ClientConfig, Credentials, Secret};
@@ -79,9 +79,164 @@ enum Decision {
     Retry {
         delay: Duration,
         error: ApiError,
-        rate_limit: bool,
+        /// Set when the wait is for a rate limit.
+        rate_limit: Option<RateLimitWait>,
     },
     Fail(ApiError),
+}
+
+/// Why a request waits for a rate limit.
+struct RateLimitWait {
+    /// `primary`, `secondary`, `retry-after` or `too-many-requests`, for
+    /// the debug log.
+    kind: &'static str,
+    /// The response names the search rate limit (`x-ratelimit-resource:
+    /// search`).
+    search: bool,
+    /// Only built when debug logging is enabled.
+    detail: Option<RateLimitDetail>,
+}
+
+/// Rate-limit headers and the error message of a limited response, made
+/// safe to print: control characters removed and lengths bounded. Never
+/// holds request headers.
+#[derive(Default)]
+struct RateLimitDetail {
+    remaining: Option<String>,
+    resource: Option<String>,
+    used: Option<String>,
+    retry_after: Option<String>,
+    message: Option<String>,
+}
+
+impl RateLimitDetail {
+    fn new(headers: &HeaderMap, message: Option<&str>) -> Self {
+        let header = |name: &str| header_str(headers, name).map(|v| log_safe(v, 40));
+        Self {
+            remaining: header("x-ratelimit-remaining"),
+            resource: header("x-ratelimit-resource"),
+            used: header("x-ratelimit-used"),
+            retry_after: header("retry-after"),
+            message: message.map(|m| log_safe(m, 160)),
+        }
+    }
+
+    /// The details for the retry log line, or `None` without building them
+    /// when debug logging is off.
+    fn for_log(headers: &HeaderMap, message: impl FnOnce() -> Option<String>) -> Option<Self> {
+        tracing::enabled!(tracing::Level::DEBUG).then(|| Self::new(headers, message().as_deref()))
+    }
+}
+
+/// Untrusted text for a log line: one line without control characters,
+/// at most `max` characters.
+fn log_safe(s: &str, max: usize) -> String {
+    truncate(&ghusage_core::sanitize::sanitize_line(s), max)
+}
+
+/// The operation name of a GraphQL document (`PullRequestDetail` in
+/// `query PullRequestDetail($owner: String!) {...}`), if it has one.
+pub(crate) fn graphql_operation(query: &str) -> Option<&str> {
+    let name = query
+        .split_whitespace()
+        .skip_while(|w| *w != "query" && *w != "mutation")
+        .nth(1)?;
+    let name = name.split(['(', '{']).next().unwrap_or(name);
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some(name)
+}
+
+/// Holds search requests after one of them was rate limited.
+///
+/// Searches share one limit, so when one is limited, the others would be
+/// too. Every search, including the retries of the limited ones and the
+/// ones started later, waits until the end of the longest wait GitHub asked
+/// for. After that the searches are sent one at a time, at least `spacing`
+/// apart, until `recover_until`: the limited requests and the ones that
+/// piled up during the wait would otherwise all go out at the same moment
+/// and be limited again. A search that started waiting before
+/// `recover_until` keeps to the spacing after it too. Requests that are not
+/// searches never pass through here, and while no search was limited the
+/// gate lets every search through at once.
+///
+/// A search takes its turn only when it is sent, once it also holds a
+/// request slot, so a search dropped while waiting leaves nothing behind
+/// and searches that waited for a slot do not go out together when one
+/// frees up.
+#[derive(Default)]
+struct SearchGate {
+    state: Mutex<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// No search is sent before this.
+    paused_until: Option<Instant>,
+    /// Searches are paced until this (never before `paused_until`).
+    recover_until: Option<Instant>,
+    /// When the last paced search was sent.
+    last_sent: Option<Instant>,
+}
+
+impl SearchGate {
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds every search for at least `delay` from now, then paces them
+    /// for `pacing` after the wait. Returns how long the searches are held
+    /// from now.
+    fn pause(&self, delay: Duration, pacing: Duration) -> Duration {
+        let now = Instant::now();
+        let mut s = self.state();
+        let until = s.paused_until.map_or(now + delay, |p| p.max(now + delay));
+        s.paused_until = Some(until);
+        s.recover_until = Some(until + pacing);
+        drop(s);
+        until - now
+    }
+
+    /// When the next search may be sent, at least `spacing` after the
+    /// previous paced one, or `None` when searches are not paced. `paced`
+    /// stays set once a search has been paced, so a search that started
+    /// waiting during the pacing keeps to the spacing after it too.
+    fn next(s: &GateState, now: Instant, spacing: Duration, paced: &mut bool) -> Option<Instant> {
+        *paced |= s.recover_until.is_some_and(|t| t > now);
+        paced.then(|| {
+            [s.paused_until, s.last_sent.map(|t| t + spacing)]
+                .into_iter()
+                .flatten()
+                .fold(now, Instant::max)
+        })
+    }
+
+    /// Waits until a search may be sent. Takes no turn: another search may
+    /// still take this one first.
+    async fn ready(&self, spacing: Duration, paced: &mut bool) {
+        loop {
+            let now = Instant::now();
+            let next = Self::next(&self.state(), now, spacing, paced);
+            let next = match next {
+                Some(next) if next > now => next,
+                _ => return,
+            };
+            tokio::time::sleep_until(next.into()).await;
+        }
+    }
+
+    /// Takes the turn to send a search now, if it is free.
+    fn take_turn(&self, spacing: Duration, paced: &mut bool) -> bool {
+        let mut s = self.state();
+        let now = Instant::now();
+        match Self::next(&s, now, spacing, paced) {
+            None => true,
+            Some(next) if next <= now => {
+                s.last_sent = Some(now);
+                true
+            }
+            Some(_) => false,
+        }
+    }
 }
 
 pub(crate) struct Transport {
@@ -94,6 +249,7 @@ pub(crate) struct Transport {
     api_base: Url,
     graphql_url: Url,
     jitter_state: AtomicU64,
+    search_gate: SearchGate,
 }
 
 impl Transport {
@@ -128,6 +284,7 @@ impl Transport {
             api_base,
             graphql_url,
             jitter_state: AtomicU64::new(seed),
+            search_gate: SearchGate::default(),
         })
     }
 
@@ -159,7 +316,7 @@ impl Transport {
 
     /// `GET` returning parsed JSON and the response headers.
     pub(crate) async fn get_json(&self, url: &Url) -> Result<(Value, HeaderMap), ApiError> {
-        let resp = self.send(Method::GET, url, None, false).await?;
+        let resp = self.send(Method::GET, url, None, None).await?;
         let value = parse_json(&resp.body, url)?;
         Ok((value, resp.headers))
     }
@@ -267,40 +424,75 @@ impl Transport {
         }))
         .map_err(|_| ApiError::InvalidResponse("failed to encode GraphQL request".into()))?;
         let url = self.graphql_url.clone();
-        let resp = self.send(Method::POST, &url, Some(&body), true).await?;
+        let operation = Some(graphql_operation(query).unwrap_or("anonymous"));
+        let resp = self
+            .send(Method::POST, &url, Some(&body), operation)
+            .await?;
         let value = parse_json(&resp.body, &url)?;
         if !value.is_object() {
             return Err(ApiError::InvalidResponse(
                 "GraphQL response is not an object".into(),
             ));
         }
+        if let Some(cost) = graphql_cost(&value) {
+            self.with_stats(|s| s.graphql_points += cost);
+        }
         serde_json::from_value::<GraphqlResponse>(value)
             .map_err(|e| ApiError::InvalidResponse(format!("GraphQL response: {e}")))
     }
 
+    /// Whether `url` is a REST search (`/search/...` under the API base).
+    fn is_search(&self, url: &Url) -> bool {
+        url.origin() == self.api_base.origin()
+            && url
+                .path()
+                .strip_prefix(self.api_base.path().trim_end_matches('/'))
+                .is_some_and(|rest| rest.starts_with("/search/"))
+    }
+
+    /// The minute GitHub asks clients to wait after a secondary rate limit,
+    /// scaled by the backoff base like the other waits.
+    fn minute(&self) -> Duration {
+        self.config.backoff_base.saturating_mul(60).min(MAX_BACKOFF)
+    }
+
     /// Sends a request with retries. Returns only 2xx responses.
+    /// `operation` is set for GraphQL requests: the operation name, shown
+    /// in the debug log.
+    ///
+    /// Searches pass through the [`SearchGate`]: a rate limit on one holds
+    /// all of them. Searches are paced two backoff bases apart (two seconds
+    /// by default, the search limit's 30 requests a minute) for a minute
+    /// after the wait.
     async fn send(
         &self,
         method: Method,
         url: &Url,
         body: Option<&[u8]>,
-        graphql: bool,
+        operation: Option<&str>,
     ) -> Result<RawResponse, ApiError> {
+        let graphql = operation.is_some();
         let max_attempts = self.config.max_attempts.max(1);
+        let mut search = self.is_search(url);
+        let spacing = self.config.backoff_base.saturating_mul(2);
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
-            let decision = match self.attempt(&method, url, body).await {
+            let (permit, held) = self.slot(search, spacing).await?;
+            let decision = match self
+                .attempt(permit, &method, url, body, operation, held)
+                .await
+            {
                 Ok(resp) => self.decide(resp, url, &method, attempt, graphql),
                 Err(AttemptError::Timeout) => Decision::Retry {
                     delay: self.backoff(attempt),
                     error: ApiError::Timeout { attempts: attempt },
-                    rate_limit: false,
+                    rate_limit: None,
                 },
                 Err(AttemptError::Network(msg)) => Decision::Retry {
                     delay: self.backoff(attempt),
                     error: ApiError::Network(msg),
-                    rate_limit: false,
+                    rate_limit: None,
                 },
                 Err(AttemptError::TooLarge) => Decision::Fail(ApiError::TooLarge {
                     limit: self.config.max_response_bytes,
@@ -314,38 +506,95 @@ impl Transport {
                     error,
                     rate_limit,
                 } => {
+                    search |= rate_limit.as_ref().is_some_and(|w| w.search);
+                    // A rate-limited search holds the other searches too,
+                    // even when this one gives up.
+                    let search_pause = (search && rate_limit.is_some())
+                        .then(|| self.search_gate.pause(delay, self.minute()));
                     if attempt >= max_attempts {
                         return Err(error);
                     }
+                    let detail = rate_limit.as_ref().and_then(|w| w.detail.as_ref());
                     tracing::debug!(
                         attempt,
-                        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                        delay_ms = millis(delay),
                         path = url.path(),
+                        operation,
+                        wait = rate_limit.as_ref().map(|w| w.kind),
+                        search_pause_ms = search_pause.map(millis),
+                        ratelimit_resource = detail.and_then(|d| d.resource.as_deref()),
+                        ratelimit_remaining = detail.and_then(|d| d.remaining.as_deref()),
+                        ratelimit_used = detail.and_then(|d| d.used.as_deref()),
+                        retry_after = detail.and_then(|d| d.retry_after.as_deref()),
+                        error_message = detail.and_then(|d| d.message.as_deref()),
                         "retrying GitHub request"
                     );
                     self.with_stats(|s| {
                         s.retries += 1;
-                        if rate_limit {
+                        if rate_limit.is_some() {
                             s.rate_limit_waits += 1;
                         }
                     });
-                    tokio::time::sleep(delay).await;
+                    // A search waits at the gate, which holds it at least
+                    // as long.
+                    if search_pause.is_none() {
+                        tokio::time::sleep(delay).await;
+                    }
                 }
             }
         }
     }
 
+    /// Waits for a request slot and, for a search, its turn at the
+    /// [`SearchGate`]. The turn is taken while the slot is held, so the
+    /// spacing holds from when the searches are actually sent. A search
+    /// never holds a slot while it waits at the gate: that would hold up
+    /// requests that are not searches. Returns the slot and how long the
+    /// gate held the search (zero for other requests), for the debug log.
+    async fn slot(
+        &self,
+        search: bool,
+        spacing: Duration,
+    ) -> Result<(SemaphorePermit<'_>, Duration), ApiError> {
+        let start = Instant::now();
+        let mut paced = false;
+        loop {
+            if search {
+                self.search_gate.ready(spacing, &mut paced).await;
+            }
+            let permit = self
+                .semaphore
+                .acquire()
+                .await
+                .map_err(|_| ApiError::Network("client is shutting down".into()))?;
+            if !search {
+                return Ok((permit, Duration::ZERO));
+            }
+            if self.search_gate.take_turn(spacing, &mut paced) {
+                let held = if paced {
+                    start.elapsed()
+                } else {
+                    Duration::ZERO
+                };
+                return Ok((permit, held));
+            }
+            // Another search took the turn while this one waited for the
+            // slot; give the slot back and wait for the next turn.
+            drop(permit);
+        }
+    }
+
+    /// One attempt, holding `_permit`. `held` is how long the search gate
+    /// held it, for the debug log.
     async fn attempt(
         &self,
+        _permit: SemaphorePermit<'_>,
         method: &Method,
         url: &Url,
         body: Option<&[u8]>,
+        operation: Option<&str>,
+        held: Duration,
     ) -> Result<Attempted, AttemptError> {
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| AttemptError::Network("client is shutting down".into()))?;
         let _running = self.activity.start(activity::label(url, body));
         let started = Instant::now();
         let limit = self.config.max_response_bytes;
@@ -393,14 +642,38 @@ impl Transport {
             .unwrap_or_else(|_| Err(AttemptError::Timeout));
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let bytes = result.as_ref().map_or(0, |r| r.body.len() as u64);
-        tracing::debug!(
-            %method,
-            path = url.path(),
-            status = result.as_ref().map_or(0, |r| r.status),
-            elapsed_ms = elapsed,
-            bytes,
-            "GitHub request"
-        );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            // Rate-limit details of a limited response.
+            let detail = result
+                .as_ref()
+                .ok()
+                .filter(|r| matches!(r.status, 403 | 429))
+                .map(|r| RateLimitDetail::new(&r.headers, body_message(&r.body).as_deref()));
+            let detail = detail.as_ref();
+            // The points a GraphQL query used, as its response reports them.
+            let graphql_cost = result
+                .as_ref()
+                .ok()
+                .filter(|r| operation.is_some() && (200..300).contains(&r.status))
+                .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
+                .and_then(|v| graphql_cost(&v));
+            tracing::debug!(
+                %method,
+                path = url.path(),
+                operation,
+                search_gate_ms = (!held.is_zero()).then(|| millis(held)),
+                status = result.as_ref().map_or(0, |r| r.status),
+                elapsed_ms = elapsed,
+                bytes,
+                graphql_cost,
+                ratelimit_resource = detail.and_then(|d| d.resource.as_deref()),
+                ratelimit_remaining = detail.and_then(|d| d.remaining.as_deref()),
+                ratelimit_used = detail.and_then(|d| d.used.as_deref()),
+                retry_after = detail.and_then(|d| d.retry_after.as_deref()),
+                error_message = detail.and_then(|d| d.message.as_deref()),
+                "GitHub request"
+            );
+        }
         self.with_stats(|s| {
             s.requests += 1;
             s.total_api_time_ms += elapsed;
@@ -425,17 +698,20 @@ impl Transport {
         let path = url.path().to_string();
         if (200..300).contains(&status) {
             if graphql && graphql_rate_limited(&body) {
-                return self.primary_limit(&headers, attempt);
+                let detail =
+                    RateLimitDetail::for_log(&headers, || graphql_rate_limit_message(&body));
+                return self.primary_limit(&headers, attempt, detail);
             }
             return Decision::Done(RawResponse { headers, body });
         }
         match status {
             401 => Decision::Fail(ApiError::Unauthorized),
             403 | 429 => {
-                if header_str(&headers, "x-ratelimit-remaining") == Some("0") {
-                    return self.primary_limit(&headers, attempt);
-                }
                 let message = body_message(&body);
+                let detail = RateLimitDetail::for_log(&headers, || message.clone());
+                if header_str(&headers, "x-ratelimit-remaining") == Some("0") {
+                    return self.primary_limit(&headers, attempt, detail);
+                }
                 if let Some(secs) =
                     header_str(&headers, "retry-after").and_then(|v| v.trim().parse::<u64>().ok())
                 {
@@ -452,7 +728,11 @@ impl Transport {
                         error: ApiError::RateLimited {
                             reset_at: Some(reset_at),
                         },
-                        rate_limit: true,
+                        rate_limit: Some(RateLimitWait {
+                            kind: "retry-after",
+                            search: search_resource(&headers),
+                            detail,
+                        }),
                     };
                 }
                 let secondary = message.as_deref().is_some_and(|m| {
@@ -463,8 +743,7 @@ impl Transport {
                     // Without Retry-After GitHub asks clients to wait at least a
                     // minute; scale that by the backoff base.
                     let delay = if secondary {
-                        let minute = self.config.backoff_base.saturating_mul(60);
-                        minute.max(self.backoff(attempt)).min(MAX_BACKOFF)
+                        self.minute().max(self.backoff(attempt)).min(MAX_BACKOFF)
                     } else {
                         self.backoff(attempt)
                     };
@@ -474,7 +753,15 @@ impl Transport {
                     return Decision::Retry {
                         delay,
                         error: ApiError::RateLimited { reset_at: None },
-                        rate_limit: true,
+                        rate_limit: Some(RateLimitWait {
+                            kind: if secondary {
+                                "secondary"
+                            } else {
+                                "too-many-requests"
+                            },
+                            search: search_resource(&headers),
+                            detail,
+                        }),
                     };
                 }
                 let detail = message.unwrap_or_else(|| "forbidden".into());
@@ -487,7 +774,7 @@ impl Transport {
                     status,
                     attempts: attempt,
                 },
-                rate_limit: false,
+                rate_limit: None,
             },
             _ => Decision::Fail(ApiError::Http {
                 status,
@@ -498,7 +785,12 @@ impl Transport {
 
     /// Primary rate limit exhausted: wait for `x-ratelimit-reset` when it is
     /// within the allowed wait, otherwise give up.
-    fn primary_limit(&self, headers: &HeaderMap, attempt: u32) -> Decision {
+    fn primary_limit(
+        &self,
+        headers: &HeaderMap,
+        attempt: u32,
+        detail: Option<RateLimitDetail>,
+    ) -> Decision {
         let reset_at = header_str(headers, "x-ratelimit-reset")
             .and_then(|v| v.trim().parse::<i64>().ok())
             .and_then(|secs| Timestamp::from_second(secs).ok());
@@ -516,7 +808,11 @@ impl Transport {
         Decision::Retry {
             delay,
             error: ApiError::RateLimited { reset_at },
-            rate_limit: true,
+            rate_limit: Some(RateLimitWait {
+                kind: "primary",
+                search: search_resource(headers),
+                detail,
+            }),
         }
     }
 
@@ -556,6 +852,16 @@ fn parse_json(body: &[u8], url: &Url) -> Result<Value, ApiError> {
         .map_err(|_| ApiError::InvalidResponse(format!("invalid JSON from {}", url.path())))
 }
 
+/// Whether a response names the search rate limit.
+fn search_resource(headers: &HeaderMap) -> bool {
+    header_str(headers, "x-ratelimit-resource").is_some_and(|r| r.trim() == "search")
+}
+
+/// Whole milliseconds of `d`, for the debug log.
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
@@ -566,6 +872,26 @@ fn body_message(body: &[u8]) -> Option<String> {
     v.get("message")
         .and_then(|m| m.as_str())
         .map(|m| truncate(m, 300))
+}
+
+/// The message of the `RATE_LIMITED` error in a GraphQL response. Other
+/// errors are skipped: their messages can name private repositories.
+fn graphql_rate_limit_message(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    v.get("errors")?
+        .as_array()?
+        .iter()
+        .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("RATE_LIMITED"))
+        .find_map(|e| e.get("message").and_then(|m| m.as_str()))
+        .map(|m| truncate(m, 300))
+}
+
+/// The rate-limit points a GraphQL response reports for its query
+/// (`data.rateLimit.cost`, asked for by every query document).
+fn graphql_cost(response: &Value) -> Option<u64> {
+    response
+        .pointer("/data/rateLimit/cost")
+        .and_then(Value::as_u64)
 }
 
 fn graphql_rate_limited(body: &[u8]) -> bool {
@@ -695,6 +1021,46 @@ mod tests {
             assert!(d <= Duration::from_secs(60), "attempt {attempt}: {d:?}");
             assert!(d >= Duration::from_secs(30), "attempt {attempt}: {d:?}");
         }
+    }
+
+    #[test]
+    fn graphql_operation_names_are_read_from_the_document() {
+        assert_eq!(
+            graphql_operation("query PullRequestDetail($owner: String!) { x }"),
+            Some("PullRequestDetail")
+        );
+        assert_eq!(
+            graphql_operation("fragment F on User { login }\nquery Viewer { viewer { ...F } }"),
+            Some("Viewer")
+        );
+        assert_eq!(
+            graphql_operation("query Viewer{ viewer { login } }"),
+            Some("Viewer")
+        );
+        assert_eq!(
+            graphql_operation("mutation AddStar($id: ID!) { x }"),
+            Some("AddStar")
+        );
+        assert_eq!(graphql_operation("query { viewer { login } }"), None);
+        assert_eq!(graphql_operation("{ viewer { login } }"), None);
+    }
+
+    #[test]
+    fn rate_limit_details_are_safe_to_print() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-resource", HeaderValue::from_static("graphql"));
+        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("12"));
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer secret"));
+        let long = format!("limited\u{1b}[2J{}", "x".repeat(500));
+        let d = RateLimitDetail::new(&headers, Some(&long));
+        assert_eq!(d.resource.as_deref(), Some("graphql"));
+        assert_eq!(d.remaining.as_deref(), Some("12"));
+        assert_eq!(d.used, None);
+        assert_eq!(d.retry_after, None);
+        let message = d.message.unwrap();
+        assert!(message.starts_with("limited"));
+        assert!(!message.contains('\u{1b}'));
+        assert!(message.chars().count() <= 161);
     }
 
     #[test]
