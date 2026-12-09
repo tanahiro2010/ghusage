@@ -1,5 +1,6 @@
 //! Read-only checks against the real GitHub API. Ignored by default; run
-//! with `GHUSAGE_LIVE_TESTS=1 cargo test -p ghusage-github --test live -- --ignored`.
+//! with
+//! `GHUSAGE_LIVE_TESTS=1 cargo test -p ghusage-github --test github_portable -- --ignored live::`.
 //! Credentials come from `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`.
 
 use ghusage_core::coverage::CoverageStatus;

@@ -1,12 +1,10 @@
 //! The debug log of GitHub requests: what it shows to diagnose a slow or
 //! failing sync, and what it must never show.
 
-mod common;
-
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use common::*;
+use crate::common::*;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};

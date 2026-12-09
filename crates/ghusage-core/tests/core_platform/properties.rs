@@ -5,13 +5,7 @@
 //! Failing cases are saved under `proptest-regressions/` and replayed first on
 //! the next run.
 
-#[expect(
-    dead_code,
-    reason = "Shared fixtures are compiled separately for each integration test target, and this target uses only a subset."
-)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_core::coverage::{CoverageRecord, CoverageStatus, DataKind, summarize};
 use ghusage_core::metrics::{
     self, BucketSummary, CommitDateBasis, Dataset, Filter, Options, Participation, PrRow, PrSort,

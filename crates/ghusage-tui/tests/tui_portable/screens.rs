@@ -1,12 +1,6 @@
 //! Rendering of every screen from synthetic data.
 
-#[expect(
-    dead_code,
-    reason = "Shared fixtures are compiled separately for each integration test target, and this target uses only a subset."
-)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_app::report::{self, QueryContext, ReportKind};
 use ghusage_core::metrics::{CommitDateBasis, Filter};
 use ghusage_tui::app::Screen;

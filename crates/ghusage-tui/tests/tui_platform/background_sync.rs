@@ -1,15 +1,9 @@
 //! Messages from the background sync update the UI without blocking it.
 
-#[expect(
-    dead_code,
-    reason = "Shared fixtures are compiled separately for each integration test target, and this target uses only a subset."
-)]
-mod common;
-
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use common::*;
+use crate::common::*;
 use ghusage_tui::app::Screen;
 use ghusage_tui::background::SyncMsg;
 

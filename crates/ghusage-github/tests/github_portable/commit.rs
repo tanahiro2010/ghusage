@@ -1,8 +1,6 @@
 //! Fetching one commit with its files and diff over REST.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_core::commit::FileStatus;
 use ghusage_core::model::Visibility;
 use ghusage_github::ApiError;

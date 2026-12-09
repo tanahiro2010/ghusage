@@ -1,13 +1,11 @@
 //! Transport behavior: headers, retries, rate limits, timeouts, size
 //! limits, concurrency and error hygiene.
 
-mod common;
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use common::*;
+use crate::common::*;
 use ghusage_github::{ApiError, ClientConfig, GitHubClient};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

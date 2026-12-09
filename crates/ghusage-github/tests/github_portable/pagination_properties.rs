@@ -2,11 +2,9 @@
 //! fails, the result is an error or is reported as not complete; only when
 //! every page succeeds is it complete, with every item.
 
-mod common;
-
 use std::collections::HashSet;
 
-use common::*;
+use crate::common::*;
 use ghusage_core::coverage::CoverageStatus;
 use ghusage_core::model::{Collection, EventType};
 use proptest::prelude::*;

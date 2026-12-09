@@ -96,16 +96,25 @@ async fn persist_commit_range(
         ..Default::default()
     };
     add_commits(&mut batch, found.into_values().collect());
+    // Repositories whose permission is unknown are looked up concurrently,
+    // and the answers used in the order of the batch.
+    let lookups: Vec<RepositoryRef> = batch
+        .repositories
+        .iter()
+        .filter(|repo| {
+            known_permission(known_repos, repo).is_none() && repo.viewer_permission.is_none()
+        })
+        .map(|repo| RepositoryRef::new(repo.owner.clone(), repo.name.clone()))
+        .collect();
+    let mut details = repository_details(client, opts, lookups).await.into_iter();
     for repo in &mut batch.repositories {
-        if let Some(known) = known_repos.get(&repo.id)
-            && known.viewer_permission.is_some()
-        {
-            repo.viewer_permission.clone_from(&known.viewer_permission);
+        if let Some(permission) = known_permission(known_repos, repo) {
+            repo.viewer_permission = Some(permission);
             repo.accessible = true;
             continue;
         }
         if repo.viewer_permission.is_none() {
-            match client.repository(&repo.owner, &repo.name).await {
+            match details.next().expect("one lookup per repository") {
                 Ok(full) => *repo = full,
                 Err(e @ ApiError::Unauthorized) => return Err(e.into()),
                 Err(_) => {}
@@ -128,6 +137,17 @@ async fn persist_commit_range(
     sh.report.borrow_mut().coverage.push(rec);
     Ok(())
 }
+
+/// The viewer's permission on `repo` if a known repository has it.
+fn known_permission(
+    known_repos: &HashMap<String, Repository>,
+    repo: &Repository,
+) -> Option<String> {
+    known_repos
+        .get(&repo.id)
+        .and_then(|known| known.viewer_permission.clone())
+}
+
 /// Finds a repository by owner and name among known ones.
 fn find_repo<'a>(
     repos: &'a HashMap<String, Repository>,
@@ -173,15 +193,38 @@ impl Related<'_> {
     }
 }
 
+/// Repository details of `repos`, looked up concurrently (up to the
+/// sync's concurrency), in the order of `repos`.
+async fn repository_details(
+    client: &GitHubClient,
+    opts: &SyncOptions,
+    repos: Vec<RepositoryRef>,
+) -> Vec<std::result::Result<Repository, ApiError>> {
+    futures::stream::iter(
+        repos
+            .into_iter()
+            .map(|r| async move { client.repository(&r.owner, &r.name).await }),
+    )
+    .buffered(opts.concurrency.clamp(1, 16))
+    .collect()
+    .await
+}
+
 /// Resolves repositories referenced by pull requests into repository ids.
+/// Those not known locally are looked up concurrently, each name once.
 async fn resolve_pr_repositories(
     client: &GitHubClient,
+    opts: &SyncOptions,
     known_repos: &mut HashMap<String, Repository>,
     pushed: &[PushedRepository],
     pr_repos: &[RepositoryRef],
 ) -> Result<(HashSet<String>, Vec<String>)> {
     let mut ids = HashSet::new();
-    let mut unresolved = Vec::new();
+    // References not known locally with their lowercase names, and the
+    // repositories to look up, one per name.
+    let mut remote = Vec::new();
+    let mut lookups: Vec<RepositoryRef> = Vec::new();
+    let mut lookup_names: Vec<String> = Vec::new();
     for reference in pr_repos {
         let (owner, name) = (&reference.owner, &reference.name);
         let local = find_repo(known_repos, owner, name).cloned().or_else(|| {
@@ -196,13 +239,31 @@ async fn resolve_pr_repositories(
             known_repos.entry(repo.id.clone()).or_insert(repo);
             continue;
         }
-        match client.repository(owner, name).await {
+        let key = format!("{owner}/{name}").to_ascii_lowercase();
+        if !lookup_names.contains(&key) {
+            lookup_names.push(key.clone());
+            lookups.push(reference.clone());
+        }
+        remote.push((reference, key));
+    }
+    let details: HashMap<String, _> = lookup_names
+        .into_iter()
+        .zip(repository_details(client, opts, lookups).await)
+        .collect();
+    if details
+        .values()
+        .any(|d| matches!(d, Err(ApiError::Unauthorized)))
+    {
+        return Err(ApiError::Unauthorized.into());
+    }
+    let mut unresolved = Vec::new();
+    for (reference, key) in remote {
+        match &details[&key] {
             Ok(repo) => {
                 ids.insert(repo.id.clone());
-                known_repos.insert(repo.id.clone(), repo);
+                known_repos.insert(repo.id.clone(), repo.clone());
             }
-            Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized.into()),
-            Err(_) => unresolved.push(format!("{owner}/{name}")),
+            Err(_) => unresolved.push(format!("{}/{}", reference.owner, reference.name)),
         }
     }
     Ok((ids, unresolved))
@@ -294,7 +355,7 @@ async fn sync_commits(
     });
     // Repositories of pull requests found by this sync.
     let (pr_repo_ids, unresolved) =
-        resolve_pr_repositories(client, known_repos, &pushed, &pr_repos).await?;
+        resolve_pr_repositories(client, opts, known_repos, &pushed, &pr_repos).await?;
     let issue_repos = issue_repos.await.unwrap_or_else(|_| {
         unknown_relations
             .push("repositories of issues unknown (issue search failed)".to_owned());
