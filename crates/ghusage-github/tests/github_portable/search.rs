@@ -1,8 +1,6 @@
 //! Commit and issue discovery through the search API.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_core::coverage::CoverageStatus;
 use ghusage_core::model::{ActorKind, EventId, EventType, Source, Visibility};
 use ghusage_github::{ApiError, IssueKind};

@@ -1,13 +1,7 @@
 //! Errors opening the cache are returned as application errors, with the
 //! same exit codes as other commands, before the terminal is touched.
 
-#[expect(
-    dead_code,
-    reason = "Shared fixtures are compiled separately for each integration test target, and this target uses only a subset."
-)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_app::session::SessionConfig;
 use ghusage_app::{AppError, exit};
 use ghusage_core::metrics::Filter;

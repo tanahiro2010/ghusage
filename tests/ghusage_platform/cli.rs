@@ -1,6 +1,6 @@
 //! Acceptance tests against the built `ghusage` binary.
 
-mod support;
+use crate::support;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
