@@ -1,12 +1,6 @@
 //! The commit list of a pull request.
 
-#[expect(
-    dead_code,
-    reason = "Shared fixtures are compiled separately for each integration test target, and this target uses only a subset."
-)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_core::metrics::{pr_commit_rows, pr_detail};
 use ghusage_core::model::Visibility;
 

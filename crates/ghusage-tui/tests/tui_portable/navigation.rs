@@ -1,12 +1,6 @@
 //! Key presses and the state changes they cause.
 
-#[expect(
-    dead_code,
-    reason = "Shared fixtures are compiled separately for each integration test target, and this target uses only a subset."
-)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_core::metrics::{Ownership, ReviewDirection, VisibilityFilter};
 use ghusage_core::time::resolve_period;
 use ghusage_tui::app::{
@@ -260,7 +254,7 @@ fn q_and_ctrl_c_quit() {
     let mut app = app();
     assert_eq!(app.handle_key(key('q')), Some(Effect::Quit));
     assert!(app.should_quit);
-    let mut app = common::app();
+    let mut app = crate::common::app();
     let e = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
     assert_eq!(e, Some(Effect::Quit));
 }

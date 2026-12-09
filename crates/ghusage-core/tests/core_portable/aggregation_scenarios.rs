@@ -1,9 +1,7 @@
 //! Hand-built activity datasets with expected results worked out by hand from
 //! the product's metric definitions.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_core::coverage::{CoverageRecord, CoverageStatus, DataKind, summarize};
 use ghusage_core::metrics::{
     self, CommitDateBasis, Dataset, Filter, Ownership, Participation, PrRow, PrSort, RepoSummary,

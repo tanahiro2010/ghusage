@@ -2,13 +2,7 @@
 //! boundaries, Monday-start weeks, calendar months, month/year ends, leap
 //! days and daylight-saving transitions.
 
-#[expect(
-    dead_code,
-    reason = "Shared fixtures are compiled separately for each integration test target, and this target uses only a subset."
-)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_core::metrics::{self, summary};
 use ghusage_core::model::Visibility;
 use ghusage_core::time::{Granularity, Period, bucket_key, buckets, parse_bound, resolve_period};

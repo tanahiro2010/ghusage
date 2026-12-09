@@ -1,8 +1,6 @@
 //! Repository discovery and default-branch commit listing.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ghusage_core::coverage::CoverageStatus;
 use ghusage_core::model::{ActorKind, EventId, EventType, Repository, Source, Visibility};
 use ghusage_github::ApiError;

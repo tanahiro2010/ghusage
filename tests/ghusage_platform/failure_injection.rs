@@ -4,12 +4,10 @@
 //! success, must keep valid cached data, must be safe to rerun, must explain
 //! the problem and must never print the token.
 
-mod support;
-
 use std::time::{Duration, Instant};
 
+use crate::support::*;
 use serde_json::{Value, json};
-use support::*;
 use wiremock::matchers::{method, path, query_param, query_param_contains};
 use wiremock::{Mock, ResponseTemplate};
 
