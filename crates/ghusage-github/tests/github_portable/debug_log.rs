@@ -34,6 +34,21 @@ impl Write for Captured {
 /// buffer until the guard is dropped. Tests run on a current-thread runtime,
 /// so the client's events are emitted on this thread.
 fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+    // `tracing` keeps one process-wide maximum level, worked out again
+    // whenever a subscriber is set or dropped. When one test drops its
+    // subscriber while another sets one, the result can be "off" for a
+    // moment and the other test's first debug events are skipped. A
+    // subscriber that lives as long as the process (and is never the
+    // default anywhere, so it prints nothing) keeps debug events on.
+    static KEEP_DEBUG_ON: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    KEEP_DEBUG_ON.get_or_init(|| {
+        tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(std::io::sink)
+                .finish(),
+        )
+    });
     let out = Captured::default();
     let writer = out.clone();
     let subscriber = tracing_subscriber::fmt()
