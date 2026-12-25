@@ -85,35 +85,35 @@ async fn search_prs(
         let owned_search = search_merged_in_owned_repos(sh, *range);
         let involvement = async {
             for q in [
-            format!("involves:{}", subject.login),
-            format!("reviewed-by:{}", subject.login),
-        ] {
-            (sh.progress)(SyncProgress::Detail(format!(
-                "searching pull requests: {q} updated since {}",
-                range.start.strftime("%Y-%m-%d")
-            )));
-            let found = client
-                .search_issues(
-                    &q,
-                    IssueKind::PullRequest,
-                    range.start,
-                    opts.public_only,
-                )
-                .await?;
-            statuses.push(found.status);
-            reasons.extend(found.reason);
-            let mut keys = Vec::new();
-            for r in found.items {
-                if !unchanged(&r) && seen.insert(r.node_id.clone()) {
-                    keys.push(key(&r));
+                format!("involves:{}", subject.login),
+                format!("reviewed-by:{}", subject.login),
+            ] {
+                (sh.progress)(SyncProgress::Detail(format!(
+                    "searching pull requests: {q} updated since {}",
+                    range.start.strftime("%Y-%m-%d")
+                )));
+                let found = client
+                    .search_issues(
+                        &q,
+                        IssueKind::PullRequest,
+                        range.start,
+                        opts.public_only,
+                    )
+                    .await?;
+                statuses.push(found.status);
+                reasons.extend(found.reason);
+                let mut keys = Vec::new();
+                for r in found.items {
+                    if !unchanged(&r) && seen.insert(r.node_id.clone()) {
+                        keys.push(key(&r));
+                    }
+                    refs.insert(r.node_id.clone(), r);
                 }
-                refs.insert(r.node_id.clone(), r);
+                // Kept up to date, so that it is right even if a later search
+                // fails.
+                sh.report.borrow_mut().pull_requests_found = refs.len() as u64;
+                send(keys);
             }
-            // Kept up to date, so that it is right even if a later search
-            // fails.
-            sh.report.borrow_mut().pull_requests_found = refs.len() as u64;
-            send(keys);
-        }
             Ok::<_, AppError>(())
         };
         let (involvement, owned) = futures::join!(involvement, owned_search);
