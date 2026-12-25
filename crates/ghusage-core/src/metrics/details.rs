@@ -162,7 +162,7 @@ pub fn pr_commit_rows(ds: &Dataset, pr_id: &str) -> Vec<PrCommitRow> {
             removed: e.is_removed(),
             lines: ds
                 .commit_stats
-                .get(crate::model::EventId::commit(&e.repository_id, &sha).as_str())
+                .get(EventId::commit(&e.repository_id, &sha).as_str())
                 .copied(),
         };
         match by_sha.get_mut(&sha.to_ascii_lowercase()) {

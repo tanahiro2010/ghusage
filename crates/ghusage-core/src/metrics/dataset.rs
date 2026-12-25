@@ -56,7 +56,7 @@ pub struct PrDiff {
 impl Dataset {
     /// Builds a dataset. Duplicate events (same id) are collapsed; the most
     /// recently observed copy is kept so a resync's state wins.
-        pub fn new(
+    pub fn new(
         subject: Subject,
         subject_is_viewer: bool,
         repositories: impl IntoIterator<Item = Repository>,
@@ -66,20 +66,12 @@ impl Dataset {
         events: impl IntoIterator<Item = ActivityEvent>,
         coverage: Vec<CoverageRecord>,
     ) -> Self {
-        let mut by_id: HashMap<String, ActivityEvent> = HashMap::new();
-        for e in events {
-            match by_id.get(e.event_id.as_str()) {
-                Some(existing)
-                    if (existing.observed_at, existing.source.as_str())
-                        >= (e.observed_at, e.source.as_str()) => {}
-                _ => {
-                    by_id.insert(e.event_id.0.clone(), e);
-                }
-            }
-        }
-        let mut events: Vec<ActivityEvent> = by_id.into_values().collect();
+        let mut events: Vec<ActivityEvent> = events.into_iter().collect();
+        dedup_events(&mut events);
         mark_thread_reply_reviews(&mut events);
-        sort_events(&mut events);
+        // Event ids are unique now, so an unstable sort gives the same
+        // order as `sort_events`.
+        events.sort_unstable_by(|a, b| event_order(a).cmp(&event_order(b)));
         Self {
             subject,
             subject_is_viewer,
@@ -150,7 +142,7 @@ impl Dataset {
                     || merged_by_merge_commit.contains(pr_id)
                     || !self.pr_author_is_subject(Some(pr_id)));
             *appearances
-                .entry(crate::model::EventId::commit(&e.repository_id, sha).0)
+                .entry(EventId::commit(&e.repository_id, sha).0)
                 .or_insert(false) |= keeps;
         }
         self.lines_excluded = appearances
@@ -219,13 +211,35 @@ fn mark_thread_reply_reviews(events: &mut [ActivityEvent]) {
     }
 }
 
+/// Collapses events with the same id in place, keeping the most recently
+/// observed copy (ties: the greater source name, then the first copy).
+/// Indexes instead of moving events, so no second copy of them is built.
+fn dedup_events(events: &mut Vec<ActivityEvent>) {
+    let mut winner: HashMap<&str, usize> = HashMap::with_capacity(events.len());
+    for (i, e) in events.iter().enumerate() {
+        match winner.get(e.event_id.as_str()) {
+            Some(&kept)
+                if (events[kept].observed_at, events[kept].source.as_str())
+                    >= (e.observed_at, e.source.as_str()) => {}
+            _ => {
+                winner.insert(e.event_id.as_str(), i);
+            }
+        }
+    }
+    let mut keep = vec![false; events.len()];
+    for &i in winner.values() {
+        keep[i] = true;
+    }
+    let mut keep = keep.into_iter();
+    events.retain(|_| keep.next().unwrap_or(false));
+    events.shrink_to_fit();
+}
+
+const fn event_order(e: &ActivityEvent) -> (Timestamp, u8, &EventId) {
+    (e.occurred_at, e.event_type.sort_rank(), &e.event_id)
+}
+
 /// Deterministic event order: time, then lifecycle rank, then id.
 pub fn sort_events(events: &mut [ActivityEvent]) {
-    events.sort_by(|a, b| {
-        (a.occurred_at, a.event_type.sort_rank(), &a.event_id).cmp(&(
-            b.occurred_at,
-            b.event_type.sort_rank(),
-            &b.event_id,
-        ))
-    });
+    events.sort_by(|a, b| event_order(a).cmp(&event_order(b)));
 }

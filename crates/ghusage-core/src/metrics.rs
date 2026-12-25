@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::coverage::CoverageRecord;
 use crate::model::{
-    ActivityEvent, Actor, CheckOutcome, EventCategory, EventType, Issue, PrState, PullRequest,
-    Repository, ReviewState, ReviewThread, Subject, Visibility,
+    ActivityEvent, Actor, CheckOutcome, EventCategory, EventId, EventType, Issue, PrState,
+    PullRequest, Repository, ReviewState, ReviewThread, Subject, Visibility,
 };
 use crate::time::{Bucket, Granularity, Period, Zone, bucket_key, buckets};
 

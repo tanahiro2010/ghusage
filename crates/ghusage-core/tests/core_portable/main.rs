@@ -6,6 +6,7 @@
 mod common;
 
 mod aggregation_scenarios;
+mod dataset_events;
 mod detail_rows;
 mod diff_stats;
 mod pr_commits;
