@@ -1134,7 +1134,6 @@ fn parse_json(body: &[u8], url: &Url) -> Result<Value, ApiError> {
         .map_err(|_| ApiError::InvalidResponse(format!("invalid JSON from {}", url.path())))
 }
 
-/// Whether a response names the search rate limit.
 /// Whole milliseconds of `d`, for the debug log.
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
