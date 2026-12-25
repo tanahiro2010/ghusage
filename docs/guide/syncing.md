@@ -226,6 +226,38 @@ fetched and how completely. This is the coverage of the cache.
 - `--full` ignores existing coverage and refetches the whole period,
   including unchanged pull requests.
 
+### Unchanged responses
+
+Some REST responses are kept in the cache with the `ETag` (or
+`Last-Modified`) GitHub sent, for example `GET /user`, the repository
+listing and the default-branch commit lists. The next sync asks for them conditionally
+(`If-None-Match` / `If-Modified-Since`). When GitHub answers
+`304 Not Modified`, the kept response is used exactly as if GitHub had sent
+it again, so the result is the same as with a full answer. A 304 does not
+count against the primary rate limit of 5,000 requests per hour, and has
+no body to download. It does not make a sync noticeably faster: GitHub
+takes about as long to answer a 304 as a full response.
+
+- A response that changed is answered in full and replaces the kept one.
+- Only responses that are complete in themselves are kept: a page that
+  links to other pages, or that holds as many items as a page can, is
+  always fetched in full (a 304 does not say whether pages were added
+  after it).
+- Searches (`/search/...`) and GraphQL queries are never conditional.
+- Kept responses belong to the token they were fetched with: they are
+  stored under a fingerprint (a SHA-256 hash) of the token, never the token
+  itself, and another token never uses them.
+- A kept response that cannot be read is ignored and fetched again in full.
+  Responses not used for 7 days are deleted, and at most 32 MiB of them are
+  kept (the least recently used go first).
+- To make this possible, the default-branch commit lists ask for whole UTC
+  days around the range (the range widened by one day on each side, then
+  out to midnight). Only commits inside the range are kept, so the result
+  does not change.
+
+`api.not_modified` in the [JSON output](../reference/json.md#sync) counts
+the requests answered with 304. They are also part of `api.requests`.
+
 ### How search periods are handled
 
 GitHub's `updated:` search qualifier matches a pull request's or issue's
@@ -323,7 +355,8 @@ ghusage cache clear           # delete all cached GitHub data
 ```
 
 `cache clear` removes all cached data (pull requests, events, coverage, sync
-history) but keeps the database file and its schema. Credentials are not
+history, kept [unchanged responses](#unchanged-responses)) but keeps the
+database file and its schema. Credentials are not
 stored in the cache and are not affected.
 
 When the database schema changes in a newer version, `ghusage` migrates the
