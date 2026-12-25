@@ -242,7 +242,7 @@ ghusage prs --format csv > prs.csv
 | `url` | コミットへのリンク、または `null` |
 | `message_headline` | コミットメッセージの1行目。キャッシュにないときと、リポジトリを伏せたとき([private リポジトリ](#private-repositories)を参照)は `null` |
 
-`metrics.commits` で数えたコミットを1件1行で、`committed_at`、リポジトリ、SHA の順に並べます。単独でもプルリクエストの中でも見つかったコミットは1行だけです。同じ SHA が2つのリポジトリにあれば2行になります。キャッシュにはメッセージの1行目しか保存しないので、メッセージ全体は `ghusage commit` で確認してください。
+`metrics.commits` で数えたコミットを1件1行で、`committed_at`、リポジトリ、SHA の順に並べます。リポジトリは出力される名前で比べるので、private リポジトリの名前を伏せたときは、同じ時刻のコミットの順が表形式の出力と変わることがあります。単独でもプルリクエストの中でも見つかったコミットは1行だけです。同じ SHA が2つのリポジトリにあれば2行になります。キャッシュにはメッセージの1行目しか保存しないので、メッセージ全体は `ghusage commit` で確認してください。
 
 ## プルリクエストの詳細(`ghusage pr`) {#pull-request-detail-ghusage-pr}
 

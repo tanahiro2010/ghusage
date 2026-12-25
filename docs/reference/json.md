@@ -273,7 +273,9 @@ Ordered by repository and number.
 | `message_headline` | First line of the commit message, or `null` when it is not cached or the repository is hidden (see [Private repositories](#private-repositories)) |
 
 One row per commit counted in `metrics.commits`, ordered by `committed_at`,
-then repository, then SHA. A commit seen both on its own and inside a pull
+then repository, then SHA. The repository is compared as printed, so when
+private names are hidden, commits at the same instant can be in a different
+order than in the table. A commit seen both on its own and inside a pull
 request is listed once; the same SHA in two repositories is two rows. Only
 the first line of the message is cached; `ghusage commit` shows the full
 message.

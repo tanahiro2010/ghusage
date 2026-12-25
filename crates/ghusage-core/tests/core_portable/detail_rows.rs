@@ -239,9 +239,10 @@ fn same_instant() -> Dataset {
             login: "me".into(),
         },
         true,
+        // Repository IDs sort the other way round from their names.
         vec![
-            repo("R1", "me", "app", Visibility::Public),
-            repo("R2", "org", "lib", Visibility::Public),
+            repo("R1", "org", "lib", Visibility::Public),
+            repo("R2", "me", "app", Visibility::Public),
         ],
         vec![pull("P1", "R2", 1, me())],
         Vec::new(),
@@ -271,9 +272,9 @@ fn commit_rows_at_the_same_instant_are_ordered_by_repository_then_sha() {
     assert_eq!(
         keys,
         vec![
-            ("me/app", "b1"),
+            ("org/lib", "b1"),
+            ("me/app", "e2"),
             ("me/app", "f2"),
-            ("org/lib", "e2"),
             ("org/lib", "f2"),
         ]
     );

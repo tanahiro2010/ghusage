@@ -400,9 +400,9 @@ pub fn commit_rows(ds: &Dataset, opts: &Options) -> Vec<CommitRow> {
                 committed_at,
                 date: opts.zone.local_date(committed_at),
                 repository: ds.repo_name(&e.repository_id),
-            is_merge_commit: e.meta.is_merge_commit == Some(true),
-            url: e.url.clone(),
-            message_headline: e.meta.message_headline.clone(),
+                is_merge_commit: e.meta.is_merge_commit == Some(true),
+                url: e.url.clone(),
+                message_headline: e.meta.message_headline.clone(),
             }
         })
         .collect();
