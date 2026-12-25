@@ -107,6 +107,8 @@ pub(crate) struct ResponseStore {
 #[derive(Default)]
 struct State {
     enabled: bool,
+    /// The only URL handled, until every stored response is loaded.
+    only: Option<String>,
     entries: HashMap<String, StoredResponse>,
     stored: HashMap<String, StoredResponse>,
     reused: HashSet<String>,
@@ -118,15 +120,41 @@ impl ResponseStore {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts using `entries` and storing new responses. Replaces anything
-    /// loaded before; changes not taken yet are dropped.
-    pub(crate) fn load(&self, entries: Vec<StoredResponse>) {
+    /// Starts using `entry` (the response stored for `url`, if any) and
+    /// storing a new response, for `url` only. Replaces anything loaded
+    /// before; changes not taken yet are dropped.
+    pub(crate) fn load_only(&self, url: &Url, entry: Option<StoredResponse>) {
         let mut s = self.state();
         *s = State {
             enabled: true,
-            entries: entries.into_iter().map(|e| (e.url.clone(), e)).collect(),
+            only: Some(url.as_str().to_string()),
+            entries: entry
+                .into_iter()
+                .filter(|e| e.url == url.as_str())
+                .map(|e| (e.url.clone(), e))
+                .collect(),
             ..State::default()
         };
+    }
+
+    /// Starts using `entries` and storing new responses, for every URL.
+    /// Adds to what was loaded before: a URL already answered or loaded
+    /// keeps what it has, and changes not taken yet are kept.
+    pub(crate) fn load(&self, entries: Vec<StoredResponse>) {
+        let mut s = self.state();
+        s.enabled = true;
+        s.only = None;
+        for entry in entries {
+            if s.entries.contains_key(&entry.url) || s.removed.contains(&entry.url) {
+                continue;
+            }
+            s.entries.insert(entry.url.clone(), entry);
+        }
+    }
+
+    /// Whether `url` is sent conditionally and its answer stored.
+    fn handles(s: &State, url: &str) -> bool {
+        s.enabled && s.only.as_deref().is_none_or(|only| only == url)
     }
 
     /// Takes the changes made since the responses were loaded.
@@ -149,10 +177,10 @@ impl ResponseStore {
     /// A damaged one is dropped and the request goes out without validators.
     pub(crate) fn validators(&self, url: &Url) -> Option<Validators> {
         let mut s = self.state();
-        if !s.enabled {
+        let key = url.as_str();
+        if !Self::handles(&s, key) {
             return None;
         }
-        let key = url.as_str();
         let entry = s.entries.get(key)?;
         if entry.intact() {
             return Some(Validators {
@@ -169,7 +197,7 @@ impl ResponseStore {
     /// Records that the stored response for `url` was reused.
     pub(crate) fn reused(&self, url: &Url) {
         let mut s = self.state();
-        if s.enabled {
+        if Self::handles(&s, url.as_str()) {
             s.reused.insert(url.as_str().to_string());
         }
     }
@@ -178,7 +206,7 @@ impl ResponseStore {
     /// later, otherwise stops using what was stored for the URL.
     pub(crate) fn answered(&self, url: &Url, headers: &HeaderMap, body: &[u8], value: &Value) {
         let mut s = self.state();
-        if !s.enabled {
+        if !Self::handles(&s, url.as_str()) {
             return;
         }
         let key = url.as_str().to_string();
@@ -329,6 +357,99 @@ mod tests {
         }]);
         assert!(store.validators(&u).is_none());
         assert_eq!(store.take_changes().removed, vec![u.to_string()]);
+    }
+
+    fn stored(u: &Url, etag: &str, body: &[u8]) -> StoredResponse {
+        StoredResponse {
+            url: u.to_string(),
+            etag: Some(etag.into()),
+            last_modified: None,
+            body: body.to_vec(),
+            body_sha256: sha256_hex(body),
+        }
+    }
+
+    #[test]
+    fn loading_one_url_handles_only_that_url() {
+        let user = url("https://api.github.com/user");
+        let other = url("https://api.github.com/repos/o/r/commits/a");
+        let store = ResponseStore::default();
+        store.load_only(&user, Some(stored(&user, "W/\"u\"", b"{}")));
+        assert!(store.validators(&user).is_some());
+        store.answered(&other, &tagged(), b"{}", &serde_json::json!({}));
+        assert!(store.validators(&other).is_none());
+        store.reused(&user);
+        let changes = store.take_changes();
+        assert_eq!(changes.stored, Vec::new());
+        assert_eq!(changes.reused, vec![user.to_string()]);
+    }
+
+    #[test]
+    fn loading_everything_keeps_what_was_answered_before() {
+        let user = url("https://api.github.com/user");
+        let listing = url("https://api.github.com/user/repos?per_page=100");
+        let gone = url("https://api.github.com/repos/o/r/commits?per_page=2");
+        let other = url("https://api.github.com/repos/o/r/commits/a");
+        let in_db = vec![
+            stored(&user, "W/\"old\"", b"{\"login\":\"old\"}"),
+            stored(&listing, "W/\"l\"", b"[]"),
+            stored(&gone, "W/\"g\"", b"[]"),
+            stored(&other, "W/\"o\"", b"{}"),
+        ];
+
+        // `GET /user` answered with a new body, then the rest loaded.
+        let store = ResponseStore::default();
+        store.load_only(&user, Some(in_db[0].clone()));
+        let body = br#"{"login":"new"}"#;
+        store.answered(
+            &user,
+            &tagged(),
+            body,
+            &serde_json::from_slice(body).unwrap(),
+        );
+        store.load(in_db.clone());
+        assert_eq!(store.validators(&user).unwrap().body, body);
+        assert_eq!(store.validators(&listing).unwrap().body, b"[]");
+        let changes = store.take_changes();
+        assert_eq!(changes.stored.len(), 1);
+        assert_eq!(changes.stored[0].body, body);
+
+        // `GET /user` answered with 304, then the rest loaded.
+        let store = ResponseStore::default();
+        store.load_only(&user, Some(in_db[0].clone()));
+        assert!(store.validators(&user).is_some());
+        store.reused(&user);
+        store.load(in_db.clone());
+        assert!(store.validators(&other).is_some());
+        assert_eq!(store.take_changes().reused, vec![user.to_string()]);
+
+        // A response no longer usable is not loaded again.
+        let store = ResponseStore::default();
+        store.load(in_db[..3].to_vec());
+        let full = br#"[{"sha":"a"},{"sha":"b"}]"#;
+        store.answered(
+            &gone,
+            &tagged(),
+            full,
+            &serde_json::from_slice(full).unwrap(),
+        );
+        store.load(in_db);
+        assert!(store.validators(&gone).is_none());
+        assert_eq!(store.take_changes().removed, vec![gone.to_string()]);
+    }
+
+    #[test]
+    fn loading_one_url_drops_what_was_loaded_before() {
+        let user = url("https://api.github.com/user");
+        let other = url("https://api.github.com/repos/o/r/commits/a");
+        let store = ResponseStore::default();
+        store.load(vec![stored(&other, "W/\"o\"", b"{}")]);
+        store.answered(&user, &tagged(), b"{}", &serde_json::json!({}));
+        store.load_only(&user, None);
+        assert!(store.validators(&user).is_none());
+        assert!(store.take_changes().is_empty());
+        store.load(Vec::new());
+        assert!(store.validators(&other).is_none());
     }
 
     #[test]

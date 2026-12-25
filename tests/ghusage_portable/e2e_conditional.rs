@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::support::*;
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+use wiremock::matchers::{method, path, query_param, query_param_contains, query_param_is_missing};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// Every report command, as offline JSON over the standard period.
@@ -77,20 +77,24 @@ fn listing(world: &World) -> Value {
     Value::Array(listed)
 }
 
+/// The authenticated user as `GET /user` returns it.
+fn me() -> Value {
+    json!({ "login": ME, "id": 1, "node_id": ME_ID, "type": "User", "name": "Me" })
+}
+
 /// Mounts the world, with `ETag`s on `/user`, the repository listing and
 /// the default-branch commit listings.
 async fn mount_tagged(server: &MockServer, world: &World) {
-    mount_tagged_with(server, world, true).await;
+    mount_tagged_with(server, world, me(), true).await;
 }
 
-/// [`mount_tagged`], with or without the tagged repository listing.
-async fn mount_tagged_with(server: &MockServer, world: &World, listing_too: bool) {
+/// [`mount_tagged`], with `viewer` as the authenticated user and with or
+/// without the tagged repository listing.
+async fn mount_tagged_with(server: &MockServer, world: &World, viewer: Value, listing_too: bool) {
     world.mount(server).await;
     Mock::given(method("GET"))
         .and(path("/user"))
-        .respond_with(Tagged::new(json!({
-            "login": ME, "id": 1, "node_id": ME_ID, "type": "User", "name": "Me"
-        })))
+        .respond_with(Tagged::new(viewer))
         .with_priority(1)
         .mount(server)
         .await;
@@ -260,6 +264,7 @@ async fn unchanged_listings_are_answered_with_304_and_reused() {
     let reqs = requests(&server).await;
     let asked = conditional_paths(&reqs);
     for expected in [
+        "/user",
         "/repos/acme/secret/commits",
         "/repos/acme/widget/commits",
         "/repos/me/dotfiles/commits",
@@ -291,6 +296,135 @@ async fn unchanged_listings_are_answered_with_304_and_reused() {
     assert_eq!(second_reports, reports(&plain).await);
     // Re-fetching the same data does not change any count.
     assert_eq!(second_reports, first_reports);
+}
+
+/// Whether each request to `/user` carried validators, in order.
+fn user_requests(reqs: &[Request]) -> Vec<bool> {
+    reqs.iter()
+        .filter(|r| r.url.path() == "/user")
+        .map(conditional)
+        .collect()
+}
+
+fn remembered_viewer(env: &Env) -> String {
+    let db = rusqlite::Connection::open_with_flags(
+        env.db_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT value FROM cache_metadata WHERE key = 'viewer_login'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// The account check at the start of a sync, and before a report shows a
+/// fresh cache, is asked conditionally and answered with 304; the stored
+/// body names the same account, so nothing changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_account_check_is_answered_with_304_and_reused() {
+    let world = World::base();
+    let server = serve_tagged(&world).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0).assert_clean();
+    assert_eq!(user_requests(&requests(&server).await), [false]);
+    let before = reports(&env).await;
+
+    reserve_tagged(&server, &world).await;
+    let r = env.sync(&["--full"]).await;
+    r.expect_code(0).assert_clean();
+    let reqs = requests(&server).await;
+    assert_eq!(user_requests(&reqs), [true]);
+    assert_eq!(
+        r.json()["api"]["not_modified"],
+        conditional_paths(&reqs).len()
+    );
+    assert_eq!(remembered_viewer(&env), ME);
+    assert_eq!(reports(&env).await, before);
+
+    // A report over the synced period only checks the account.
+    reserve_tagged(&server, &world).await;
+    let r = env
+        .run(&[
+            "overview", "--since", SINCE, "--until", UNTIL, "--format", "json",
+        ])
+        .await;
+    r.expect_code(0).assert_clean();
+    let reqs = requests(&server).await;
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert_eq!(user_requests(&reqs), [true]);
+    assert_eq!(without_times(r.json()), before[0]);
+}
+
+/// When the token now belongs to another account, the conditional account
+/// check is answered with the new account and the sync runs for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_account_is_found_by_the_conditional_account_check() {
+    let world = World::base();
+    let server = serve_tagged(&world).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0).assert_clean();
+
+    server.reset().await;
+    let other = json!({
+        "login": "other", "id": 2, "node_id": "U_other", "type": "User", "name": "Other"
+    });
+    mount_tagged_with(&server, &world, other, true).await;
+    for endpoint in ["/search/issues", "/search/commits"] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .and(query_param_contains("q", "other"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_page(vec![])))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    let r = env
+        .run(&[
+            "sync",
+            "--since",
+            "2024-02-26",
+            "--until",
+            SINCE,
+            "--format",
+            "json",
+        ])
+        .await;
+    // Partial: the fixture only lists commits of the remembered account.
+    r.expect_code(4).assert_clean();
+    assert_eq!(r.json()["status"], "partial");
+    assert_eq!(user_requests(&requests(&server).await), [true]);
+    assert_eq!(remembered_viewer(&env), "other");
+}
+
+/// A rejected token is still rejected when the account check is asked
+/// conditionally: the stored body is never used for an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_token_fails_the_conditional_account_check() {
+    let world = World::base();
+    let server = serve_tagged(&world).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0).assert_clean();
+
+    server.reset().await;
+    // Mounted first, so it answers before the tagged `/user`.
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "message": "Bad credentials", "documentation_url": "https://docs.github.com/rest"
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mount_tagged(&server, &world).await;
+    env.run(&["sync", "--since", SINCE, "--until", UNTIL, "--full"])
+        .await
+        .expect_code(3)
+        .assert_clean();
+    assert_eq!(user_requests(&requests(&server).await), [true]);
+    assert_eq!(remembered_viewer(&env), ME);
 }
 
 /// A listing that changed is answered with 200 and the new body is used;
@@ -405,7 +539,7 @@ async fn paged_or_full_listings_are_never_asked_conditionally() {
         })
         .collect();
     let mount = |server: MockServer, world: World| async move {
-        mount_tagged_with(&server, &world, false).await;
+        mount_tagged_with(&server, &world, me(), false).await;
         // The repository listing has a second (empty) page.
         let next = format!(
             "<{}/user/repos?per_page=100&page=2>; rel=\"next\"",
@@ -508,4 +642,62 @@ async fn unreadable_or_deleted_stored_responses_are_fetched_without_validators()
     assert!(asked.len() >= 4, "{asked:?}");
     assert_eq!(r.json()["api"]["not_modified"], asked.len());
     assert_eq!(reports(&env).await, before);
+}
+
+/// Commands that do not sync read only the stored answer to `GET /user`:
+/// a commit fetched by `ghusage commit` is asked as if nothing were stored
+/// for it, even when a response is stored for its URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_that_do_not_sync_reuse_only_the_account_check() {
+    let world = World::base();
+    let server = serve_tagged(&world).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0).assert_clean();
+
+    let commit_path = "/repos/acme/widget/commits/0123456";
+    // A usable response stored for the commit, under the same credentials.
+    let db = rusqlite::Connection::open(env.db_path()).unwrap();
+    let added = db
+        .execute(
+            "INSERT INTO http_responses (credential, accept, url, etag, last_modified, body, \
+             body_sha256, stored_at, last_used_at) \
+             SELECT credential, accept, substr(url, 1, length(url) - length('/user')) || ?1, \
+             etag, last_modified, body, body_sha256, stored_at, last_used_at \
+             FROM http_responses WHERE url LIKE '%/user'",
+            [format!("{commit_path}?per_page=100")],
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+    drop(db);
+
+    reserve_tagged(&server, &world).await;
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let commit = json!({
+        "sha": sha,
+        "html_url": format!("https://github.com/acme/widget/commit/{sha}"),
+        "commit": {
+            "author": { "name": "Me", "email": "me@example.com", "date": "2024-03-04T10:00:00Z" },
+            "committer": { "name": "Me", "email": "me@example.com", "date": "2024-03-04T10:00:00Z" },
+            "message": "fix: something"
+        },
+        "author": { "login": ME, "node_id": ME_ID, "type": "User" },
+        "committer": { "login": ME, "node_id": ME_ID, "type": "User" },
+        "parents": [],
+        "stats": { "total": 0, "additions": 0, "deletions": 0 },
+        "files": []
+    });
+    Mock::given(method("GET"))
+        .and(path(commit_path))
+        .respond_with(Tagged::new(commit))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let r = env
+        .run(&["commit", "acme/widget@0123456", "--format", "json"])
+        .await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["sha"], sha);
+    let reqs = requests(&server).await;
+    assert_eq!(user_requests(&reqs), [true]);
+    assert_eq!(conditional_paths(&reqs), ["/user"]);
 }

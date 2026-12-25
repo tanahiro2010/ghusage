@@ -145,7 +145,9 @@ pub async fn run(
 
 /// Lets `client` reuse the REST responses stored for its credentials
 /// through conditional requests. Stored responses only save requests: when
-/// they cannot be read, the sync goes on without them.
+/// they cannot be read, the sync goes on without them. Keeps what `client`
+/// reused before, such as the answer to `GET /user` (see
+/// [`reuse_viewer_response`]), and the changes not saved yet.
 fn reuse_stored_responses(client: &GitHubClient, store: &Store) {
     let scope = client.response_scope();
     let stored = match store.http_responses(&scope.credential, &scope.accept) {
@@ -155,18 +157,34 @@ fn reuse_stored_responses(client: &GitHubClient, store: &Store) {
             Vec::new()
         }
     };
-    client.reuse_responses(
-        stored
-            .into_iter()
-            .map(|r| ghusage_github::StoredResponse {
-                url: r.url,
-                etag: r.etag,
-                last_modified: r.last_modified,
-                body: r.body,
-                body_sha256: r.body_sha256,
-            })
-            .collect(),
-    );
+    client.reuse_responses(stored.into_iter().map(github_response).collect());
+}
+
+/// Lets `client` ask `GET /user` conditionally with the response stored
+/// for it. Only that response is read: commands that do not sync have no
+/// use for the others. Replaces what `client` reused before and drops the
+/// changes not saved yet.
+pub(crate) fn reuse_viewer_response(client: &GitHubClient, store: &Store) {
+    let scope = client.response_scope();
+    let stored = match store.http_response(&scope.credential, &scope.accept, &client.viewer_url())
+    {
+        Ok(row) => row,
+        Err(error) => {
+            tracing::warn!(error = %error, "could not read the stored account response");
+            None
+        }
+    };
+    client.reuse_viewer_response(stored.map(github_response));
+}
+
+fn github_response(r: ghusage_storage::StoredHttpResponse) -> ghusage_github::StoredResponse {
+    ghusage_github::StoredResponse {
+        url: r.url,
+        etag: r.etag,
+        last_modified: r.last_modified,
+        body: r.body,
+        body_sha256: r.body_sha256,
+    }
 }
 
 /// Saves what changed in the stored responses of `client`. A failure only
