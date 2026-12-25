@@ -167,13 +167,15 @@ async fn search_prs(
 /// subject owns. `involves:` does not cover the merger, so a pull request
 /// the subject only merged (such as a bot's dependency update) is found
 /// this way; [`merged_by_subject`] keeps the ones the subject merged.
+/// Pull requests the subject is involved in are left out: the `involves:`
+/// search over the same update range already finds them.
 async fn search_merged_in_owned_repos(
     sh: &Shared<'_, '_, '_>,
     range: Period,
 ) -> Result<Fetched<Vec<IssueRef>>> {
     let (client, subject, opts) = (sh.client, sh.subject, sh.opts);
     let q = format!(
-        "user:{} merged:>={}",
+        "user:{0} -involves:{0} merged:>={1}",
         subject.login,
         range.start.strftime("%Y-%m-%dT%H:%M:%S%:z")
     );
