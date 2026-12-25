@@ -5,6 +5,7 @@
 //! no information is carried by color alone.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use ghusage_app::report::Report;
 use ghusage_core::coverage::CoverageStatus;

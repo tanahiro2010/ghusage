@@ -15,7 +15,8 @@ fn draw_daily(f: &mut Frame<'_>, app: &App, area: Rect) {
     if vis.is_empty() {
         return empty(f, area, title, &[&no_match(app, list)]);
     }
-    let rows: Vec<Row<'_>> = vis
+    let window = table_window(app, area, list, vis.len(), true);
+    let rows: Vec<Row<'_>> = vis[window.clone()]
         .iter()
         .map(|&i| {
             let b = &r.activity_breakdown[i];
@@ -71,7 +72,7 @@ fn draw_daily(f: &mut Frame<'_>, app: &App, area: Rect) {
         ],
     )
     .block(block(title, true));
-    stateful_table(f, app, area, list, t, true);
+    stateful_table(f, app, area, list, t, true, &window);
 }
 
 fn draw_repositories(f: &mut Frame<'_>, app: &App, area: Rect) {
@@ -134,7 +135,8 @@ fn draw_repositories(f: &mut Frame<'_>, app: &App, area: Rect) {
     }
     let fixed = widths_of(&keep);
     let name_w = flex_width(area, &fixed);
-    let rows: Vec<Row<'_>> = vis
+    let window = table_window(app, area, list, vis.len(), true);
+    let rows: Vec<Row<'_>> = vis[window.clone()]
         .iter()
         .map(|&i| {
             let x = &r.repositories[i];
@@ -178,5 +180,5 @@ fn draw_repositories(f: &mut Frame<'_>, app: &App, area: Rect) {
             .map(|((h, _), _)| *h),
     );
     let t = styled_table(rows, widths, &headers).block(block(title, true));
-    stateful_table(f, app, area, list, t, true);
+    stateful_table(f, app, area, list, t, true, &window);
 }

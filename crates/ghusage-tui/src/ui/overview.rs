@@ -136,8 +136,9 @@ fn draw_overview_repositories(f: &mut Frame<'_>, app: &App, r: &Report, area: Re
         );
     }
     let name_w = flex_width(area, &[16, 7, 5, 7, 8]);
-    let rows: Vec<Row<'_>> = r
-        .repositories
+    let list = ListId::OverviewRepos;
+    let window = table_window(app, area, list, r.repositories.len(), focused);
+    let rows: Vec<Row<'_>> = r.repositories[window.clone()]
         .iter()
         .map(|x| {
             let s = &x.summary;
@@ -171,5 +172,5 @@ fn draw_overview_repositories(f: &mut Frame<'_>, app: &App, r: &Report, area: Re
         ],
     )
     .block(block(title, focused));
-    stateful_table(f, app, area, ListId::OverviewRepos, t, focused);
+    stateful_table(f, app, area, list, t, focused, &window);
 }

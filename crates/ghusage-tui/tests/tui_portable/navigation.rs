@@ -4,7 +4,7 @@ use crate::common::*;
 use ghusage_core::metrics::{Ownership, ReviewDirection, VisibilityFilter};
 use ghusage_core::time::resolve_period;
 use ghusage_tui::app::{
-    DetailTab, Effect, FilterPreset, ListId, OverviewPane, Screen, TimeRange, TimelineFilter,
+    App, DetailTab, Effect, FilterPreset, ListId, OverviewPane, Screen, TimeRange, TimelineFilter,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -391,4 +391,70 @@ fn idle_warm_up_makes_later_screen_switches_cache_hits() {
     press(&mut app, "12345678");
     assert_eq!(app.report_builds(), builds);
     assert!(!app.warm_up());
+}
+
+#[test]
+fn a_list_longer_than_the_screen_scrolls_to_keep_the_selection_visible() {
+    // Daily lists every day of the 30-day period, newest first; a 14-line
+    // terminal shows only eight of them.
+    let mut app = app();
+    press(&mut app, "3");
+    // The days shown in the table body, the selected one marked with '*'.
+    let shown = |app: &App| -> Vec<String> {
+        render(app, 160, 14)
+            .iter()
+            .filter_map(|line| {
+                let cell = line
+                    .strip_prefix('│')?
+                    .split_whitespace()
+                    .collect::<Vec<_>>();
+                match cell.as_slice() {
+                    ["▶", day, ..] if day.starts_with("2026-") => Some(format!("{day}*")),
+                    [day, ..] if day.starts_with("2026-") => Some((*day).to_string()),
+                    _ => None,
+                }
+            })
+            .collect()
+    };
+    let days = |from: u32, to: u32, selected: u32, month: u32| -> Vec<String> {
+        (to..=from)
+            .rev()
+            .map(|d| {
+                let day = format!("2026-{month:02}-{d:02}");
+                if d == selected {
+                    format!("{day}*")
+                } else {
+                    day
+                }
+            })
+            .collect()
+    };
+
+    assert_eq!(shown(&app), days(21, 14, 21, 11), "the newest days first");
+
+    press(&mut app, "G");
+    assert_eq!(
+        shown(&app),
+        days(30, 23, 23, 10),
+        "the oldest days at the bottom"
+    );
+
+    press(&mut app, "kk");
+    assert_eq!(
+        shown(&app),
+        days(30, 23, 25, 10),
+        "the view stays while the selection is in it"
+    );
+
+    for _ in 0..6 {
+        press(&mut app, "k");
+    }
+    assert_eq!(
+        shown(&app),
+        days(31, 24, 31, 10),
+        "the view follows the selection up"
+    );
+
+    press(&mut app, "g");
+    assert_eq!(shown(&app), days(21, 14, 21, 11), "back at the top");
 }
