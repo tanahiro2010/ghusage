@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::gql::{self, Connection, GqlActor, GqlRepository, IdOnly, actor_of, time};
-use crate::http::{GraphqlError, Transport, parse_time};
+use crate::http::{GraphqlError, Transport, into_array, parse_time};
 use crate::queries::{self, PrConnection};
 use crate::{ApiError, PrBundle};
 
@@ -638,7 +638,10 @@ async fn fetch_checks(
             &[("per_page", "100"), ("filter", "all")],
         );
         match t
-            .get_paginated(runs_url, |v| v.get("check_runs")?.as_array().cloned())
+            .get_paginated(runs_url, |v| match v {
+                Value::Object(mut page) => into_array(page.remove("check_runs")?),
+                _ => None,
+            })
             .await
         {
             Ok(v) => {
@@ -660,10 +663,7 @@ async fn fetch_checks(
         &["repos", owner, name, "commits", sha, "statuses"],
         &[("per_page", "100")],
     );
-    match t
-        .get_paginated(statuses_url, |v| v.as_array().cloned())
-        .await
-    {
+    match t.get_paginated(statuses_url, into_array).await {
         Ok(v) => out.statuses = v,
         Err(e) if is_fatal(&e) => return Err(e),
         Err(e) => tracker.partial(

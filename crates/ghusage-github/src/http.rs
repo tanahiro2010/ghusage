@@ -486,23 +486,34 @@ impl Transport {
     /// pages in between are fetched at once (still limited by the
     /// transport's concurrency) from the `next` link with only its page
     /// number changed.
-    pub(crate) async fn get_paginated(
+    ///
+    /// `extract` takes each page as soon as it arrives, so a page is not
+    /// kept once its items are taken out of it.
+    pub(crate) async fn get_paginated<T>(
         &self,
         first: Url,
-        extract: impl Fn(&Value) -> Option<Vec<Value>>,
-    ) -> Result<Vec<Value>, ApiError> {
+        extract: impl Fn(Value) -> Option<Vec<T>>,
+    ) -> Result<Vec<T>, ApiError> {
         let mut items = Vec::new();
         let mut seen = HashSet::new();
-        let take = |items: &mut Vec<Value>, url: &Url, value: &Value| {
-            let page = extract(value).ok_or_else(|| {
+        let take = |items: &mut Vec<T>, url: &Url, page: Option<Vec<T>>| {
+            let page = page.ok_or_else(|| {
                 ApiError::InvalidResponse(format!("unexpected response shape from {}", url.path()))
             })?;
             items.extend(page);
             Ok::<_, ApiError>(())
         };
+        let get = |url: &Url| {
+            let url = url.clone();
+            let extract = &extract;
+            async move {
+                let (value, headers) = self.get_json(&url).await?;
+                Ok::<_, ApiError>((extract(value), headers))
+            }
+        };
         seen.insert(first.to_string());
-        let (value, mut headers) = self.get_json(&first).await?;
-        take(&mut items, &first, &value)?;
+        let (page, mut headers) = get(&first).await?;
+        take(&mut items, &first, page)?;
         let fetched_up_to = if let (Some(next), Some(last)) =
             (self.next_link(&headers)?, self.link(&headers, "last")?)
             && page_of(&next) == Some(2)
@@ -516,11 +527,10 @@ impl Transport {
                 )));
             }
             let urls: Vec<Url> = (2..=last_page).map(|n| with_page(&next, n)).collect();
-            let pages =
-                futures::future::try_join_all(urls.iter().map(|u| self.get_json(u))).await?;
-            for (url, (value, h)) in urls.iter().zip(pages) {
+            let pages = futures::future::try_join_all(urls.iter().map(get)).await?;
+            for (url, (page, h)) in urls.iter().zip(pages) {
                 seen.insert(url.to_string());
-                take(&mut items, url, &value)?;
+                take(&mut items, url, page)?;
                 headers = h;
             }
             last_page
@@ -537,8 +547,8 @@ impl Transport {
                     url.path()
                 )));
             }
-            let (value, h) = self.get_json(&url).await?;
-            take(&mut items, &url, &value)?;
+            let (page, h) = get(&url).await?;
+            take(&mut items, &url, page)?;
             headers = h;
         }
         Ok(items)
@@ -1244,6 +1254,14 @@ pub(crate) fn parse_link(header: &str, rel: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The items of a JSON array, taken out of it without copying them.
+pub(crate) fn into_array(value: Value) -> Option<Vec<Value>> {
+    match value {
+        Value::Array(items) => Some(items),
+        _ => None,
+    }
 }
 
 /// The `page` query parameter of a pagination link.
