@@ -105,9 +105,10 @@ See [Lines changed](./metrics.md#lines-changed) for the definitions.
   while the sync runs is found the same way. The cost is larger searches for
   old periods.
 - **1000-result cap.** GitHub returns at most 1000 results per search query.
-  `ghusage` splits the time range until each part has at most 1000 results.
-  If a one-second range still has more, only 1000 are available and coverage
-  is `partial` with the reason.
+  For commits, `ghusage` continues with a new query from the committer date
+  of the last result read; for pull requests and issues, it splits the time
+  range until each part has at most 1000 results. If a single second has
+  more, only 1000 are available and coverage is `partial` with the reason.
 - **Incomplete search results.** When GitHub reports that a search timed out
   and returned incomplete results, coverage is `partial`.
 - **Discovery is based on involvement.** Pull requests are found when they

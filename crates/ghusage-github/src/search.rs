@@ -1,5 +1,5 @@
-//! Discovery through the REST search API, splitting periods that exceed
-//! the 1000-result cap.
+//! Discovery through the REST search API, working around the 1000-result
+//! cap by continuing from the last result or by splitting the period.
 
 use std::collections::HashSet;
 
@@ -119,13 +119,55 @@ async fn get_page(t: &Transport, url: &reqwest::Url) -> Result<(Value, HeaderMap
     Ok(page)
 }
 
-/// Runs a search over `range`, splitting ranges whose total exceeds the
-/// cap. The earlier half is searched first, so an item updated again while
-/// an open range is searched moves to a part that is still to come.
+/// Where the search of a range over the cap goes on after its first
+/// [`SEARCH_CAP`] results.
+enum Continuation {
+    /// From this second on: every result before it was returned.
+    From(i64),
+    /// The returned results all fall in the range's first second, which
+    /// holds more than the search can return.
+    CrowdedFirstSecond,
+    /// The results do not say where the rest start; split the range.
+    Halves,
+}
+
+/// Decides how to go on after `items`, the results of `range` in the order
+/// returned, sorted ascending by the key `sort_key` reads. The key must be
+/// the field the range filters on, at whole-second precision.
+fn continuation(
+    items: &[Value],
+    range: Range,
+    sort_key: fn(&Value) -> Option<i64>,
+) -> Continuation {
+    let keys: Vec<i64> = items.iter().filter_map(sort_key).collect();
+    let in_order = keys.windows(2).all(|w| w[0] <= w[1]);
+    let in_range = keys.iter().all(|k| (range.lo..range.hi).contains(k));
+    match keys.last() {
+        Some(&last) if in_order && in_range && last > range.lo => Continuation::From(last),
+        Some(_)
+            if in_order && in_range && u64::try_from(keys.len()).is_ok_and(|n| n >= SEARCH_CAP) =>
+        {
+            Continuation::CrowdedFirstSecond
+        }
+        _ => Continuation::Halves,
+    }
+}
+
+/// Runs a search over `range`, working around the cap for ranges whose
+/// total exceeds it.
+///
+/// With a `sort_key` (results sorted ascending by the field the range
+/// filters on), the first [`SEARCH_CAP`] results are read and the search
+/// continues with a new query from the second of the last one; that second
+/// is searched again, so results in it are returned twice and deduplicated
+/// by the caller. Without one, the range is split in halves. The earlier
+/// part is searched first, so an item updated again while an open range is
+/// searched moves to a part that is still to come.
 async fn search(
     t: &Transport,
     endpoint: &str,
     sort: &str,
+    sort_key: Option<fn(&Value) -> Option<i64>>,
     range: Range,
     build_query: impl Fn(&str) -> String,
 ) -> Result<SearchOutcome, ApiError> {
@@ -152,30 +194,32 @@ async fn search(
             .ok_or_else(|| {
                 ApiError::InvalidResponse("search response without total_count".into())
             })?;
-        if total > SEARCH_CAP && range.hi - range.lo > 1 {
+        let splittable = total > SEARCH_CAP && range.hi - range.lo > 1;
+        if splittable && sort_key.is_none() {
             let (earlier, later) = range.halves();
             // Later half pushed first so the earlier half is processed first.
             stack.push(later);
             stack.push(earlier);
             continue;
         }
-        if total > SEARCH_CAP {
+        if total > SEARCH_CAP && !splittable {
             out.reasons.push(format!(
                 "{total} results in the one-second range {}; only the first {SEARCH_CAP} are available",
                 range.qualifier()
             ));
         }
         let mut incomplete = false;
+        let mut items = Vec::new();
         let mut seen_urls = HashSet::from([first.to_string()]);
         let mut take = |value: &Value| -> Result<(), ApiError> {
             if value.get("incomplete_results").and_then(Value::as_bool) == Some(true) {
                 incomplete = true;
             }
-            let items = value
+            let page = value
                 .get("items")
                 .and_then(Value::as_array)
                 .ok_or_else(|| ApiError::InvalidResponse("search response without items".into()))?;
-            out.items.extend(items.iter().cloned());
+            items.extend(page.iter().cloned());
             Ok(())
         };
         take(&value)?;
@@ -223,6 +267,34 @@ async fn search(
                 range.qualifier()
             ));
         }
+        if let Some(sort_key) = sort_key
+            && splittable
+        {
+            match continuation(&items, range, sort_key) {
+                Continuation::From(lo) => stack.push(Range { lo, ..range }),
+                Continuation::CrowdedFirstSecond => {
+                    let second = Range {
+                        hi: range.lo + 1,
+                        open: false,
+                        ..range
+                    };
+                    out.reasons.push(format!(
+                        "more than {SEARCH_CAP} results may fall in the one-second range {}; only the first {SEARCH_CAP} are available",
+                        second.qualifier()
+                    ));
+                    stack.push(Range {
+                        lo: range.lo + 1,
+                        ..range
+                    });
+                }
+                Continuation::Halves => {
+                    let (earlier, later) = range.halves();
+                    stack.push(later);
+                    stack.push(earlier);
+                }
+            }
+        }
+        out.items.extend(items);
     }
     Ok(out)
 }
@@ -278,9 +350,14 @@ pub(crate) async fn commits(
     public_only: bool,
 ) -> Result<Fetched<Vec<CommitRecord>>, ApiError> {
     let visibility = if public_only { " is:public" } else { "" };
-    let outcome = search(t, "commits", "committer-date", Range::of(period), |range| {
-        format!("author:{author_login} committer-date:{range}{visibility}")
-    })
+    let outcome = search(
+        t,
+        "commits",
+        "committer-date",
+        Some(committer_second),
+        Range::of(period),
+        |range| format!("author:{author_login} committer-date:{range}{visibility}"),
+    )
     .await?;
     let mut reasons = outcome.reasons;
     let now = Timestamp::now();
@@ -317,6 +394,15 @@ pub(crate) async fn commits(
         (a.event.occurred_at, &a.event.event_id).cmp(&(b.event.occurred_at, &b.event.event_id))
     });
     Ok(finish(records, reasons))
+}
+
+/// The committer date of a commit search result, in whole seconds: the
+/// field commit search sorts by and filters on with `committer-date:`.
+fn committer_second(item: &Value) -> Option<i64> {
+    item.pointer("/commit/committer/date")
+        .and_then(Value::as_str)
+        .and_then(parse_time)
+        .map(Timestamp::as_second)
 }
 
 /// Normalizes a commit of `repository` into a `CommitAuthored` record.
@@ -399,7 +485,7 @@ pub(crate) async fn issues(
     };
     let visibility = if public_only { " is:public" } else { "" };
     let qualifiers = qualifiers.trim();
-    let outcome = search(t, "issues", "created", Range::since(since), |range| {
+    let outcome = search(t, "issues", "created", None, Range::since(since), |range| {
         format!("{qualifiers} {kind_q} updated:{range}{visibility}")
             .trim()
             .to_string()

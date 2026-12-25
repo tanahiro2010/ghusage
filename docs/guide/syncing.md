@@ -269,10 +269,13 @@ time it actually happened. Without an upper bound, an item updated while the
 sync runs (for example while a search waits for a rate limit) is still
 found.
 
-GitHub returns at most 1000 results per search query. When a query has more,
-`ghusage` splits the time range in halves until each part fits. If even a
-one-second range has more than 1000 results, only the first 1000 are
-available and the range is marked `partial`.
+GitHub returns at most 1000 results per search query. When a commit search
+has more, `ghusage` reads the first 1000 in committer-date order and
+continues with a new query from the committer date of the last one; commits
+in that second are fetched twice and counted once. Pull request and issue
+searches split the time range in halves until each part fits instead. If a
+single second has more than 1000 results, only the first 1000 are available
+and the range is marked `partial`.
 
 ## Coverage
 

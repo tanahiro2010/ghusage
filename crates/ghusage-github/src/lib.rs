@@ -459,9 +459,10 @@ impl GitHubClient {
     }
 
     /// Commits authored by `author_login` with committer date in `period`
-    /// via `GET /search/commits`. Splits the period when a query exceeds
-    /// 1000 results; reports `Partial` when splitting cannot get under the
-    /// limit or GitHub reports `incomplete_results`.
+    /// via `GET /search/commits`. When a query exceeds 1000 results, the
+    /// search continues with a new query from the committer date of the
+    /// last result read; reports `Partial` when more than 1000 results may
+    /// share one second or GitHub reports `incomplete_results`.
     pub async fn search_commits(
         &self,
         author_login: &str,
@@ -502,11 +503,12 @@ impl GitHubClient {
 
     /// Pull requests or issues matching `qualifiers` (e.g.
     /// `involves:octocat`) updated at or after `since` via
-    /// `GET /search/issues`, with the same splitting and completeness
-    /// rules. The search has no upper bound: GitHub matches `updated:`
-    /// against the current update time, so an item updated again while the
-    /// search runs (for example while it waits for a rate limit) would
-    /// otherwise drop out of it.
+    /// `GET /search/issues`, splitting the period in halves when a query
+    /// exceeds 1000 results, with the same completeness rules. The search
+    /// has no upper bound: GitHub matches `updated:` against the current
+    /// update time, so an item updated again while the search runs (for
+    /// example while it waits for a rate limit) would otherwise drop out of
+    /// it.
     pub async fn search_issues(
         &self,
         qualifiers: &str,
