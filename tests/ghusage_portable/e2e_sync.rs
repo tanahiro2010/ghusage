@@ -3328,3 +3328,90 @@ async fn a_used_up_graphql_limit_during_repository_lookups_is_waited_for() {
     assert!(!reasons.contains("could not look up"), "{reasons}");
     assert!(repository_names(&o).contains(&"upstream/tool0".to_string()));
 }
+
+/// The base world plus my sha 62 in someone/patched, a repository found
+/// only by commit search, whose details are looked up by name.
+fn world_with_a_commit_found_only_by_search() -> World {
+    let mut world = World::base();
+    let patched = rest_repo("R_patched", "someone", "User", "patched", false);
+    world.commits.push(search_commit(
+        &patched,
+        &sha(62),
+        Some((ME, ME_ID, "User")),
+        "2024-03-07T12:00:00Z",
+        1,
+    ));
+    world
+}
+
+async fn mount_patched_lookup(server: &wiremock::MockServer, response: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query RepositoryDetail"))
+        .and(body_partial_json(
+            json!({ "variables": { "owner": "someone", "name": "patched" } }),
+        ))
+        .respond_with(response)
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_lookup_of_a_repository_found_by_commit_search_is_partial() {
+    // Without the lookup the permission on the repository stays unknown,
+    // so whether it is mine cannot be told: commits are not complete.
+    let server = serve(&world_with_a_commit_found_only_by_search()).await;
+    mount_base_repo_list(&server).await;
+    mount_patched_lookup(&server, ResponseTemplate::new(502)).await;
+    let env = Env::new(&server);
+
+    let r = env.sync(&[]).await;
+    r.expect_code(4).assert_clean();
+    assert_eq!(r.json()["status"], "partial");
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(coverage_status(&o, "commits"), "partial");
+    let reasons = coverage_reasons(&o, "commits").join(" ");
+    assert!(reasons.contains("someone/patched"), "{reasons}");
+    assert_eq!(coverage_status(&o, "pull_requests"), "complete");
+    assert_eq!(coverage_status(&o, "issues"), "complete");
+    // The commit found by search is still counted.
+    assert_eq!(o["metrics"]["commits"], 7);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graphql_limit_too_far_away_leaves_the_repository_lookups_partial() {
+    // The hourly GraphQL limit is used up and resets in an hour: the lookup
+    // gives up at once instead of waiting, and the commits are partial.
+    let server = serve(&world_with_a_commit_found_only_by_search()).await;
+    mount_base_repo_list(&server).await;
+    let reset = jiff::Timestamp::now().as_second() + 3600;
+    mount_patched_lookup(
+        &server,
+        ResponseTemplate::new(200)
+            .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+            .set_body_json(json!({
+                "errors": [{
+                    "type": "RATE_LIMIT",
+                    "code": "graphql_rate_limit",
+                    "message": "API rate limit already exceeded for user ID 1."
+                }]
+            })),
+    )
+    .await;
+    let env = Env::new(&server);
+
+    let start = std::time::Instant::now();
+    let r = env.sync(&[]).await;
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(20),
+        "sync waited"
+    );
+    r.expect_code(4).assert_clean();
+    assert_eq!(r.json()["status"], "partial");
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(coverage_status(&o, "commits"), "partial");
+    let reasons = coverage_reasons(&o, "commits").join(" ");
+    assert!(reasons.contains("someone/patched"), "{reasons}");
+    assert!(reasons.contains("rate limit"), "{reasons}");
+}

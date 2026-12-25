@@ -114,6 +114,9 @@ async fn persist_commit_range(
         .map(|repo| RepositoryRef::new(repo.owner.clone(), repo.name.clone()))
         .collect();
     let mut details = repository_details(client, opts, lookups).await.into_iter();
+    // Repositories whose permission stays unknown because the lookup
+    // failed: whether they are the subject's cannot be told.
+    let mut unresolved: Vec<(String, ApiError)> = Vec::new();
     for &i in &pending {
         let repo = &mut batch.repositories[i];
         if repo.viewer_permission.is_none() {
@@ -128,13 +131,22 @@ async fn persist_commit_range(
                     "repository lookup answered with another repository; keeping the one found by search"
                 ),
                 Err(e @ ApiError::Unauthorized) => return Err(e.into()),
-                Err(error) => tracing::debug!(
-                    %error,
-                    "repository lookup failed; keeping the repository as found by search"
-                ),
+                // The repository is gone or not visible: there is nothing
+                // more to learn about it.
+                Err(ApiError::NotFound(_)) => {}
+                Err(error) => unresolved.push((repo.full_name(), error)),
             }
         }
         known_repos.insert(repo.id.clone(), repo.clone());
+    }
+    if let Some((_, error)) = unresolved.first() {
+        let names: Vec<String> = unresolved.iter().map(|(name, _)| name.clone()).collect();
+        statuses.push(CoverageStatus::Partial);
+        reasons.push(format!(
+            "looking up {} repositories failed: {} ({error})",
+            names.len(),
+            name_repos(&names)
+        ));
     }
     let status = CoverageStatus::combine(statuses);
     let reason = (!reasons.is_empty()).then(|| reasons.join("; "));
