@@ -122,9 +122,14 @@ async fn persist_commit_range(
                 // its id. A name that now leads to another repository keeps
                 // the one found by search.
                 Ok(full) if full.id == repo.id => *repo = full,
-                Ok(_) => {}
+                Ok(_) => tracing::debug!(
+                    "repository lookup answered with another repository; keeping the one found by search"
+                ),
                 Err(e @ ApiError::Unauthorized) => return Err(e.into()),
-                Err(_) => {}
+                Err(error) => tracing::debug!(
+                    %error,
+                    "repository lookup failed; keeping the repository as found by search"
+                ),
             }
         }
         known_repos.insert(repo.id.clone(), repo.clone());
