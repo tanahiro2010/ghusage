@@ -339,7 +339,7 @@ fn commit_coverage_from_search_alone_is_synced_again() {
     );
     let prs = rec(
         DataKind::PullRequests,
-        scope(CoverageGeneration::PullRequestsV1, CoverageVisibility::All),
+        scope(CoverageGeneration::PullRequestsV2, CoverageVisibility::All),
     );
     let public = rec(
         DataKind::Commits,
@@ -374,6 +374,19 @@ fn commit_coverage_from_search_alone_is_synced_again() {
         scope(CoverageGeneration::LegacyUnusable, CoverageVisibility::All),
     );
     assert_eq!(applicable_coverage(vec![unfiltered], false), vec![]);
+    // Pull request records written before merged pull requests in owned
+    // repositories were searched do not cover those, so they are synced
+    // again too.
+    let involvement_only = rec(
+        DataKind::PullRequests,
+        scope(CoverageGeneration::PullRequestsV1, CoverageVisibility::All),
+    );
+    let old = applicable_coverage(vec![involvement_only], false);
+    assert_eq!(old, vec![]);
+    assert_eq!(
+        ranges_to_fetch(&old, DataKind::PullRequests, &opts),
+        vec![opts.period]
+    );
 }
 
 #[test]

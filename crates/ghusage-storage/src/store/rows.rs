@@ -128,6 +128,7 @@ fn coverage_for(conn: &Connection, account_id: i64) -> Result<Vec<CoverageRecord
                     generation: match r.get::<_, String>("generation")?.as_str() {
                         "commits_listing_search_v1" => CoverageGeneration::CommitsListingSearchV1,
                         "pull_requests_v1" => CoverageGeneration::PullRequestsV1,
+                        "pull_requests_v2" => CoverageGeneration::PullRequestsV2,
                         "issues_v1" => CoverageGeneration::IssuesV1,
                         _ => CoverageGeneration::LegacyUnusable,
                     },

@@ -19,7 +19,7 @@ use ghusage_core::model::{
 };
 use ghusage_core::time::Period;
 use ghusage_github::{
-    ApiError, ApiStats, CommitRecord, CommitRef, GitHubClient, IssueKind, IssueRef,
+    ApiError, ApiStats, CommitRecord, CommitRef, Fetched, GitHubClient, IssueKind, IssueRef,
     PULL_REQUEST_BATCH, PrBundle, PushedRepository, Viewer,
 };
 use ghusage_storage::{CommitStats, PrCommitLink, PrSnapshot, Store, WriteBatch};

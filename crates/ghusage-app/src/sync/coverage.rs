@@ -11,7 +11,7 @@ pub fn applicable_coverage(records: Vec<CoverageRecord>, public_only: bool) -> V
         .filter(|r| public_only || r.scope.visibility == CoverageVisibility::All)
         .filter(|r| match r.kind {
             DataKind::Commits => r.scope.generation == CoverageGeneration::CommitsListingSearchV1,
-            DataKind::PullRequests => r.scope.generation == CoverageGeneration::PullRequestsV1,
+            DataKind::PullRequests => r.scope.generation == CoverageGeneration::PullRequestsV2,
             DataKind::Issues => r.scope.generation == CoverageGeneration::IssuesV1,
         })
         .collect()

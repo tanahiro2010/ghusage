@@ -15,7 +15,7 @@ fn record(
             visibility: if opts.public_only { CoverageVisibility::PublicOnly } else { CoverageVisibility::All },
             generation: match kind {
                 DataKind::Commits => CoverageGeneration::CommitsListingSearchV1,
-                DataKind::PullRequests => CoverageGeneration::PullRequestsV1,
+                DataKind::PullRequests => CoverageGeneration::PullRequestsV2,
                 DataKind::Issues => CoverageGeneration::IssuesV1,
             },
         },
@@ -51,7 +51,7 @@ fn coverage_description(kind: DataKind, subject: &Subject, opts: &SyncOptions) -
             )
         }
         DataKind::PullRequests => format!(
-            "pull requests involving or reviewed by {} updated in range, with commits, reviews, comments, review threads, timeline events and head-commit checks{}",
+            "pull requests involving or reviewed by {0}, or merged in range in repositories {0} owns, updated in range, with commits, reviews, comments, review threads, timeline events and head-commit checks{1}",
             subject.login, visibility
         ),
         DataKind::Issues => format!(

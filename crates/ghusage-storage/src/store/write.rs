@@ -961,6 +961,7 @@ fn insert_coverage(tx: &Transaction<'_>, account_id: i64, c: &CoverageRecord) ->
                 CoverageGeneration::LegacyUnusable => "legacy_unusable",
                 CoverageGeneration::CommitsListingSearchV1 => "commits_listing_search_v1",
                 CoverageGeneration::PullRequestsV1 => "pull_requests_v1",
+                CoverageGeneration::PullRequestsV2 => "pull_requests_v2",
                 CoverageGeneration::IssuesV1 => "issues_v1",
             },
         ],

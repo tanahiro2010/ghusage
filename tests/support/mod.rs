@@ -1286,6 +1286,47 @@ impl World {
             .respond_with(ResponseTemplate::new(200).set_body_json(search_page(pr_items(true))))
             .mount(server)
             .await;
+        // Merged pull requests in repositories the account owns, and who
+        // merged them.
+        let owned_merged: Vec<&PrFixture> = self
+            .prs
+            .iter()
+            .filter(|p| p.owner == login && !p.gql["mergedAt"].is_null())
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .and(query_param_contains("q", format!("user:{login} merged:>=")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(search_page(
+                    owned_merged
+                        .iter()
+                        .map(|p| {
+                            search_issue(
+                                &p.owner,
+                                &p.name,
+                                p.number,
+                                &p.node_id,
+                                true,
+                                &p.updated_at,
+                            )
+                        })
+                        .collect(),
+                )),
+            )
+            .mount(server)
+            .await;
+        let nodes: Vec<Value> = owned_merged
+            .iter()
+            .map(|p| json!({ "id": p.gql["id"], "mergedBy": p.gql["mergedBy"] }))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("query PullRequestMergers"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "data": { "nodes": nodes } })),
+            )
+            .mount(server)
+            .await;
         let issue_items: Vec<Value> = self
             .issues
             .iter()

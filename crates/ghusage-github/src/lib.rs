@@ -10,6 +10,7 @@ mod gql;
 mod http;
 mod issue;
 mod line_counts;
+mod mergers;
 mod pull_request;
 mod queries;
 mod repos;
@@ -517,6 +518,18 @@ impl GitHubClient {
         public_only: bool,
     ) -> Result<Fetched<Vec<IssueRef>>, ApiError> {
         search::issues(&self.transport, qualifiers, kind, since, public_only).await
+    }
+
+    /// Who merged each of the pull requests with GraphQL node ids `ids`, as
+    /// `(node id, merger)`, through one small query per 100 pull requests.
+    /// Pull requests that are not merged, or whose merger GitHub does not
+    /// report, are left out; one GitHub does not return makes the result
+    /// partial.
+    pub async fn pull_request_mergers(
+        &self,
+        ids: &[String],
+    ) -> Result<Fetched<Vec<(String, ghusage_core::model::Actor)>>, ApiError> {
+        mergers::fetch(&self.transport, ids).await
     }
 
     /// Fetches a pull request with every page of commits, reviews, review
