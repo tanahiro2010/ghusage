@@ -1485,3 +1485,35 @@ fn json_output_matches_documented_schema() {
         );
     }
 }
+
+#[test]
+fn building_from_an_owned_dataset_gives_the_same_report() {
+    let kinds = [
+        ReportKind::Overview,
+        ReportKind::Breakdown(Granularity::Day),
+        ReportKind::Breakdown(Granularity::Week),
+        ReportKind::Repositories,
+        ReportKind::PullRequests {
+            participation: Participation::Subject,
+            state: None,
+            sort: PrSort::Activity,
+        },
+        ReportKind::Reviews,
+        ReportKind::Comments,
+        ReportKind::Issues,
+    ];
+    let ds = dataset();
+    let mut filtered = ctx(true);
+    filtered.filter.repositories = vec!["acme/secret-plans".into()];
+    for c in [ctx(false), ctx(true), filtered] {
+        for kind in kinds {
+            let borrowed = serde_json::to_string(&report::build(&ds, &c, kind)).unwrap();
+            let owned = serde_json::to_string(&report::build_owned(ds.clone(), &c, kind)).unwrap();
+            assert_eq!(
+                owned, borrowed,
+                "{kind:?}, redact_private {}",
+                c.redact_private
+            );
+        }
+    }
+}

@@ -189,6 +189,25 @@ pub fn build(ds: &Dataset, ctx: &QueryContext, kind: ReportKind) -> Report {
     build_on(&ds, &options(ctx, filter), ctx, kind)
 }
 
+/// [`build`] taking the dataset by value, so redaction changes it in place
+/// instead of copying it.
+#[must_use]
+pub fn build_owned(ds: Dataset, ctx: &QueryContext, kind: ReportKind) -> Report {
+    if !ctx.redact_private {
+        return build(&ds, ctx, kind);
+    }
+    // The filter matches the real names, so resolve it before redacting.
+    let (_, filter) = prepare(
+        &ds,
+        &QueryContext {
+            redact_private: false,
+            ..ctx.clone()
+        },
+    );
+    let ds = redact_owned(ds);
+    build_on(&ds, &options(ctx, filter), ctx, kind)
+}
+
 /// [`build`] on a dataset already passed through [`prepare`].
 fn build_on(ds: &Dataset, opts: &metrics::Options, ctx: &QueryContext, kind: ReportKind) -> Report {
     let gran = match kind {
@@ -476,8 +495,14 @@ pub fn scrub_names(text: &str, public: &BTreeSet<String>) -> String {
 /// private repositories keep the subject as owner so ownership is stable.
 #[must_use]
 pub fn redact(ds: &Dataset) -> Dataset {
-    let mut out = ds.clone();
-    let private: BTreeSet<String> = ds
+    redact_owned(ds.clone())
+}
+
+/// [`redact`] taking the dataset by value, changing it in place.
+#[must_use]
+pub fn redact_owned(mut out: Dataset) -> Dataset {
+    let public = public_names(&out);
+    let private: BTreeSet<String> = out
         .repositories
         .values()
         .filter(|r| !r.visibility.is_public())
@@ -485,9 +510,9 @@ pub fn redact(ds: &Dataset) -> Dataset {
         .collect();
     for repo in out.repositories.values_mut() {
         if private.contains(&repo.id) {
-            let owned = repo.is_owned_by(&ds.subject, ds.subject_is_viewer);
+            let owned = repo.is_owned_by(&out.subject, out.subject_is_viewer);
             if owned {
-                repo.owner.clone_from(&ds.subject.login);
+                repo.owner.clone_from(&out.subject.login);
             } else {
                 repo.owner = "private".into();
             }
@@ -512,7 +537,7 @@ pub fn redact(ds: &Dataset) -> Dataset {
         }
     }
     for t in out.threads.values_mut() {
-        if ds
+        if out
             .pull_requests
             .get(&t.pr_id)
             .is_some_and(|pr| private.contains(&pr.repository_id))
@@ -520,7 +545,6 @@ pub fn redact(ds: &Dataset) -> Dataset {
             t.path = None;
         }
     }
-    let public = public_names(ds);
     for c in &mut out.coverage {
         if let Some(r) = &c.reason {
             c.reason = Some(scrub_names(r, &public));

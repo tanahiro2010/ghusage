@@ -496,7 +496,7 @@ async fn report_cmd(
         redact_private: g.format != Format::Table && !g.include_private,
         synced_at: s.last_synced_at()?,
     };
-    let r = report::build(&ds, &ctx, kind);
+    let r = report::build_owned(ds, &ctx, kind);
     let out = match g.format {
         Format::Table => {
             render::report(&r, kind, details, style(g, std::io::stdout().is_terminal()))
