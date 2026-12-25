@@ -419,6 +419,8 @@ deleting a repository that was already in the account's cache.
 - When the primary rate limit is exhausted, `ghusage` waits for the reset if
   it is at most 15 minutes away; otherwise the request fails with a
   rate-limit error. Secondary rate limits and `Retry-After` are honored.
+  A rate limit holds every request of the same kind (REST, search or
+  GraphQL), and a request gives up after three rate limits in a row.
 - Pull requests, commits and issues are synced at the same time. If one of
   them fails as a whole, for example because its search keeps failing (a
   rate limit too far away, or an error that persists after the retries),
@@ -447,11 +449,13 @@ deleting a repository that was already in the account's cache.
   error message, including a 403 that is not a rate limit (for example
   missing permission). A retry for a rate limit shows the same details and
   which limit is waited for (`primary`, `secondary`, `retry-after` or
-  `too-many-requests`). The token
+  `too-many-requests`), and both show when the limit resets
+  (`ratelimit_reset`). A GraphQL response with errors shows the type and
+  code of each error (`graphql_errors`), but not the error messages. The token
   and GraphQL variables are never logged, but request paths contain
   repository names, so review a log before sharing it.
-- At the debug level, a search held back because another search was rate
-  limited shows how long it was held (`search_gate_ms`), and a rate-limit
-  retry of a search shows how long all searches are held
-  (`search_pause_ms`). See
+- At the debug level, a request held back because another request of the
+  same kind was rate limited shows how long it was held (`gate_ms`), and a
+  rate-limit retry shows which kind is held (`resource`) and for how long
+  (`pause_ms`). See
   [Rate limits and network](../reference/limitations.md#rate-limits-and-network).
