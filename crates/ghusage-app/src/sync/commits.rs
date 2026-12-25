@@ -97,25 +97,32 @@ async fn persist_commit_range(
     };
     add_commits(&mut batch, found.into_values().collect());
     // Repositories whose permission is unknown are looked up concurrently,
-    // and the answers used in the order of the batch.
-    let lookups: Vec<RepositoryRef> = batch
-        .repositories
-        .iter()
-        .filter(|repo| {
-            known_permission(known_repos, repo).is_none() && repo.viewer_permission.is_none()
-        })
-        .map(|repo| RepositoryRef::new(repo.owner.clone(), repo.name.clone()))
-        .collect();
-    let mut details = repository_details(client, opts, lookups).await.into_iter();
-    for repo in &mut batch.repositories {
+    // each answer used for the repository it was asked for.
+    let mut pending = Vec::new();
+    for (i, repo) in batch.repositories.iter_mut().enumerate() {
         if let Some(permission) = known_permission(known_repos, repo) {
             repo.viewer_permission = Some(permission);
             repo.accessible = true;
-            continue;
+        } else {
+            pending.push(i);
         }
+    }
+    let lookups: Vec<RepositoryRef> = pending
+        .iter()
+        .map(|&i| &batch.repositories[i])
+        .filter(|repo| repo.viewer_permission.is_none())
+        .map(|repo| RepositoryRef::new(repo.owner.clone(), repo.name.clone()))
+        .collect();
+    let mut details = repository_details(client, opts, lookups).await.into_iter();
+    for &i in &pending {
+        let repo = &mut batch.repositories[i];
         if repo.viewer_permission.is_none() {
             match details.next().expect("one lookup per repository") {
-                Ok(full) => *repo = full,
+                // The commits found by search refer to the repository by
+                // its id. A name that now leads to another repository keeps
+                // the one found by search.
+                Ok(full) if full.id == repo.id => *repo = full,
+                Ok(_) => {}
                 Err(e @ ApiError::Unauthorized) => return Err(e.into()),
                 Err(_) => {}
             }
