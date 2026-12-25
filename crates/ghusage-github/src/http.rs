@@ -116,6 +116,7 @@ struct RateLimitWait {
 #[derive(Default)]
 struct RateLimitDetail {
     remaining: Option<String>,
+    reset: Option<String>,
     resource: Option<String>,
     used: Option<String>,
     retry_after: Option<String>,
@@ -127,6 +128,7 @@ impl RateLimitDetail {
         let header = |name: &str| header_str(headers, name).map(|v| log_safe(v, 40));
         Self {
             remaining: header("x-ratelimit-remaining"),
+            reset: header("x-ratelimit-reset"),
             resource: header("x-ratelimit-resource"),
             used: header("x-ratelimit-used"),
             retry_after: header("retry-after"),
@@ -573,6 +575,7 @@ impl Transport {
                         search_pause_ms = search_pause.map(millis),
                         ratelimit_resource = detail.and_then(|d| d.resource.as_deref()),
                         ratelimit_remaining = detail.and_then(|d| d.remaining.as_deref()),
+                        ratelimit_reset = detail.and_then(|d| d.reset.as_deref()),
                         ratelimit_used = detail.and_then(|d| d.used.as_deref()),
                         retry_after = detail.and_then(|d| d.retry_after.as_deref()),
                         error_message = detail.and_then(|d| d.message.as_deref()),
@@ -716,13 +719,14 @@ impl Transport {
                 .filter(|r| matches!(r.status, 403 | 429))
                 .map(|r| RateLimitDetail::new(&r.headers, body_message(&r.body).as_deref()));
             let detail = detail.as_ref();
-            // The points a GraphQL query used, as its response reports them.
-            let graphql_cost = result
+            let graphql_body = result
                 .as_ref()
                 .ok()
                 .filter(|r| operation.is_some() && (200..300).contains(&r.status))
-                .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
-                .and_then(|v| graphql_cost(&v));
+                .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok());
+            // The points a GraphQL query used, as its response reports them.
+            let graphql_cost = graphql_body.as_ref().and_then(graphql_cost);
+            let graphql_errors = graphql_body.as_ref().and_then(graphql_error_kinds);
             tracing::debug!(
                 %method,
                 path = url.path(),
@@ -732,8 +736,10 @@ impl Transport {
                 elapsed_ms = elapsed,
                 bytes,
                 graphql_cost,
+                graphql_errors,
                 ratelimit_resource = detail.and_then(|d| d.resource.as_deref()),
                 ratelimit_remaining = detail.and_then(|d| d.remaining.as_deref()),
+                ratelimit_reset = detail.and_then(|d| d.reset.as_deref()),
                 ratelimit_used = detail.and_then(|d| d.used.as_deref()),
                 retry_after = detail.and_then(|d| d.retry_after.as_deref()),
                 error_message = detail.and_then(|d| d.message.as_deref()),
@@ -992,6 +998,27 @@ fn graphql_cost(response: &Value) -> Option<u64> {
     response
         .pointer("/data/rateLimit/cost")
         .and_then(Value::as_u64)
+}
+
+/// The `type` and `code` of each error in a GraphQL response, for the
+/// debug log: `NOT_FOUND`, or `RATE_LIMIT/graphql_rate_limit` with a code.
+/// Messages are left out, as they can name private repositories.
+fn graphql_error_kinds(response: &Value) -> Option<String> {
+    let errors = response.get("errors")?.as_array()?;
+    let field =
+        |e: &Value, name: &str| e.get(name).and_then(Value::as_str).map(|v| log_safe(v, 40));
+    let kinds: Vec<String> = errors
+        .iter()
+        .take(5)
+        .map(|e| {
+            let kind = field(e, "type").unwrap_or_else(|| "unknown".into());
+            match field(e, "code") {
+                Some(code) => format!("{kind}/{code}"),
+                None => kind,
+            }
+        })
+        .collect();
+    (!kinds.is_empty()).then(|| kinds.join(","))
 }
 
 fn graphql_rate_limited(body: &[u8]) -> bool {
