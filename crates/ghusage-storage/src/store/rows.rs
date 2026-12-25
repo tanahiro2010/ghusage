@@ -271,9 +271,9 @@ impl EventCols {
     }
 
     fn event(&self, r: &Row<'_>) -> Result<ActivityEvent> {
-        let ty: String = r.get(self.event_type)?;
-        let source: String = r.get(self.source)?;
-        let mut meta: EventMeta = from_json("event metadata", &r.get::<_, String>(self.meta)?)?;
+        let ty = text(r, self.event_type)?;
+        let source = text(r, self.source)?;
+        let mut meta: EventMeta = from_json("event metadata", text(r, self.meta)?)?;
         meta.author_date = opt_time(r.get(self.author_date)?, r.get(self.author_date_ns)?)?;
         meta.removed_observed_at = opt_time(
             r.get(self.removed_observed_at)?,
@@ -281,25 +281,33 @@ impl EventCols {
         )?;
         Ok(ActivityEvent {
             event_id: EventId(r.get(self.event_id)?),
-            event_type: EventType::parse(&ty)
+            event_type: EventType::parse(ty)
                 .ok_or_else(|| StorageError::Data(format!("unknown stored event type {ty:?}")))?,
             actor: actor(
                 r.get(self.actor_id)?,
                 r.get(self.actor_login)?,
-                &r.get::<_, String>(self.actor_kind)?,
+                text(r, self.actor_kind)?,
             )?,
             repository_id: r.get(self.repository_id)?,
             entity_id: r.get(self.entity_id)?,
             parent_pr_id: r.get(self.parent_pr_id)?,
             occurred_at: time(r.get(self.occurred_at)?, r.get(self.occurred_at_ns)?)?,
             observed_at: time(r.get(self.observed_at)?, r.get(self.observed_at_ns)?)?,
-            source: Source::parse(&source)
+            source: Source::parse(source)
                 .ok_or_else(|| StorageError::Data(format!("unknown stored source {source:?}")))?,
             url: r.get(self.url)?,
             meta,
-            coverage: CoverageStatus::parse(&r.get::<_, String>(self.coverage)?),
+            coverage: CoverageStatus::parse(text(r, self.coverage)?),
         })
     }
+}
+
+/// Borrows a text column of the current row without copying it.
+fn text<'r>(r: &'r Row<'_>, idx: usize) -> Result<&'r str> {
+    r.get_ref(idx)?.as_str().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+            .into()
+    })
 }
 
 fn query_events<P: rusqlite::Params>(

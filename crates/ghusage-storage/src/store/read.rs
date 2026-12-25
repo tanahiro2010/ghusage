@@ -115,16 +115,15 @@ impl Store {
                     ),
                     params![account_id, lo, hi],
                 )?;
-                events.retain(|e| {
+                let in_period = |e: &ActivityEvent| {
                     period.contains(e.occurred_at)
                         || e.meta.author_date.is_some_and(|d| period.contains(d))
-                });
+                };
+                events.retain(in_period);
                 // The subject's pull requests active in the period come with
                 // all their events, so lifetime timings (computed only for the
                 // subject's own pull requests) see what happened before the
                 // period. Counting always applies the period itself.
-                let mut seen: HashSet<String> =
-                    events.iter().map(|e| e.event_id.0.clone()).collect();
                 let own: HashSet<&str> = pull_requests
                     .iter()
                     .filter(|pr| pr.author.is(subject))
@@ -146,9 +145,13 @@ impl Store {
                         .chain(prs.iter().cloned().map(rusqlite::types::Value::Text))
                         .collect::<Vec<_>>();
                     let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+                    // An event of the period is already loaded: it is the
+                    // same stored row, so the same check finds it. Each
+                    // stored event has one pull request and is listed once
+                    // per account, so no other row repeats an id.
                     while let Some(row) = rows.next()? {
                         let e = cols.event(row)?;
-                        if seen.insert(e.event_id.0.clone()) {
+                        if !in_period(&e) {
                             events.push(e);
                         }
                     }
