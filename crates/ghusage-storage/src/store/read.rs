@@ -16,6 +16,16 @@ impl Store {
         .map_err(classify)
     }
 
+    /// The repositories associated with `account`: the same ones
+    /// [`Store::load_dataset`] loads for it, whatever the range.
+    pub fn account_repositories(&self, account: &str) -> Result<Vec<Repository>> {
+        (|| match account_id(&self.conn, account)? {
+            Some(id) => account_repositories(&self.conn, id),
+            None => Ok(Vec::new()),
+        })()
+        .map_err(classify)
+    }
+
     /// Loads the dataset for `subject`. With `range`, only events whose
     /// `occurred_at` or commit author date falls in the range are loaded;
     /// all repositories, pull requests, issues, threads and coverage records
@@ -48,16 +58,7 @@ impl Store {
                 Vec::new(),
             ));
         };
-        let repositories = query_list(
-            &self.conn,
-            &format!(
-                "SELECT {REPO_COLS} FROM repositories r \
-                 JOIN account_repositories ar ON ar.repository_id = r.id \
-                 WHERE ar.account_id = ?1"
-            ),
-            params![account_id],
-            repo_from_row,
-        )?;
+        let repositories = account_repositories(&self.conn, account_id)?;
         let pull_requests = query_list(
             &self.conn,
             &format!(
@@ -283,6 +284,19 @@ impl Store {
     }
 
 
+}
+
+fn account_repositories(conn: &Connection, account_id: i64) -> Result<Vec<Repository>> {
+    query_list(
+        conn,
+        &format!(
+            "SELECT {REPO_COLS} FROM repositories r \
+             JOIN account_repositories ar ON ar.repository_id = r.id \
+             WHERE ar.account_id = ?1"
+        ),
+        params![account_id],
+        repo_from_row,
+    )
 }
 
 fn query_list<T, P: rusqlite::Params>(

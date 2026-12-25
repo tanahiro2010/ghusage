@@ -2309,3 +2309,45 @@ fn removed_shared_check_is_noticed_after_its_owner_moved_to_another_head() {
     assert_eq!(gone.meta.removed_observed_at, Some(t(11, 0)));
     assert!(!event_by_id(&ds, &status).is_removed());
 }
+
+#[test]
+fn account_repositories_match_the_dataset_for_any_range() {
+    let mut store = store_with_base();
+    let mut private = repo("R3", "acme", "secret");
+    private.visibility = Visibility::Private;
+    store
+        .apply(&WriteBatch {
+            account: "alice".into(),
+            repositories: vec![private],
+            events: vec![commit_event("R3", "ccc333", t(20, 10))],
+            ..Default::default()
+        })
+        .unwrap();
+    // Another account's repository is not alice's.
+    store
+        .apply(&WriteBatch {
+            account: "bob".into(),
+            repositories: vec![repo("R4", "bob", "other")],
+            events: vec![commit_event("R4", "ddd444", t(1, 10))],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let ids = |repos: Vec<Repository>| {
+        let mut ids: Vec<String> = repos.into_iter().map(|r| r.id).collect();
+        ids.sort();
+        ids
+    };
+    let listed = ids(store.account_repositories("alice").unwrap());
+    assert_eq!(listed, ["R1", "R2", "R3"]);
+    for range in [
+        None,
+        Some(Period::new(t(1, 0), t(3, 0)).unwrap()),
+        Some(Period::new(t(20, 0), t(21, 0)).unwrap()),
+        Some(Period::new(t(25, 0), t(26, 0)).unwrap()),
+    ] {
+        let ds = store.load_dataset(&subject("alice"), true, range).unwrap();
+        assert_eq!(ids(ds.repositories.into_values().collect()), listed);
+    }
+    assert_eq!(store.account_repositories("carol").unwrap(), []);
+}
