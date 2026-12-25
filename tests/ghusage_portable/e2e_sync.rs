@@ -1971,56 +1971,50 @@ async fn a_remembered_account_starts_syncing_without_waiting_for_the_identity_ch
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_of_another_account_writes_nothing_for_the_remembered_one() {
-    let server = serve(&World::base()).await;
+    let other = World::other();
+    let server = serve_accounts(&[World::base(), other.clone()]).await;
     let env = Env::new(&server);
     env.sync(&[]).await.expect_code(0);
     let before = account_rows(&env, ME);
     assert!(before.0 > 0 && before.1 > 0 && before.2 > 0, "{before:?}");
-    Mock::given(method("GET"))
-        .and(path("/user"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({
-                    "login": "other", "id": 2, "node_id": "U_other", "type": "User", "name": "Other"
-                }))
-                // Late enough that the sync reaches its first writes before it.
-                .set_delay(std::time::Duration::from_millis(1500)),
-        )
-        .with_priority(1)
-        .mount(&server)
+    // Late enough that the sync reaches its first writes before it.
+    other
+        .mount_token_owner(&server, std::time::Duration::from_millis(1500))
         .await;
-    // Search finds nothing for the other account.
-    for endpoint in ["/search/issues", "/search/commits"] {
-        Mock::given(method("GET"))
-            .and(path(endpoint))
-            .and(query_param_contains("q", "other"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(search_page(vec![])))
-            .with_priority(1)
-            .mount(&server)
-            .await;
-    }
     // A week before the cached one, so a write for the remembered account
     // would add coverage rather than repeat it.
     let r = env
         .run(&[
             "sync",
             "--since",
-            "2024-02-26",
+            OTHER_SINCE,
             "--until",
-            SINCE,
+            OTHER_UNTIL,
             "--format",
             "json",
         ])
         .await;
-    // Partial: the fixture only lists commits of the remembered account,
-    // so listing the other account's commits fails.
-    r.expect_code(4).assert_clean();
+    r.expect_code(0).assert_clean();
     let report = r.json();
-    assert_eq!(report["status"], "partial");
+    assert_eq!(report["status"], "complete");
     // Nothing more for the remembered account; the sync ran for the token's.
     assert_eq!(account_rows(&env, ME), before);
-    assert!(account_rows(&env, "other").0 > 0);
-    assert_eq!(remembered_viewer(&env), "other");
+    assert!(account_rows(&env, OTHER).0 > 0);
+    assert_eq!(remembered_viewer(&env), OTHER);
+    let o = env
+        .run(&[
+            "overview",
+            "--since",
+            OTHER_SINCE,
+            "--until",
+            OTHER_UNTIL,
+            "--offline",
+            "--format",
+            "json",
+        ])
+        .await;
+    o.expect_code(0).assert_clean();
+    assert_overview_of_other(&o.json());
 }
 
 #[tokio::test(flavor = "multi_thread")]

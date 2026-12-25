@@ -27,6 +27,10 @@ pub(crate) const SENTINEL_TOKEN: &str = "ghp_sentinelTOKENvalue1234567890abcdef"
 pub(crate) const ME: &str = "me";
 pub(crate) const ME_ID: &str = "U_me";
 
+/// A second account, with its own activity in [`World::other`].
+pub(crate) const OTHER: &str = "other";
+pub(crate) const OTHER_ID: &str = "U_other";
+
 /// The fixed analysis period used by most tests: Monday 2024-03-04 through
 /// Sunday 2024-03-10 (both days included), in UTC.
 pub(crate) const SINCE: &str = "2024-03-04";
@@ -670,8 +674,48 @@ pub(crate) struct IssueFixture {
     pub gql: Value,
 }
 
+/// A GitHub user a token can belong to.
+#[derive(Debug, Clone)]
+pub(crate) struct Account {
+    pub login: String,
+    pub id: u64,
+    pub node_id: String,
+    pub name: String,
+}
+
+impl Account {
+    pub(crate) fn me() -> Self {
+        Self {
+            login: ME.into(),
+            id: 1,
+            node_id: ME_ID.into(),
+            name: "Me".into(),
+        }
+    }
+
+    pub(crate) fn other() -> Self {
+        Self {
+            login: OTHER.into(),
+            id: 2,
+            node_id: OTHER_ID.into(),
+            name: "Other".into(),
+        }
+    }
+
+    /// The account as `GET /user` returns it.
+    pub(crate) fn rest(&self) -> Value {
+        json!({
+            "login": self.login, "id": self.id, "node_id": self.node_id,
+            "type": "User", "name": self.name
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct World {
+    /// The account whose activity this is: searches and default-branch
+    /// commit listings answer for its login.
+    pub account: Account,
     pub repos: Vec<RepoFixture>,
     pub commits: Vec<Value>,
     pub prs: Vec<PrFixture>,
@@ -1038,10 +1082,101 @@ impl World {
             search_commit(&w.rest, &sha(5), None, "2024-03-06T08:00:00Z", 1),
         ];
         Self {
+            account: Account::me(),
             repos: vec![w, d, secret()],
             commits,
             prs: vec![pr_a(), pr_b(), pr_c()],
             issues: vec![issue_1(), issue_2()],
+        }
+    }
+
+    /// The activity of [`OTHER`], a second account, in the week before the
+    /// standard period (2024-02-26 through 2024-03-04):
+    ///
+    /// - repository other/notes, owned by other, last push 03-01
+    /// - commit search (`author:other`) and the default branch of
+    ///   other/notes: sha 61 (02-27T10:00Z) and sha 62 (03-01T09:00Z)
+    /// - pull request other/notes#1 by other: opened 02-28T09:00Z with one
+    ///   commit by other (sha 63, 02-28T08:50Z), merged by other
+    ///   02-29T10:00Z
+    /// - issue other/notes#2 opened by other 03-01T12:00Z, still open
+    ///
+    /// None of it involves me, and none of my activity involves other.
+    pub(crate) fn other() -> Self {
+        let rest = rest_repo("R_notes", OTHER, "User", "notes", false);
+        let theirs = Some((OTHER, OTHER_ID, "User"));
+        let notes = RepoFixture {
+            owner: OTHER.into(),
+            name: "notes".into(),
+            gql: gql_repo("R_notes", user(OTHER), "notes", "PUBLIC", "ADMIN"),
+            listed: listed_repo(&rest, "admin", "2024-03-01T09:00:00Z"),
+            default_branch: vec![
+                list_commit(&rest, &sha(62), theirs, "2024-03-01T09:00:00Z", 1),
+                list_commit(&rest, &sha(61), theirs, "2024-02-27T10:00:00Z", 1),
+            ],
+            rest: rest.clone(),
+        };
+        let pr = PrFixture {
+            owner: OTHER.into(),
+            name: "notes".into(),
+            number: 1,
+            node_id: "PR_O".into(),
+            updated_at: "2024-02-29T10:00:00Z".into(),
+            reviewed_by_me: false,
+            check_runs: vec![],
+            gql: json!({
+                "id": "PR_O",
+                "number": 1,
+                "title": "Start notes",
+                "url": "https://github.com/other/notes/pull/1",
+                "state": "MERGED",
+                "isDraft": false,
+                "createdAt": "2024-02-28T09:00:00Z",
+                "updatedAt": "2024-02-29T10:00:00Z",
+                "closedAt": "2024-02-29T10:00:00Z",
+                "mergedAt": "2024-02-29T10:00:00Z",
+                "headRefOid": sha(63),
+                "author": user(OTHER),
+                "mergedBy": user(OTHER),
+                "headCommit": { "nodes": [ { "commit": { "oid": sha(63), "statusCheckRollup": null } } ] },
+                "commits": connection(vec![
+                    pr_commit("other/notes", 1, &sha(63), Some((OTHER, OTHER_ID)), "2024-02-28T08:50:00Z"),
+                ]),
+                "reviews": connection(vec![]),
+                "reviewThreads": connection(vec![]),
+                "comments": connection(vec![]),
+                "timelineItems": connection(vec![
+                    tl("MergedEvent", "ME_O", "2024-02-29T10:00:00Z", user(OTHER), json!({ "url": "https://github.com/other/notes/pull/1#event-1" })),
+                    tl("ClosedEvent", "CE_O", "2024-02-29T10:00:00Z", user(OTHER), json!({ "url": "https://github.com/other/notes/pull/1#event-2" })),
+                ])
+            }),
+        };
+        let issue = IssueFixture {
+            owner: OTHER.into(),
+            name: "notes".into(),
+            number: 2,
+            node_id: "I_O".into(),
+            updated_at: "2024-03-01T12:00:00Z".into(),
+            gql: gql_issue(
+                "I_O",
+                2,
+                "Notes are empty",
+                "other/notes",
+                user(OTHER),
+                "2024-03-01T12:00:00Z",
+                None,
+                vec![],
+            ),
+        };
+        Self {
+            account: Account::other(),
+            commits: vec![
+                search_commit(&rest, &sha(61), theirs, "2024-02-27T10:00:00Z", 1),
+                search_commit(&rest, &sha(62), theirs, "2024-03-01T09:00:00Z", 1),
+            ],
+            repos: vec![notes],
+            prs: vec![pr],
+            issues: vec![issue],
         }
     }
 
@@ -1069,33 +1204,12 @@ impl World {
     /// Mounts every endpoint the sync touches (default priority, so tests
     /// can override single responses with a higher priority).
     pub(crate) async fn mount(&self, server: &MockServer) {
-        Mock::given(method("GET"))
-            .and(path("/user"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "login": ME, "id": 1, "node_id": ME_ID, "type": "User", "name": "Me"
-            })))
-            .mount(server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/rate_limit"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "resources": {
-                    "core": { "limit": 5000, "remaining": 4999, "reset": 4_102_444_800_u64 },
-                    "search": { "limit": 30, "remaining": 30, "reset": 4_102_444_800_u64 },
-                    "graphql": { "limit": 5000, "remaining": 5000, "reset": 4_102_444_800_u64 }
-                }
-            })))
-            .mount(server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/search/commits"))
-            .and(query_param_contains("q", format!("author:{ME}")))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(search_page(self.commits.clone())),
-            )
-            .mount(server)
-            .await;
-        // Repositories by last push, newest first, as GitHub sorts them.
+        mount_accounts(server, std::slice::from_ref(self)).await;
+    }
+
+    /// The repositories of `GET /user/repos`, newest push first, as GitHub
+    /// sorts them.
+    pub(crate) fn repo_listing(&self) -> Value {
         let mut listed: Vec<Value> = self.repos.iter().map(|r| r.listed.clone()).collect();
         listed.sort_by(|a, b| {
             b["pushed_at"]
@@ -1103,22 +1217,33 @@ impl World {
                 .unwrap_or("")
                 .cmp(a["pushed_at"].as_str().unwrap_or(""))
         });
+        Value::Array(listed)
+    }
+
+    /// Makes the token belong to this world's account from now on:
+    /// `GET /user` and `GET /user/repos` answer for it, at priority 1.
+    pub(crate) async fn mount_token_owner(&self, server: &MockServer, delay: Duration) {
         Mock::given(method("GET"))
-            .and(path("/user/repos"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(Value::Array(listed)))
+            .and(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(self.account.rest())
+                    .set_delay(delay),
+            )
+            .with_priority(1)
             .mount(server)
             .await;
-        for r in &self.repos {
-            Mock::given(method("GET"))
-                .and(path(format!("/repos/{}/{}/commits", r.owner, r.name)))
-                .and(query_param("author", ME))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(Value::Array(r.default_branch.clone())),
-                )
-                .mount(server)
-                .await;
-        }
+        Mock::given(method("GET"))
+            .and(path("/user/repos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(self.repo_listing()))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    /// The pull and issue searches of this world's account.
+    async fn mount_issue_searches(&self, server: &MockServer) {
+        let login = self.account.login.as_str();
         let pr_items = |only_reviewed: bool| -> Vec<Value> {
             self.prs
                 .iter()
@@ -1126,18 +1251,18 @@ impl World {
                     if only_reviewed {
                         p.reviewed_by_me
                     } else {
-                        let authored = p.gql["author"]["login"].as_str() == Some(ME);
+                        let authored = p.gql["author"]["login"].as_str() == Some(login);
                         let participated = ["reviews", "comments"]
                             .iter()
                             .filter_map(|key| p.gql[*key]["nodes"].as_array())
                             .flatten()
-                            .any(|node| node["author"]["login"].as_str() == Some(ME));
+                            .any(|node| node["author"]["login"].as_str() == Some(login));
                         let requested =
                             p.gql["timelineItems"]["nodes"]
                                 .as_array()
                                 .is_some_and(|nodes| {
                                     nodes.iter().any(|node| {
-                                        node["requestedReviewer"]["login"].as_str() == Some(ME)
+                                        node["requestedReviewer"]["login"].as_str() == Some(login)
                                     })
                                 });
                         p.reviewed_by_me || authored || participated || requested
@@ -1148,13 +1273,16 @@ impl World {
         };
         Mock::given(method("GET"))
             .and(path("/search/issues"))
-            .and(query_param_contains("q", format!("involves:{ME} is:pr")))
+            .and(query_param_contains("q", format!("involves:{login} is:pr")))
             .respond_with(ResponseTemplate::new(200).set_body_json(search_page(pr_items(false))))
             .mount(server)
             .await;
         Mock::given(method("GET"))
             .and(path("/search/issues"))
-            .and(query_param_contains("q", format!("reviewed-by:{ME} is:pr")))
+            .and(query_param_contains(
+                "q",
+                format!("reviewed-by:{login} is:pr"),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(search_page(pr_items(true))))
             .mount(server)
             .await;
@@ -1174,10 +1302,50 @@ impl World {
             .collect();
         Mock::given(method("GET"))
             .and(path("/search/issues"))
-            .and(query_param_contains("q", format!("involves:{ME} is:issue")))
+            .and(query_param_contains(
+                "q",
+                format!("involves:{login} is:issue"),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(search_page(issue_items)))
             .mount(server)
             .await;
+    }
+
+    /// The repositories, pull requests and issues of every world, each
+    /// once: the first world that has one describes it.
+    fn shared(worlds: &[Self]) -> Self {
+        let mut all = worlds[0].clone();
+        for w in &worlds[1..] {
+            for r in &w.repos {
+                if !all
+                    .repos
+                    .iter()
+                    .any(|a| a.owner == r.owner && a.name == r.name)
+                {
+                    all.repos.push(r.clone());
+                }
+            }
+            for p in &w.prs {
+                let same =
+                    |a: &PrFixture| a.owner == p.owner && a.name == p.name && a.number == p.number;
+                if !all.prs.iter().any(same) {
+                    all.prs.push(p.clone());
+                }
+            }
+            for i in &w.issues {
+                let same = |a: &IssueFixture| {
+                    a.owner == i.owner && a.name == i.name && a.number == i.number
+                };
+                if !all.issues.iter().any(same) {
+                    all.issues.push(i.clone());
+                }
+            }
+        }
+        all
+    }
+
+    /// The repository, pull request and issue details of this world.
+    async fn mount_details(&self, server: &MockServer) {
         for r in &self.repos {
             Mock::given(method("POST"))
                 .and(path("/graphql"))
@@ -1358,6 +1526,79 @@ pub(crate) fn pr_detail_mock(
         .with_priority(priority)
 }
 
+/// Mounts several accounts, each with its own activity, on one server. The
+/// token belongs to the first account until a test changes that (see
+/// [`World::mount_token_owner`]): `GET /user` and `GET /user/repos` answer
+/// for it. Commit and issue searches and the default-branch commit
+/// listings answer for the account named in the query, so a sync for any
+/// of them finds that account's activity. Repository, pull request and
+/// issue details are served once for all accounts.
+pub(crate) async fn mount_accounts(server: &MockServer, worlds: &[World]) {
+    let owner = &worlds[0];
+    let shared = World::shared(worlds);
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(owner.account.rest()))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rate_limit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resources": {
+                "core": { "limit": 5000, "remaining": 4999, "reset": 4_102_444_800_u64 },
+                "search": { "limit": 30, "remaining": 30, "reset": 4_102_444_800_u64 },
+                "graphql": { "limit": 5000, "remaining": 5000, "reset": 4_102_444_800_u64 }
+            }
+        })))
+        .mount(server)
+        .await;
+    for w in worlds {
+        Mock::given(method("GET"))
+            .and(path("/search/commits"))
+            .and(query_param_contains(
+                "q",
+                format!("author:{}", w.account.login),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_page(w.commits.clone())))
+            .mount(server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/user/repos"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(owner.repo_listing()))
+        .mount(server)
+        .await;
+    // Every account's commits in every repository, so whichever account
+    // the token belongs to can list any repository.
+    for r in &shared.repos {
+        for w in worlds {
+            let commits = w
+                .repos
+                .iter()
+                .find(|own| own.owner == r.owner && own.name == r.name)
+                .map(|own| own.default_branch.clone())
+                .unwrap_or_default();
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/{}/{}/commits", r.owner, r.name)))
+                .and(query_param("author", w.account.login.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(Value::Array(commits)))
+                .mount(server)
+                .await;
+        }
+    }
+    for w in worlds {
+        w.mount_issue_searches(server).await;
+    }
+    shared.mount_details(server).await;
+}
+
+/// Starts a server serving several accounts (see [`mount_accounts`]).
+pub(crate) async fn serve_accounts(worlds: &[World]) -> MockServer {
+    let server = MockServer::start().await;
+    mount_accounts(&server, worlds).await;
+    server
+}
+
 /// Starts a server serving `world`.
 pub(crate) async fn serve(world: &World) -> MockServer {
     let server = MockServer::start().await;
@@ -1436,5 +1677,33 @@ fn keep_system_env(c: &mut Command) {
         if let Some(v) = std::env::var_os(k) {
             c.env(k, v);
         }
+    }
+}
+
+/// The period of [`World::other`]'s activity, as `--since` and `--until`.
+pub(crate) const OTHER_SINCE: &str = "2024-02-26";
+pub(crate) const OTHER_UNTIL: &str = SINCE;
+
+/// Checks an `overview` JSON report of [`OTHER`] over [`OTHER_SINCE`]
+/// through [`OTHER_UNTIL`] against [`World::other`]: complete, and only
+/// that account's activity.
+#[track_caller]
+pub(crate) fn assert_overview_of_other(o: &Value) {
+    assert_eq!(o["account"]["login"], OTHER, "{o}");
+    let m = &o["metrics"];
+    // sha 61, 62 and the pull request commit sha 63; my sha 1 and pull
+    // request A on 03-04 are not theirs.
+    assert_eq!(m["commits"], 3, "{m}");
+    assert_eq!(m["prs_created"], 1, "{m}");
+    assert_eq!(m["prs_merged"], 1, "{m}");
+    assert_eq!(m["merges_performed"], 1, "{m}");
+    assert_eq!(m["issues_opened"], 1, "{m}");
+    assert_eq!(m["comments_written"]["total"], 0, "{m}");
+    assert_eq!(m["reviews_submitted"]["total"], 0, "{m}");
+    // 02-27, 02-28, 02-29 and 03-01.
+    assert_eq!(m["active_days"], 4, "{m}");
+    assert_eq!(m["last_activity"], "2024-03-01T12:00:00Z", "{m}");
+    for kind in ["commits", "pull_requests", "issues"] {
+        assert_eq!(coverage_status(o, kind), "complete", "{kind}");
     }
 }
