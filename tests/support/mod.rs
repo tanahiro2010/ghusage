@@ -1313,7 +1313,7 @@ impl World {
 
     /// The repositories, pull requests and issues of every world, each
     /// once: the first world that has one describes it.
-    fn shared(worlds: &[World]) -> World {
+    fn shared(worlds: &[Self]) -> Self {
         let mut all = worlds[0].clone();
         for w in &worlds[1..] {
             for r in &w.repos {
