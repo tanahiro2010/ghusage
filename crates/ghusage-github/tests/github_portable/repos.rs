@@ -441,3 +441,47 @@ async fn commit_pages_up_to_the_last_link_are_all_fetched_in_order() {
         .collect();
     assert_eq!(shas, (1..=4).map(sha).collect::<Vec<_>>());
 }
+
+/// The listing is asked for whole UTC days around the period (so the same
+/// period asks the same URL all day long and an unchanged answer can be
+/// reused), and the answer is filtered to the exact period: commits at its
+/// edges are kept or left out exactly as before.
+#[tokio::test]
+async fn commit_listing_asks_whole_days_and_keeps_the_exact_period() {
+    let server = MockServer::start().await;
+    let w = widget();
+    let commit = |n: u64, at: &str| list_commit(&w, &sha(n), Some(LOGIN), at, at, 1);
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widget/commits"))
+        .and(query_param("author", LOGIN))
+        // 2024-01-10T10:30Z minus one day, down to midnight; 2024-01-15T05:00Z
+        // plus one day, up to midnight.
+        .and(query_param("since", "2024-01-09T00:00:00Z"))
+        .and(query_param("until", "2024-01-17T00:00:00Z"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            commit(1, "2024-01-15T05:00:00Z"),
+            commit(2, "2024-01-15T04:59:59Z"),
+            commit(3, "2024-01-12T00:00:00Z"),
+            commit(4, "2024-01-10T10:30:00Z"),
+            commit(5, "2024-01-10T10:29:59Z"),
+            commit(6, "2024-01-09T00:00:00Z"),
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let r = client(&server)
+        .default_branch_commits(
+            &widget_repo(),
+            LOGIN,
+            period("2024-01-10T10:30:00Z", "2024-01-15T05:00:00Z"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status, CoverageStatus::Complete);
+    let shas: Vec<String> = r
+        .items
+        .iter()
+        .map(|c| c.event.meta.sha.clone().unwrap())
+        .collect();
+    assert_eq!(shas, vec![sha(4), sha(3), sha(2)]);
+}

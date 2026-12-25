@@ -462,6 +462,7 @@ include!("store/read.rs");
 include!("store/rows.rs");
 include!("store/runs.rs");
 include!("store/lock.rs");
+include!("store/responses.rs");
 
 #[cfg(test)]
 mod tests {

@@ -24,6 +24,10 @@ requests, coverage and sync history, for the accounts you analyzed. It may conta
 metadata that your token can read. Commits you open with `ghusage commit` or
 in the terminal UI are stored with their message, changed file names and
 diffs (the file contents that changed), so they can be shown again offline.
+Some REST responses (such as your account, your repository listing and the
+commit lists of your repositories' default branches) are also kept as GitHub sent
+them, to be [reused when they have not changed](../guide/syncing.md#unchanged-responses);
+they are stored under a hash of the token, never the token itself.
 
 - Tokens are **never** written to the cache, to logs or to output. Error
   messages do not include them.
