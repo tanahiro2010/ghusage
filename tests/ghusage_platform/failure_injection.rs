@@ -954,14 +954,19 @@ async fn request_timeout_makes_sync_partial_and_a_rerun_completes_it() {
         c
     };
 
+    // The first start of a freshly built binary can take seconds while the
+    // operating system loads and scans it. Start it once before timing, so
+    // the limit below applies to the sync.
+    env.run(&["--version"]).await.expect_code(0);
     let start = Instant::now();
     let r = env.run_command(timed_sync()).await;
     // 5 attempts x 1 s plus small backoffs: far below a single default
     // 30 s timeout, so the setting took effect.
     assert!(
         start.elapsed() < Duration::from_secs(20),
-        "{:?}",
-        start.elapsed()
+        "{:?}\n{}",
+        start.elapsed(),
+        r.stdout
     );
     r.expect_code(4).assert_clean();
     let s = r.json();
