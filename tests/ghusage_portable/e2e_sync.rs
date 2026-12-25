@@ -2953,3 +2953,91 @@ async fn repository_details_are_looked_up_concurrently() {
     assert_eq!(again["metrics"], o["metrics"]);
     assert_eq!(repository_names(&again), names);
 }
+
+#[tokio::test]
+async fn a_repository_looked_up_by_name_as_another_repository_keeps_its_commits() {
+    let mut world = World::base();
+    let mine = Some((ME, ME_ID, "User"));
+    // Search finds a commit of mine in `someone/moved`, but looking that
+    // name up answers with another repository (as after the repository was
+    // renamed and a new one took its name). That other repository is also
+    // found by search, under its current name.
+    let mut moved = outside_repo("R_moved", "someone", "moved");
+    moved.gql["id"] = json!("R_current");
+    let current = outside_repo("R_current", "someone", "current");
+    for (i, repo) in [&moved, &current].into_iter().enumerate() {
+        world.commits.push(search_commit(
+            &repo.rest,
+            &sha(700 + i as u64),
+            mine,
+            "2024-03-07T12:00:00Z",
+            1,
+        ));
+    }
+    world.repos.push(moved);
+    world.repos.push(current);
+    let server = serve(&world).await;
+    mount_base_repo_list(&server).await;
+    let env = Env::new(&server);
+
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["status"], "complete");
+    let o = env.offline_json(&["overview"]).await.json();
+    // The base 6 and the 2 found by search.
+    assert_eq!(o["metrics"]["commits"], 6 + 2);
+    assert_eq!(coverage_status(&o, "commits"), "complete");
+    let names = repository_names(&o);
+    assert!(names.contains(&"someone/moved".to_string()), "{names:?}");
+    assert!(names.contains(&"someone/current".to_string()), "{names:?}");
+    // Syncing the same data again changes nothing.
+    env.sync(&["--full"]).await.expect_code(0).assert_clean();
+    let again = env.offline_json(&["overview"]).await.json();
+    assert_eq!(again["metrics"], o["metrics"]);
+    assert_eq!(repository_names(&again), names);
+}
+
+#[tokio::test]
+async fn each_repository_lookup_answer_goes_to_the_repository_it_was_asked_for() {
+    let mut world = World::base();
+    let mine = Some((ME, ME_ID, "User"));
+    // In the order of the batch (by id): `someone/moved`, whose name now
+    // leads to the next repository, `someone/current`, and then
+    // `someone/third`, which still needs its own answer. Only the lookup
+    // tells that `someone/third` is private.
+    let mut moved = outside_repo("R_1moved", "someone", "moved");
+    moved.gql["id"] = json!("R_2current");
+    let current = outside_repo("R_2current", "someone", "current");
+    let mut third = outside_repo("R_3third", "someone", "third");
+    third.gql["visibility"] = json!("PRIVATE");
+    for (i, repo) in [&moved, &current, &third].into_iter().enumerate() {
+        world.commits.push(search_commit(
+            &repo.rest,
+            &sha(710 + i as u64),
+            mine,
+            "2024-03-07T12:00:00Z",
+            1,
+        ));
+    }
+    world.repos.extend([moved, current, third]);
+    let server = serve(&world).await;
+    mount_base_repo_list(&server).await;
+    let env = Env::new(&server);
+
+    env.sync(&[]).await.expect_code(0).assert_clean();
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"]["commits"], 6 + 3);
+    let repo = |id: &str| {
+        o["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["repository_id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing: {}", o["repositories"]))
+            .clone()
+    };
+    assert_eq!(repo("R_1moved")["full_name"], "someone/moved");
+    assert_eq!(repo("R_2current")["full_name"], "someone/current");
+    // Reports hide the name of a private repository.
+    assert_eq!(repo("R_3third")["visibility"], "private");
+}
