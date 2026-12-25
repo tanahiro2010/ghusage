@@ -223,6 +223,11 @@ impl Resource {
 /// and requests that waited for a slot do not go out together when one
 /// frees up.
 ///
+/// Before any limit is hit, the gate also paces requests once a response
+/// reports that little of the resource's quota is left (see [`Quota`]):
+/// the remaining requests are spread until the quota resets instead of
+/// running into the limit.
+///
 /// The gate also counts secondary limits in a row, to make each wait
 /// longer than the last until a request succeeds, and is stopped once a
 /// request gives up on a rate limit: then nothing more of the resource is
@@ -232,13 +237,89 @@ struct RateLimitGate {
     state: Mutex<GateState>,
 }
 
+/// Which part of a resource's quota is left, as the latest response
+/// reported it.
+#[derive(Clone, Copy)]
+struct Quota {
+    /// When the quota resets.
+    reset: Instant,
+    /// Requests left until then.
+    remaining: u64,
+    /// The quota of the whole window.
+    limit: u64,
+    /// When this was reported.
+    seen: Instant,
+}
+
+/// Below this share of its quota (one tenth), a resource's requests are
+/// spread until the reset.
+const LOW_QUOTA_DIVISOR: u64 = 10;
+/// Longest spacing for a low quota. The requests still go out, and the
+/// limit itself is handled when it is hit, rather than holding a request
+/// without a word for most of an hour.
+const MAX_QUOTA_SPACING: Duration = Duration::from_secs(60);
+
+impl Quota {
+    /// Reads the quota from the `x-ratelimit-*` headers of a response.
+    fn from_headers(headers: &HeaderMap, now: Instant) -> Option<Self> {
+        let number = |name| header_str(headers, name)?.trim().parse::<u64>().ok();
+        let remaining = number("x-ratelimit-remaining")?;
+        let limit = number("x-ratelimit-limit")?;
+        let reset = i64::try_from(number("x-ratelimit-reset")?).ok()?;
+        let until = Timestamp::from_second(reset)
+            .ok()?
+            .duration_since(Timestamp::now());
+        let until = Duration::try_from(until).unwrap_or(Duration::ZERO);
+        Some(Self {
+            reset: now + until,
+            remaining,
+            limit,
+            seen: now,
+        })
+    }
+
+    /// Whether this report replaces `old`: a later window, or less left in
+    /// the same one. Responses may arrive out of order.
+    fn newer_than(&self, old: &Self) -> bool {
+        // Reset times are whole seconds, converted at slightly different
+        // moments.
+        let same_window =
+            self.reset.max(old.reset) - self.reset.min(old.reset) < Duration::from_secs(2);
+        if same_window {
+            self.remaining <= old.remaining
+        } else {
+            self.reset > old.reset
+        }
+    }
+
+    /// How far apart requests are sent at `now`: the time to the reset
+    /// shared by the requests left, while fewer than a tenth of the quota
+    /// is left, at most [`MAX_QUOTA_SPACING`]. With nothing left, the time
+    /// to the reset and a second, if that is not longer. `None` when the
+    /// quota is plentiful or already reset, or when the wait would be
+    /// longer: the limit is then handled when it is hit.
+    fn spacing(&self, now: Instant) -> Option<Duration> {
+        let low = self.remaining.saturating_mul(LOW_QUOTA_DIVISOR) < self.limit;
+        if !low || now >= self.reset {
+            return None;
+        }
+        let until = self.reset - self.seen;
+        if self.remaining == 0 {
+            let wait = until + Duration::from_secs(1);
+            return (wait <= MAX_QUOTA_SPACING).then_some(wait);
+        }
+        let share = until / u32::try_from(self.remaining).unwrap_or(u32::MAX);
+        Some(share.min(MAX_QUOTA_SPACING))
+    }
+}
+
 #[derive(Default)]
 struct GateState {
     /// No request is sent before this.
     paused_until: Option<Instant>,
     /// Requests are paced until this (never before `paused_until`).
     recover_until: Option<Instant>,
-    /// When the last paced request was sent.
+    /// When the last request was sent.
     last_sent: Option<Instant>,
     /// Secondary limits in a row, with no request succeeding in between.
     strikes: u32,
@@ -249,11 +330,40 @@ struct GateState {
     /// Nothing is sent before this; requests fail at once instead, with
     /// the reset time GitHub reported.
     stopped: Option<(Instant, Option<Timestamp>)>,
+    /// The quota left, as last reported.
+    quota: Option<Quota>,
 }
 
 impl RateLimitGate {
     fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records the quota a successful response reports. Logs when the
+    /// requests start being spread.
+    fn observe(&self, resource: Resource, headers: &HeaderMap) {
+        let now = Instant::now();
+        let Some(quota) = Quota::from_headers(headers, now) else {
+            return;
+        };
+        let mut s = self.state();
+        if s.quota.is_some_and(|old| !quota.newer_than(&old)) {
+            return;
+        }
+        let was_low = s.quota.and_then(|q| q.spacing(now)).is_some();
+        s.quota = Some(quota);
+        drop(s);
+        if let Some(spacing) = quota.spacing(now)
+            && !was_low
+        {
+            tracing::debug!(
+                resource = resource.name(),
+                remaining = quota.remaining,
+                limit = quota.limit,
+                spacing_ms = millis(spacing),
+                "little rate limit left; spreading requests until the reset"
+            );
+        }
     }
 
     /// Holds every request for at least `delay` from now, then paces them
@@ -308,23 +418,35 @@ impl RateLimitGate {
             .map(|(_, reset_at)| ApiError::RateLimited { reset_at })
     }
 
-    /// When the next request may be sent, at least `spacing` after the
-    /// previous paced one, or `None` when requests are not paced. `paced`
-    /// stays set once a request has been paced, so a request that started
-    /// waiting during the pacing keeps to the spacing after it too.
+    /// When the next request may be sent, or `None` when it may go at
+    /// once. While recovering from a limit, that is at least `spacing`
+    /// after the previous request; `paced` stays set once a request has
+    /// been paced, so a request that started waiting during the pacing
+    /// keeps to the spacing after it too. A low [`Quota`] can make the
+    /// request wait longer.
     fn next(s: &GateState, now: Instant, spacing: Duration, paced: &mut bool) -> Option<Instant> {
         *paced |= s.recover_until.is_some_and(|t| t > now);
-        paced.then(|| {
-            [s.paused_until, s.last_sent.map(|t| t + spacing)]
-                .into_iter()
-                .flatten()
-                .fold(now, Instant::max)
-        })
+        let recovery = paced
+            .then(|| [s.paused_until, s.last_sent.map(|t| t + spacing)])
+            .into_iter()
+            .flatten();
+        let quota = s
+            .quota
+            .and_then(|q| q.spacing(now))
+            .zip(s.last_sent)
+            .map(|(d, t)| t + d);
+        recovery
+            .chain([quota])
+            .flatten()
+            .reduce(Instant::max)
+            .map(|t| t.max(now))
     }
 
     /// Waits until a request may be sent. Takes no turn: another request
     /// may still take this one first. Fails when the gate is stopped.
-    async fn ready(&self, spacing: Duration, paced: &mut bool) -> Result<(), ApiError> {
+    /// Returns whether the request had to wait.
+    async fn ready(&self, spacing: Duration, paced: &mut bool) -> Result<bool, ApiError> {
+        let mut waited = false;
         loop {
             let now = Instant::now();
             let next = {
@@ -336,8 +458,9 @@ impl RateLimitGate {
             };
             let next = match next {
                 Some(next) if next > now => next,
-                _ => return Ok(()),
+                _ => return Ok(waited),
             };
+            waited = true;
             tokio::time::sleep_until(next.into()).await;
         }
     }
@@ -350,14 +473,11 @@ impl RateLimitGate {
         if let Some(e) = Self::refusal(&s, now) {
             return Err(e);
         }
-        match Self::next(&s, now, spacing, paced) {
-            None => Ok(Some(s.wave)),
-            Some(next) if next <= now => {
-                s.last_sent = Some(now);
-                Ok(Some(s.wave))
-            }
-            Some(_) => Ok(None),
+        if Self::next(&s, now, spacing, paced).is_some_and(|next| next > now) {
+            return Ok(None);
         }
+        s.last_sent = Some(now);
+        Ok(Some(s.wave))
     }
 }
 
@@ -630,8 +750,10 @@ impl Transport {
     /// `operation` is set for GraphQL requests: the operation name, shown
     /// in the debug log.
     ///
-    /// Every request passes the [`RateLimitGate`] of its resource: a rate
-    /// limit on one request holds all requests of the resource. After the
+    /// Every request passes the [`RateLimitGate`] of its resource. Once a
+    /// response reports less than a tenth of a resource's quota left, its
+    /// requests are spread until the reset. A rate limit on one request
+    /// holds all requests of the resource. After the
     /// wait they are paced two backoff bases apart (two seconds by default,
     /// the search limit's 30 requests a minute) for a minute. A request
     /// gives up after [`MAX_LIMITS_IN_A_ROW`] rate limits in a row, or when
@@ -688,6 +810,8 @@ impl Transport {
             match decision {
                 Decision::Done(r) => {
                     self.gate(resource).succeeded(wave);
+                    let named = Resource::named(&r.headers).unwrap_or(resource);
+                    self.gate(named).observe(named, &r.headers);
                     return Ok(r);
                 }
                 Decision::Fail(e) => return Err(e),
@@ -804,8 +928,9 @@ impl Transport {
         let gate = self.gate(resource);
         let start = Instant::now();
         let mut paced = false;
+        let mut waited = false;
         loop {
-            gate.ready(spacing, &mut paced).await?;
+            waited |= gate.ready(spacing, &mut paced).await?;
             let permit = self
                 .semaphore
                 .acquire()
@@ -813,7 +938,7 @@ impl Transport {
                 .map_err(|_| ApiError::Network("client is shutting down".into()))?;
             let turn = gate.take_turn(spacing, &mut paced)?;
             if let Some(wave) = turn {
-                let held = if paced {
+                let held = if paced || waited {
                     start.elapsed()
                 } else {
                     Duration::ZERO

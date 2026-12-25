@@ -3,7 +3,9 @@
 //! secondary limits grow when the limit is hit again before a request
 //! succeeds, a request gives up after three limits in a row, and once a
 //! request gives up on a rate limit, nothing more of that resource is sent.
-//! Requests of the other resources are never held.
+//! Requests of the other resources are never held. Once a response
+//! reports that little of a resource's quota is left, its requests are
+//! spread until the reset instead of running into the limit.
 
 mod common;
 
@@ -337,4 +339,96 @@ async fn an_exhausted_limit_beyond_the_longest_wait_stops_the_resource() {
     assert_eq!(s.arrivals("/users/").len(), 1);
     // GraphQL is a separate limit.
     s.repository("a").await.unwrap().0.unwrap();
+}
+
+/// A successful `/users/{login}` answer reporting `remaining` of `limit`
+/// core requests left until `reset_in_secs` from now.
+fn core_quota(remaining: u64, limit: u64, reset_in_secs: i64) -> ResponseTemplate {
+    let reset = jiff::Timestamp::now().as_second() + reset_in_secs;
+    ResponseTemplate::new(200)
+        .insert_header("x-ratelimit-limit", limit.to_string().as_str())
+        .insert_header("x-ratelimit-remaining", remaining.to_string().as_str())
+        .insert_header("x-ratelimit-used", (limit - remaining).to_string().as_str())
+        .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+        .insert_header("x-ratelimit-resource", "core")
+        .set_body_json(rest_user("octocat", "U_octo", "User"))
+}
+
+fn spread(arrivals: &[Arrival]) -> Duration {
+    let first = arrivals.iter().map(|a| a.at).min().unwrap();
+    let last = arrivals.iter().map(|a| a.at).max().unwrap();
+    last - first
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_low_quota_spreads_the_requests_until_the_reset() {
+    let s = setup().await;
+    // Three of 5000 left, reset in two to three seconds: one request about
+    // every second.
+    s.queue_rest(vec![core_quota(3, 5000, 3)]);
+    s.user("a").await.unwrap().0.unwrap();
+    let tasks = [s.user("b"), s.user("c"), s.user("d")];
+    // Another resource is not slowed down.
+    let started = Instant::now();
+    s.repository("a").await.unwrap().0.unwrap();
+    assert!(started.elapsed() < Duration::from_millis(300));
+    for t in tasks {
+        t.await.unwrap().0.unwrap();
+    }
+    let mut arrivals = s.arrivals("/users/");
+    arrivals.sort_by_key(|a| a.at);
+    assert_eq!(arrivals.len(), 4);
+    for pair in arrivals.windows(2) {
+        assert!(
+            pair[1].at - pair[0].at >= Duration::from_millis(600),
+            "requests were not spread: {arrivals:?}"
+        );
+    }
+    assert_eq!(s.client.stats().rate_limit_waits, 0);
+
+    // After the reset, requests go out at once again.
+    tokio::time::sleep_until((arrivals[0].at + Duration::from_secs(3)).into()).await;
+    let tasks = [s.user("e"), s.user("f"), s.user("g"), s.user("h")];
+    for t in tasks {
+        t.await.unwrap().0.unwrap();
+    }
+    let later = &s.arrivals("/users/")[4..];
+    assert_eq!(later.len(), 4);
+    assert!(spread(later) < Duration::from_millis(300), "{later:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plentiful_quota_adds_no_delay() {
+    let s = setup().await;
+    // 12% left, above the tenth that starts the spreading. Spread over the
+    // minute to the reset, the requests would go out 100 ms apart.
+    s.queue_rest(vec![core_quota(600, 5000, 60)]);
+    s.user("a").await.unwrap().0.unwrap();
+    let tasks: Vec<_> = (0..8).map(|_| s.user("b")).collect();
+    for t in tasks {
+        t.await.unwrap().0.unwrap();
+    }
+    let later = &s.arrivals("/users/")[1..];
+    assert_eq!(later.len(), 8);
+    assert!(spread(later) < Duration::from_millis(300), "{later:?}");
+    assert_eq!(s.client.stats().rate_limit_waits, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_left_waits_for_the_reset_instead_of_the_limit() {
+    let s = setup().await;
+    // The last request of the window succeeded; the next one waits until a
+    // second after the reset (in one to two seconds) instead of being
+    // limited.
+    s.queue_rest(vec![core_quota(0, 5000, 2)]);
+    s.user("a").await.unwrap().0.unwrap();
+    s.user("b").await.unwrap().0.unwrap();
+    let arrivals = s.arrivals("/users/");
+    assert_eq!(arrivals.len(), 2);
+    let gap = arrivals[1].at - arrivals[0].at;
+    assert!(gap >= Duration::from_millis(1900), "{gap:?}");
+    assert!(gap < Duration::from_secs(4), "{gap:?}");
+    let stats = s.client.stats();
+    assert_eq!(stats.rate_limit_waits, 0);
+    assert_eq!(stats.retries, 0);
 }
