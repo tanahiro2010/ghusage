@@ -1216,6 +1216,15 @@ async fn copies_found_by_search_are_skipped_and_other_search_results_kept() {
         !names.contains(&"copier/widget-copy".to_string()),
         "{names:?}"
     );
+
+    // A resync lists the same repositories: someone/patched now has a
+    // cached commit, but nothing relates it to me.
+    env.sync(&["--full"]).await.expect_code(0).assert_clean();
+    let reqs = requests(&server).await;
+    assert_eq!(request_count(&reqs, "/repos/copier/widget-copy/commits"), 0);
+    assert_eq!(request_count(&reqs, "/repos/someone/patched/commits"), 0);
+    assert_eq!(request_count(&reqs, "/repos/upstream/tool/commits"), 2);
+    assert_eq!(request_count(&reqs, "/repos/acme/widget/commits"), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1232,12 +1241,17 @@ async fn copies_already_cached_are_removed_by_a_resync() {
     env.sync(&[]).await.expect_code(0).assert_clean();
     let o = env.offline_json(&["overview"]).await.json();
     assert_eq!(o["metrics"]["commits"], 8);
+    let copy_listings =
+        |reqs: &[wiremock::Request]| request_count(reqs, "/repos/copier/widget-copy/commits");
+    assert_eq!(copy_listings(&requests(&server).await), 1);
 
     // Once it is not, a sync of the period takes out the copy of sha 1 but
-    // keeps sha 60, which search still finds there.
+    // keeps sha 60, which search still finds there. The copy is no longer
+    // listed, although its commits are cached.
     mount_base_repo_list(&server).await;
     let r = env.sync(&["--full"]).await;
     r.expect_code(0).assert_clean();
+    assert_eq!(copy_listings(&requests(&server).await), 1);
     let o = env.offline_json(&["overview"]).await.json();
     assert_eq!(o["metrics"]["commits"], 7);
     assert_eq!(coverage_status(&o, "commits"), "complete");
@@ -1256,6 +1270,7 @@ async fn copies_already_cached_are_removed_by_a_resync() {
     env.sync(&["--full"]).await.expect_code(0);
     let again = env.offline_json(&["overview"]).await.json();
     assert_eq!(again["metrics"], o["metrics"]);
+    assert_eq!(copy_listings(&requests(&server).await), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

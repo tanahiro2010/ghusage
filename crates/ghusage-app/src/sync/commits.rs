@@ -311,7 +311,8 @@ async fn sync_commits(
     issue_repos: tokio::sync::oneshot::Receiver<Vec<RepositoryRef>>,
     known_repos: HashMap<String, Repository>,
 ) -> Result<()> {
-    let (early, jobs) = EarlyListings::plan(sh, ranges, cached_prs, &known_repos)?;
+    let (early, jobs) =
+        EarlyListings::plan(sh, ranges, cached_prs, cached_issue_repos, &known_repos)?;
     let listing = list_early(sh, jobs);
     let synced = sync_listed_commits(
         sh,
@@ -670,8 +671,10 @@ type EarlyJob = (Period, Repository, tokio::sync::oneshot::Sender<BranchListing>
 type StartedListing = (Repository, tokio::sync::oneshot::Receiver<BranchListing>);
 
 /// Default branch listings started before the repository list arrives, for
-/// the repositories of cached pull requests and cached commits of each
-/// range. Which repositories are listed is still decided as without them,
+/// the repositories of cached pull requests of each range, and those of
+/// cached commits that the cache relates to the subject (see
+/// [`EarlyListings::plan`]). Which repositories are listed is still decided
+/// as without them,
 /// by the repository list, commit search and pull requests. A listing
 /// started early only stands in for the listing of the same range,
 /// repository, owner and name; any other is dropped, result and error alike,
@@ -683,23 +686,45 @@ struct EarlyListings {
 
 impl EarlyListings {
     /// The listings to start early for `ranges`, from the cache.
+    ///
+    /// Cached commits alone do not relate a repository to the subject:
+    /// commit search also finds them in repositories that are never listed,
+    /// such as copies. Those of cached commits are listed early only when
+    /// the cache shows the subject owns the repository, can push to it, or
+    /// has pull requests or issues in it.
     fn plan(
         sh: &Shared<'_, '_, '_>,
         ranges: &[Period],
         cached_prs: &[CachedPr],
+        cached_issue_repos: &HashSet<String>,
         known_repos: &HashMap<String, Repository>,
     ) -> Result<(Self, Vec<EarlyJob>)> {
+        let (subject, opts) = (sh.subject, sh.opts);
+        let pr_repo_ids: HashSet<&String> = cached_prs.iter().map(|(id, _, _)| id).collect();
+        let related = |r: &Repository| {
+            r.owner.eq_ignore_ascii_case(&subject.login)
+                || (opts.subject_is_viewer
+                    && matches!(
+                        r.viewer_permission.as_deref(),
+                        Some("ADMIN" | "MAINTAIN" | "WRITE")
+                    ))
+                || pr_repo_ids.contains(&r.id)
+                || cached_issue_repos.contains(&r.id)
+        };
         let early = Self::default();
         let mut jobs = Vec::new();
         for range in ranges {
-            let cached = sh.store.borrow().commits_in(&sh.subject.login, *range)?;
-            let ids: std::collections::BTreeSet<&String> = cached
+            let cached = sh.store.borrow().commits_in(&subject.login, *range)?;
+            let of_commits = cached
                 .iter()
-                .map(|c| &c.repository_id)
-                .chain(cached_pr_repo_ids(cached_prs, *range))
-                .collect();
-            let repos = ids.into_iter().filter_map(|id| known_repos.get(id)).cloned();
-            for repo in listable(repos, sh.opts) {
+                .filter_map(|c| known_repos.get(&c.repository_id))
+                .filter(|r| related(r));
+            let of_prs =
+                cached_pr_repo_ids(cached_prs, *range).filter_map(|id| known_repos.get(id));
+            let repos: BTreeMap<&String, &Repository> =
+                of_commits.chain(of_prs).map(|r| (&r.id, r)).collect();
+            let repos = repos.into_values().cloned();
+            for repo in listable(repos, opts) {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 early
                     .started
