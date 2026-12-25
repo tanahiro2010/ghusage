@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::support::*;
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path, query_param, query_param_contains, query_param_is_missing};
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// Every report command, as offline JSON over the standard period.
@@ -368,35 +368,43 @@ async fn another_account_is_found_by_the_conditional_account_check() {
     env.sync(&[]).await.expect_code(0).assert_clean();
 
     server.reset().await;
-    let other = json!({
-        "login": "other", "id": 2, "node_id": "U_other", "type": "User", "name": "Other"
-    });
-    mount_tagged_with(&server, &world, other, true).await;
-    for endpoint in ["/search/issues", "/search/commits"] {
-        Mock::given(method("GET"))
-            .and(path(endpoint))
-            .and(query_param_contains("q", "other"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(search_page(vec![])))
-            .with_priority(1)
-            .mount(&server)
-            .await;
-    }
+    let other = World::other();
+    mount_accounts(&server, &[other.clone(), world]).await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(Tagged::new(other.account.rest()))
+        .with_priority(1)
+        .mount(&server)
+        .await;
     let r = env
         .run(&[
             "sync",
             "--since",
-            "2024-02-26",
+            OTHER_SINCE,
             "--until",
-            SINCE,
+            OTHER_UNTIL,
             "--format",
             "json",
         ])
         .await;
-    // Partial: the fixture only lists commits of the remembered account.
-    r.expect_code(4).assert_clean();
-    assert_eq!(r.json()["status"], "partial");
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["status"], "complete");
     assert_eq!(user_requests(&requests(&server).await), [true]);
-    assert_eq!(remembered_viewer(&env), "other");
+    assert_eq!(remembered_viewer(&env), OTHER);
+    let o = env
+        .run(&[
+            "overview",
+            "--since",
+            OTHER_SINCE,
+            "--until",
+            OTHER_UNTIL,
+            "--offline",
+            "--format",
+            "json",
+        ])
+        .await;
+    o.expect_code(0).assert_clean();
+    assert_overview_of_other(&o.json());
 }
 
 /// A rejected token is still rejected when the account check is asked
