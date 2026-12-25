@@ -47,12 +47,37 @@ impl Store {
         credential: &str,
         accept: &str,
     ) -> Result<Vec<StoredHttpResponse>> {
+        self.read_http_responses(
+            "SELECT url, etag, last_modified, body, body_sha256 FROM http_responses \
+             WHERE credential = ?1 AND accept = ?2",
+            params![credential, accept],
+        )
+    }
+
+    /// The stored response of `credential` for `accept` and `url`, when
+    /// there is one that can be read.
+    pub fn http_response(
+        &self,
+        credential: &str,
+        accept: &str,
+        url: &str,
+    ) -> Result<Option<StoredHttpResponse>> {
+        let rows = self.read_http_responses(
+            "SELECT url, etag, last_modified, body, body_sha256 FROM http_responses \
+             WHERE credential = ?1 AND accept = ?2 AND url = ?3",
+            params![credential, accept, url],
+        )?;
+        Ok(rows.into_iter().next())
+    }
+
+    fn read_http_responses(
+        &self,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<StoredHttpResponse>> {
         (|| {
-            let mut stmt = self.conn.prepare(
-                "SELECT url, etag, last_modified, body, body_sha256 FROM http_responses \
-                 WHERE credential = ?1 AND accept = ?2",
-            )?;
-            let rows = stmt.query_map(params![credential, accept], |r| {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map(params, |r| {
                 Ok(StoredHttpResponse {
                     url: r.get(0)?,
                     etag: r.get(1)?,

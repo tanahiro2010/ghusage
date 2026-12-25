@@ -355,15 +355,31 @@ impl GitHubClient {
         }
     }
 
+    /// The URL `GET /user` ([`Self::viewer`]) requests.
+    pub fn viewer_url(&self) -> String {
+        self.transport.rest_url(&["user"], &[]).into()
+    }
+
+    /// Starts sending `GET /user` conditionally with `response` (stored for
+    /// [`Self::response_scope`] and [`Self::viewer_url`]) and storing its
+    /// new response; no other request is. Replaces what was loaded before
+    /// and drops the changes not taken yet.
+    pub fn reuse_viewer_response(&self, response: Option<StoredResponse>) {
+        let url = self.transport.rest_url(&["user"], &[]);
+        self.transport.responses.load_only(&url, response);
+    }
+
     /// Starts sending REST `GET` requests conditionally with `responses`
     /// (stored for [`Self::response_scope`]) and storing new responses that
-    /// can be reused. Until this is called nothing is sent conditionally.
+    /// can be reused. Until this is called nothing else is sent
+    /// conditionally. Adds to what was loaded before: what was loaded or
+    /// answered already, and the changes not taken yet, are kept.
     pub fn reuse_responses(&self, responses: Vec<StoredResponse>) {
         self.transport.responses.load(responses);
     }
 
-    /// Takes what changed in the stored responses since
-    /// [`Self::reuse_responses`], for the caller to save.
+    /// Takes what changed in the stored responses since they were first
+    /// loaded or last taken, for the caller to save.
     pub fn take_response_changes(&self) -> ResponseChanges {
         self.transport.responses.take_changes()
     }

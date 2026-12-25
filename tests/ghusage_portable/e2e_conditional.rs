@@ -643,3 +643,61 @@ async fn unreadable_or_deleted_stored_responses_are_fetched_without_validators()
     assert_eq!(r.json()["api"]["not_modified"], asked.len());
     assert_eq!(reports(&env).await, before);
 }
+
+/// Commands that do not sync read only the stored answer to `GET /user`:
+/// a commit fetched by `ghusage commit` is asked as if nothing were stored
+/// for it, even when a response is stored for its URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_that_do_not_sync_reuse_only_the_account_check() {
+    let world = World::base();
+    let server = serve_tagged(&world).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0).assert_clean();
+
+    let commit_path = "/repos/acme/widget/commits/0123456";
+    // A usable response stored for the commit, under the same credentials.
+    let db = rusqlite::Connection::open(env.db_path()).unwrap();
+    let added = db
+        .execute(
+            "INSERT INTO http_responses (credential, accept, url, etag, last_modified, body, \
+             body_sha256, stored_at, last_used_at) \
+             SELECT credential, accept, substr(url, 1, length(url) - length('/user')) || ?1, \
+             etag, last_modified, body, body_sha256, stored_at, last_used_at \
+             FROM http_responses WHERE url LIKE '%/user'",
+            [format!("{commit_path}?per_page=100")],
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+    drop(db);
+
+    reserve_tagged(&server, &world).await;
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let commit = json!({
+        "sha": sha,
+        "html_url": format!("https://github.com/acme/widget/commit/{sha}"),
+        "commit": {
+            "author": { "name": "Me", "email": "me@example.com", "date": "2024-03-04T10:00:00Z" },
+            "committer": { "name": "Me", "email": "me@example.com", "date": "2024-03-04T10:00:00Z" },
+            "message": "fix: something"
+        },
+        "author": { "login": ME, "node_id": ME_ID, "type": "User" },
+        "committer": { "login": ME, "node_id": ME_ID, "type": "User" },
+        "parents": [],
+        "stats": { "total": 0, "additions": 0, "deletions": 0 },
+        "files": []
+    });
+    Mock::given(method("GET"))
+        .and(path(commit_path))
+        .respond_with(Tagged::new(commit))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let r = env
+        .run(&["commit", "acme/widget@0123456", "--format", "json"])
+        .await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["sha"], sha);
+    let reqs = requests(&server).await;
+    assert_eq!(user_requests(&reqs), [true]);
+    assert_eq!(conditional_paths(&reqs), ["/user"]);
+}

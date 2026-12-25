@@ -291,8 +291,8 @@ impl Session {
         let creds = credentials(cfg.token_file.as_deref())?;
         let source = creds.source.clone();
         let client = GitHubClient::new(Some(creds), cfg.client.clone())?;
-        // Loaded before `GET /user`, so that it is asked conditionally too.
-        sync::reuse_stored_responses(&client, &store);
+        // Loaded before `GET /user`, so that it is asked conditionally.
+        sync::reuse_viewer_response(&client, &store);
         let (subject, viewer) =
             match sync::resolve_subject(&client, &mut store, cfg.user.as_deref()).await {
                 Ok(s) => s,
@@ -350,7 +350,7 @@ impl Session {
         let creds = credentials(cfg.token_file.as_deref())?;
         let source = creds.source.clone();
         let client = GitHubClient::new(Some(creds), cfg.client.clone())?;
-        sync::reuse_stored_responses(&client, &store);
+        sync::reuse_viewer_response(&client, &store);
         Ok(Self {
             store,
             data_dir,
@@ -711,7 +711,7 @@ impl Session {
             // Nothing the dropped sync fetched is saved, not even the
             // responses it stored.
             if let Some(client) = &self.client {
-                sync::reuse_stored_responses(client, &self.store);
+                sync::reuse_viewer_response(client, &self.store);
             }
         }
         let Some(client) = &self.client else {

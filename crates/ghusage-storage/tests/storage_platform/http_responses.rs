@@ -57,6 +57,21 @@ fn stored_responses_read_back_per_credential_and_accept_header() {
 }
 
 #[test]
+fn one_stored_response_reads_back_by_url() {
+    let mut s = Store::open_in_memory().unwrap();
+    let user = response("https://api.github.com/user", br#"{"login":"me"}"#);
+    let repos = response("https://api.github.com/user/repos", b"[]");
+    store(&mut s, "token:a", vec![user.clone(), repos], now());
+    let read = |credential: &str, accept: &str, url: &str| {
+        s.http_response(credential, accept, url).unwrap()
+    };
+    assert_eq!(read("token:a", ACCEPT, &user.url), Some(user.clone()));
+    assert_eq!(read("token:b", ACCEPT, &user.url), None);
+    assert_eq!(read("token:a", "text/plain", &user.url), None);
+    assert_eq!(read("token:a", ACCEPT, "https://api.github.com/x"), None);
+}
+
+#[test]
 fn a_new_answer_replaces_the_stored_one_and_removed_ones_are_deleted() {
     let mut s = Store::open_in_memory().unwrap();
     let user = "https://api.github.com/user";
