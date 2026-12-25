@@ -395,58 +395,293 @@ async fn same_sha_in_two_repositories_is_kept_separately() {
     assert_eq!(fork_rec.repository.owner_kind, ActorKind::User);
 }
 
+/// Mounts every page of one search query: the first page and, through
+/// `Link` headers naming `marker`, the pages after it. When given, page
+/// `incomplete` always reports incomplete results.
+async fn mount_search(
+    server: &MockServer,
+    q: &str,
+    marker: &str,
+    total: u64,
+    items: &[Value],
+    incomplete: Option<u32>,
+) {
+    let pages: Vec<&[Value]> = items.chunks(100).collect();
+    let last = u32::try_from(pages.len()).unwrap();
+    for (i, page) in pages.into_iter().enumerate() {
+        let n = u32::try_from(i).unwrap() + 1;
+        let body = search_page(total, incomplete == Some(n), page.to_vec());
+        let link = (n < last).then(|| link_to(server, "commits", marker, n + 1));
+        if n == 1 {
+            first_page(server, "commits", q, body, link).await;
+        } else {
+            later_page(server, "commits", marker, n, body, link).await;
+        }
+    }
+}
+
+/// `q` of every search request, in the order they were received.
+async fn queries(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| !r.url.query().unwrap_or("").contains("marker="))
+        .filter_map(|r| {
+            r.url
+                .query_pairs()
+                .find(|(k, _)| k == "q")
+                .map(|(_, v)| v.into_owned())
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn more_than_1000_results_split_the_period() {
+async fn more_than_1000_results_continue_from_the_last_committer_date() {
+    // One commit per second from 00:00:00. The first query returns the
+    // first 1000 (up to 00:16:39); the next one starts at that second, so
+    // the commit there comes back again and is counted once.
     let server = MockServer::start().await;
-    let p = period("2024-01-01T00:00:00Z", "2024-01-03T00:00:00Z");
-    // Whole range: too many results.
-    first_page(
+    let all = commits_on_jan1(&widget(), 0, 1450);
+    mount_search(
         &server,
-        "commits",
-        &commit_q(JAN1, "2024-01-02T23:59:59+00:00"),
-        search_page(1500, false, commits_on_jan1(&widget(), 0, 100)),
-        Some(link_to(&server, "commits", "whole", 2)),
-    )
-    .await;
-    // First half.
-    first_page(
-        &server,
-        "commits",
         &commit_q(JAN1, JAN1_END),
-        search_page(2, false, commits_on_jan1(&widget(), 0, 2)),
+        "first",
+        1450,
+        &all[0..1000],
         None,
     )
     .await;
-    // Second half.
-    let day2 = vec![search_commit(
-        &gadget(),
-        &sha(77),
-        Some(LOGIN),
-        "2024-01-02T05:00:00Z",
-        "2024-01-02T05:00:00Z",
-        1,
-    )];
-    first_page(
+    mount_search(
         &server,
-        "commits",
-        &commit_q("2024-01-02T00:00:00+00:00", "2024-01-02T23:59:59+00:00"),
-        search_page(1, false, day2),
+        &commit_q("2024-01-01T00:16:39+00:00", JAN1_END),
+        "rest",
+        451,
+        &all[999..1450],
         None,
     )
     .await;
     let r = client(&server)
-        .search_commits(LOGIN, p, false)
+        .search_commits(LOGIN, jan1(), false)
         .await
         .unwrap();
     assert_eq!(r.status, CoverageStatus::Complete, "{:?}", r.reason);
-    assert_eq!(r.items.len(), 3);
-    assert_eq!(r.items[2].repository.visibility, Visibility::Private);
-    // The oversized query's later pages were never requested.
+    assert_eq!(r.items.len(), 1450);
+    let ids: std::collections::HashSet<_> =
+        r.items.iter().map(|c| c.event.event_id.clone()).collect();
+    assert_eq!(ids.len(), 1450);
+    // 10 pages for the first 1000 and 5 for the remaining 451: no request
+    // is spent only on learning how many results a range has.
+    assert_eq!(server.received_requests().await.unwrap().len(), 15);
+    assert_eq!(
+        queries(&server).await,
+        vec![
+            commit_q(JAN1, JAN1_END),
+            commit_q("2024-01-01T00:16:39+00:00", JAN1_END)
+        ]
+    );
+    // Every query ghusage builds (the later pages follow GitHub's links).
     let reqs = server.received_requests().await.unwrap();
     assert!(
         reqs.iter()
-            .all(|r| !r.url.query().unwrap_or("").contains("marker=whole"))
+            .map(|r| r.url.query().unwrap_or(""))
+            .filter(|q| !q.contains("marker="))
+            .all(|q| q.contains("sort=committer-date") && q.contains("order=asc"))
     );
+}
+
+#[tokio::test]
+async fn exactly_1000_results_need_no_second_query() {
+    let server = MockServer::start().await;
+    let all = commits_on_jan1(&widget(), 0, 1000);
+    mount_search(&server, &commit_q(JAN1, JAN1_END), "all", 1000, &all, None).await;
+    let r = client(&server)
+        .search_commits(LOGIN, jan1(), false)
+        .await
+        .unwrap();
+    assert_eq!(r.status, CoverageStatus::Complete, "{:?}", r.reason);
+    assert_eq!(r.items.len(), 1000);
+    assert_eq!(server.received_requests().await.unwrap().len(), 10);
+}
+
+#[tokio::test]
+async fn a_second_with_more_than_1000_commits_is_partial_and_the_search_goes_on() {
+    // The first query ends at 00:16:39. The next one, from that second, is
+    // 1000 commits all in that second: only those are available, so the
+    // result is partial, and the search continues from the next second.
+    let server = MockServer::start().await;
+    let first = commits_on_jan1(&widget(), 0, 1000);
+    let same_second: Vec<Value> = (999..1999)
+        .map(|i| {
+            let t = "2024-01-01T00:16:39Z";
+            search_commit(&widget(), &sha(i), Some(LOGIN), t, t, 1)
+        })
+        .collect();
+    let after = vec![search_commit(
+        &widget(),
+        &sha(5000),
+        Some(LOGIN),
+        "2024-01-01T05:00:00Z",
+        "2024-01-01T05:00:00Z",
+        1,
+    )];
+    mount_search(&server, &commit_q(JAN1, JAN1_END), "a", 2200, &first, None).await;
+    mount_search(
+        &server,
+        &commit_q("2024-01-01T00:16:39+00:00", JAN1_END),
+        "b",
+        1201,
+        &same_second,
+        None,
+    )
+    .await;
+    mount_search(
+        &server,
+        &commit_q("2024-01-01T00:16:40+00:00", JAN1_END),
+        "c",
+        1,
+        &after,
+        None,
+    )
+    .await;
+    let r = client(&server)
+        .search_commits(LOGIN, jan1(), false)
+        .await
+        .unwrap();
+    assert_eq!(r.status, CoverageStatus::Partial);
+    let reason = r.reason.unwrap();
+    assert!(
+        reason.contains("one-second range 2024-01-01T00:16:39+00:00"),
+        "{reason}"
+    );
+    // 999 before the crowded second, 1000 in it, 1 after.
+    assert_eq!(r.items.len(), 2000);
+    assert_eq!(server.received_requests().await.unwrap().len(), 21);
+}
+
+#[tokio::test]
+async fn an_incomplete_page_while_continuing_is_partial() {
+    // Page 10 of the first query stays incomplete. The search still goes
+    // on from its last commit, and the gap is recorded.
+    let server = MockServer::start().await;
+    let all = commits_on_jan1(&widget(), 0, 1100);
+    mount_search(
+        &server,
+        &commit_q(JAN1, JAN1_END),
+        "i",
+        1100,
+        &all[0..1000],
+        Some(10),
+    )
+    .await;
+    mount_search(
+        &server,
+        &commit_q("2024-01-01T00:16:39+00:00", JAN1_END),
+        "j",
+        101,
+        &all[999..1100],
+        None,
+    )
+    .await;
+    let r = client(&server)
+        .search_commits(LOGIN, jan1(), false)
+        .await
+        .unwrap();
+    assert_eq!(r.status, CoverageStatus::Partial);
+    assert!(r.reason.unwrap().contains("incomplete"));
+    assert_eq!(r.items.len(), 1100);
+}
+
+#[tokio::test]
+async fn results_out_of_committer_date_order_fall_back_to_halving_the_period() {
+    // If the results are not in ascending committer-date order, the last
+    // one does not say where the rest start, so the period is split in
+    // halves instead.
+    let server = MockServer::start().await;
+    let mut first = commits_on_jan1(&widget(), 0, 1000);
+    first.swap(500, 999);
+    mount_search(&server, &commit_q(JAN1, JAN1_END), "u", 1001, &first, None).await;
+    let morning = commits_on_jan1(&widget(), 0, 1001);
+    mount_search(
+        &server,
+        &commit_q(JAN1, "2024-01-01T11:59:59+00:00"),
+        "am",
+        1001,
+        &morning[0..1000],
+        None,
+    )
+    .await;
+    mount_search(
+        &server,
+        &commit_q("2024-01-01T00:16:39+00:00", "2024-01-01T11:59:59+00:00"),
+        "am2",
+        2,
+        &morning[999..1001],
+        None,
+    )
+    .await;
+    mount_search(
+        &server,
+        &commit_q("2024-01-01T12:00:00+00:00", JAN1_END),
+        "pm",
+        0,
+        &[],
+        None,
+    )
+    .await;
+    first_page(
+        &server,
+        "commits",
+        &commit_q("2024-01-01T12:00:00+00:00", JAN1_END),
+        search_page(0, false, vec![]),
+        None,
+    )
+    .await;
+    let r = client(&server)
+        .search_commits(LOGIN, jan1(), false)
+        .await
+        .unwrap();
+    assert_eq!(r.status, CoverageStatus::Complete, "{:?}", r.reason);
+    assert_eq!(r.items.len(), 1001);
+}
+
+#[tokio::test]
+async fn results_over_the_cap_that_do_not_arrive_fall_back_to_halving_the_period() {
+    // The total is over the cap but the page holds no results, so there
+    // is no last committer date to continue from.
+    let server = MockServer::start().await;
+    first_page(
+        &server,
+        "commits",
+        &commit_q(JAN1, JAN1_END),
+        search_page(1500, false, vec![]),
+        None,
+    )
+    .await;
+    first_page(
+        &server,
+        "commits",
+        &commit_q(JAN1, "2024-01-01T11:59:59+00:00"),
+        search_page(1, false, commits_on_jan1(&widget(), 0, 1)),
+        None,
+    )
+    .await;
+    first_page(
+        &server,
+        "commits",
+        &commit_q("2024-01-01T12:00:00+00:00", JAN1_END),
+        search_page(0, false, vec![]),
+        None,
+    )
+    .await;
+    let r = client(&server)
+        .search_commits(LOGIN, jan1(), false)
+        .await
+        .unwrap();
+    assert_eq!(r.status, CoverageStatus::Complete, "{:?}", r.reason);
+    assert_eq!(r.items.len(), 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
 }
 
 #[tokio::test]
