@@ -94,10 +94,12 @@ pub async fn run(
     check: Option<ViewerCheck<'_>>,
 ) -> Result<SyncReport> {
     let run_id = Cell::new(None);
+    reuse_stored_responses(client, store);
     let result = run_inner(client, store, subject, opts, progress, check.clone(), &run_id).await;
     if !confirmed(check.as_ref(), subject).await {
         return result.and(Err(AppError::Other(UNCONFIRMED.into())));
     }
+    save_stored_responses(client, store);
     let run_id = match run_id.get() {
         Some(id) => id,
         None => store.begin_sync_run(&subject.login, Some(opts.period), opts.now)?,
@@ -139,6 +141,59 @@ pub async fn run(
     }
     progress(SyncProgress::Finished);
     result
+}
+
+/// Lets `client` reuse the REST responses stored for its credentials
+/// through conditional requests. Stored responses only save requests: when
+/// they cannot be read, the sync goes on without them.
+fn reuse_stored_responses(client: &GitHubClient, store: &Store) {
+    let scope = client.response_scope();
+    let stored = match store.http_responses(&scope.credential, &scope.accept) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(error = %error, "could not read stored responses; fetching everything");
+            Vec::new()
+        }
+    };
+    client.reuse_responses(
+        stored
+            .into_iter()
+            .map(|r| ghusage_github::StoredResponse {
+                url: r.url,
+                etag: r.etag,
+                last_modified: r.last_modified,
+                body: r.body,
+                body_sha256: r.body_sha256,
+            })
+            .collect(),
+    );
+}
+
+/// Saves what changed in the stored responses of `client`. A failure only
+/// means the next sync fetches more.
+fn save_stored_responses(client: &GitHubClient, store: &mut Store) {
+    let scope = client.response_scope();
+    let changes = client.take_response_changes();
+    let changes = ghusage_storage::HttpResponseChanges {
+        stored: changes
+            .stored
+            .into_iter()
+            .map(|r| ghusage_storage::StoredHttpResponse {
+                url: r.url,
+                etag: r.etag,
+                last_modified: r.last_modified,
+                body: r.body,
+                body_sha256: r.body_sha256,
+            })
+            .collect(),
+        reused: changes.reused,
+        removed: changes.removed,
+    };
+    if let Err(error) =
+        store.save_http_responses(&scope.credential, &scope.accept, &changes, Timestamp::now())
+    {
+        tracing::warn!(error = %error, "could not save stored responses");
+    }
 }
 
 /// Error of a sync whose subject turned out not to be the authenticated

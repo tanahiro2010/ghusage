@@ -5,6 +5,7 @@
 mod activity;
 mod auth;
 mod commit;
+mod conditional;
 mod gql;
 mod http;
 mod issue;
@@ -29,6 +30,7 @@ use serde_json::json;
 
 pub use activity::{Activity, ActivitySnapshot, InFlight};
 pub use auth::{AuthError, Credentials, Secret, TokenSource, gh_cli_token, resolve_credentials};
+pub use conditional::{ResponseChanges, ResponseScope, StoredResponse};
 pub use line_counts::CommitRef;
 pub use url::{parse_commit_ref, parse_pr_url};
 
@@ -152,6 +154,10 @@ pub struct ApiStats {
     /// GraphQL rate-limit points used: the sum of the `rateLimit.cost` each
     /// GraphQL response reports.
     pub graphql_points: u64,
+    /// Requests answered with `304 Not Modified`, whose stored response was
+    /// reused. They are part of `requests` and do not count against the
+    /// primary rate limit.
+    pub not_modified: u64,
 }
 
 /// Identity of the authenticated GitHub account.
@@ -337,6 +343,29 @@ impl GitHubClient {
     /// Returns cumulative request statistics.
     pub fn stats(&self) -> ApiStats {
         self.transport.stats()
+    }
+
+    /// Which stored responses this client can use: those fetched with the
+    /// same credentials (by fingerprint, never the token) and `Accept`
+    /// header.
+    pub fn response_scope(&self) -> ResponseScope {
+        ResponseScope {
+            credential: self.transport.credential_fingerprint(),
+            accept: conditional::ACCEPT.into(),
+        }
+    }
+
+    /// Starts sending REST `GET` requests conditionally with `responses`
+    /// (stored for [`Self::response_scope`]) and storing new responses that
+    /// can be reused. Until this is called nothing is sent conditionally.
+    pub fn reuse_responses(&self, responses: Vec<StoredResponse>) {
+        self.transport.responses.load(responses);
+    }
+
+    /// Takes what changed in the stored responses since
+    /// [`Self::reuse_responses`], for the caller to save.
+    pub fn take_response_changes(&self) -> ResponseChanges {
+        self.transport.responses.take_changes()
     }
 
     /// The requests in flight, shared so a progress display can watch them.

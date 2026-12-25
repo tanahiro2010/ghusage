@@ -5,5 +5,6 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod e2e_conditional;
 mod e2e_reports;
 mod e2e_sync;

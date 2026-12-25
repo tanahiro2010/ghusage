@@ -20,11 +20,12 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     v3_diff_stats,
     v4_domain_models,
     v5_repair_viewed_participation,
+    v6_http_responses,
 ];
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "The migration list is a compile-time constant with five entries."
+    reason = "The migration list is a compile-time constant with six entries."
 )]
 pub(crate) const CURRENT_VERSION: u32 = MIGRATIONS.len() as u32;
 
@@ -49,6 +50,7 @@ pub(crate) const DATA_TABLES: &[&str] = &[
     "repositories",
     "accounts",
     "commit_details",
+    "http_responses",
     "cache_metadata",
 ];
 
@@ -253,6 +255,31 @@ WHERE ap.account_id = a.id
             AND json_extract(e.meta, '$.target') = a.login COLLATE NOCASE
       )
   );
+",
+    )
+}
+
+/// REST responses kept to be reused through conditional requests (`ETag` /
+/// `Last-Modified`), per credential fingerprint and `Accept` header. They
+/// are not activity data and never affect counts; deleting them only makes
+/// the next sync fetch them again. A cache whose version was lowered after
+/// the table was made keeps it.
+fn v6_http_responses(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        r"
+CREATE TABLE IF NOT EXISTS http_responses (
+    credential     TEXT NOT NULL,
+    accept         TEXT NOT NULL,
+    url            TEXT NOT NULL,
+    etag           TEXT,
+    last_modified  TEXT,
+    body           BLOB NOT NULL,
+    body_sha256    TEXT NOT NULL,
+    stored_at      INTEGER NOT NULL,
+    last_used_at   INTEGER NOT NULL,
+    PRIMARY KEY (credential, accept, url)
+);
+CREATE INDEX IF NOT EXISTS http_responses_last_used ON http_responses(last_used_at);
 ",
     )
 }
@@ -590,6 +617,43 @@ mod tests {
             .unwrap();
         assert_eq!(v, "v");
         assert!(dir.path().join("cache.db.bak-v1").exists());
+    }
+
+    #[test]
+    fn version_5_cache_gains_an_empty_response_store_and_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let mut conn = Connection::open(&path).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..5], Some(&path)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repositories (id, owner, name, owner_kind, visibility, is_fork, \
+             accessible) VALUES ('R1', 'o', 'r', 'User', 'public', 0, 1); \
+             INSERT INTO commits (repository_id, sha, author_login) VALUES ('R1', 'abc', 'me'); \
+             INSERT INTO cache_metadata(key, value) VALUES ('k', 'v');",
+        )
+        .unwrap();
+        assert!(!table_exists(&conn, "http_responses"));
+        migrate(&mut conn, MIGRATIONS, Some(&path)).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), CURRENT_VERSION);
+        assert!(dir.path().join("cache.db.bak-v5").exists());
+        // The new table starts empty: the first sync after the upgrade sends
+        // no validators. Nothing else changes.
+        let stored: i64 = conn
+            .query_row("SELECT count(*) FROM http_responses", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 0);
+        let (login, value): (String, String) = conn
+            .query_row(
+                "SELECT c.author_login, m.value FROM commits c, cache_metadata m \
+                 WHERE c.sha = 'abc' AND m.key = 'k'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((login.as_str(), value.as_str()), ("me", "v"));
+        // Running again is a no-op.
+        migrate(&mut conn, MIGRATIONS, Some(&path)).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), CURRENT_VERSION);
     }
 
     #[test]

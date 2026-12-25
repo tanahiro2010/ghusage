@@ -22,6 +22,25 @@ const MAX_PAGES: usize = 10_000;
 /// results are filtered exactly afterwards.
 const LIST_MARGIN_DAYS: i64 = 1;
 
+const DAY_SECS: i64 = 24 * 60 * 60;
+
+/// The `since` and `until` the commits list is asked with: the period
+/// widened by the margin and then out to whole UTC days, so the same period
+/// asks the same URL all day long and an unchanged answer can be reused
+/// (see [`crate::conditional`]). Results are filtered to the exact period.
+fn list_bounds(period: Period) -> (Timestamp, Timestamp) {
+    let margin = SignedDuration::from_secs(LIST_MARGIN_DAYS * DAY_SECS);
+    let floor = |t: Timestamp| t.as_second().div_euclid(DAY_SECS) * DAY_SECS;
+    let start = floor(period.start - margin);
+    let end = period.end + margin;
+    let mut end_secs = floor(end);
+    if Timestamp::from_second(end_secs).is_ok_and(|t| t < end) {
+        end_secs += DAY_SECS;
+    }
+    let at = |secs: i64, fallback: Timestamp| Timestamp::from_second(secs).unwrap_or(fallback);
+    (at(start, period.start - margin), at(end_secs, end))
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RestPermissions {
@@ -183,9 +202,8 @@ pub(crate) async fn default_branch_commits(
     author_login: &str,
     period: Period,
 ) -> Result<Fetched<Vec<CommitRecord>>, ApiError> {
-    let margin = SignedDuration::from_secs(LIST_MARGIN_DAYS * 24 * 60 * 60);
-    let since = (period.start - margin).to_string();
-    let until = (period.end + margin).to_string();
+    let (since, until) = list_bounds(period);
+    let (since, until) = (since.to_string(), until.to_string());
     let first = t.rest_url(
         &["repos", &repository.owner, &repository.name, "commits"],
         &[
@@ -231,4 +249,64 @@ pub(crate) async fn default_branch_commits(
         (a.event.occurred_at, &a.event.event_id).cmp(&(b.event.occurred_at, &b.event.event_id))
     });
     Ok(finish(records, reasons))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    fn bounds(start: &str, end: &str) -> (String, String) {
+        let (a, b) = list_bounds(Period::new(ts(start), ts(end)).unwrap());
+        (a.to_string(), b.to_string())
+    }
+
+    #[test]
+    fn list_bounds_cover_the_period_with_its_margin_in_whole_utc_days() {
+        // Whole days stay as they are.
+        assert_eq!(
+            bounds("2024-01-10T00:00:00Z", "2024-01-20T00:00:00Z"),
+            ("2024-01-09T00:00:00Z".into(), "2024-01-21T00:00:00Z".into())
+        );
+        // Partial days widen to the day around them.
+        assert_eq!(
+            bounds("2024-01-10T10:30:00Z", "2024-01-15T05:00:00Z"),
+            ("2024-01-09T00:00:00Z".into(), "2024-01-17T00:00:00Z".into())
+        );
+        // One second either side of midnight.
+        assert_eq!(
+            bounds("2024-01-10T00:00:01Z", "2024-01-14T23:59:59Z"),
+            ("2024-01-09T00:00:00Z".into(), "2024-01-16T00:00:00Z".into())
+        );
+        // Sub-second ends are not cut off.
+        assert_eq!(
+            bounds("2024-01-10T00:00:00Z", "2024-01-14T00:00:00.5Z"),
+            ("2024-01-09T00:00:00Z".into(), "2024-01-16T00:00:00Z".into())
+        );
+        // Before 1970 too.
+        assert_eq!(
+            bounds("1969-12-31T12:00:00Z", "1970-01-01T12:00:00Z"),
+            ("1969-12-30T00:00:00Z".into(), "1970-01-03T00:00:00Z".into())
+        );
+    }
+
+    #[test]
+    fn list_bounds_never_narrow_the_period() {
+        let start = ts("2024-01-01T00:00:00Z");
+        for offset in (0..3 * DAY_SECS).step_by(3_607) {
+            for len in [1, 59, 3_600, DAY_SECS - 1, DAY_SECS, 5 * DAY_SECS + 17] {
+                let s = start + SignedDuration::from_secs(offset);
+                let p = Period::new(s, s + SignedDuration::from_secs(len)).unwrap();
+                let (a, b) = list_bounds(p);
+                let margin = SignedDuration::from_secs(DAY_SECS);
+                assert!(a <= p.start - margin && b >= p.end + margin, "{p:?}");
+                assert_eq!(a.as_second().rem_euclid(DAY_SECS), 0);
+                assert_eq!(b.as_second().rem_euclid(DAY_SECS), 0);
+                assert_eq!(b.as_nanosecond() % 1_000_000_000, 0);
+            }
+        }
+    }
 }

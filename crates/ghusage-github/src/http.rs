@@ -10,13 +10,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH,
+    USER_AGENT,
+};
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::activity::{self, Activity};
+use crate::conditional::{self, ResponseStore, Validators};
 use crate::{ApiError, ApiStats, ClientConfig, Credentials, Secret};
 
 /// Longest backoff between attempts.
@@ -24,11 +28,13 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Upper bound on followed REST pages, as a guard against link loops.
 const MAX_PAGES: usize = 10_000;
 
-/// A successful (2xx) response.
+/// A successful (2xx) response, or a 304 to a conditional request.
 #[derive(Debug)]
 pub(crate) struct RawResponse {
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+    /// `304 Not Modified`: the stored body is still current.
+    pub not_modified: bool,
 }
 
 /// A GraphQL response: `data` may be present together with `errors`.
@@ -250,6 +256,8 @@ pub(crate) struct Transport {
     graphql_url: Url,
     jitter_state: AtomicU64,
     search_gate: SearchGate,
+    /// Stored responses reused through conditional requests.
+    pub responses: ResponseStore,
 }
 
 impl Transport {
@@ -285,7 +293,13 @@ impl Transport {
             graphql_url,
             jitter_state: AtomicU64::new(seed),
             search_gate: SearchGate::default(),
+            responses: ResponseStore::default(),
         })
+    }
+
+    /// The fingerprint of the credentials, under which responses are stored.
+    pub(crate) fn credential_fingerprint(&self) -> String {
+        conditional::credential_fingerprint(self.token.as_ref().map(Secret::expose))
     }
 
     pub(crate) fn stats(&self) -> ApiStats {
@@ -315,9 +329,33 @@ impl Transport {
     }
 
     /// `GET` returning parsed JSON and the response headers.
+    ///
+    /// When a stored response for `url` is usable (see [`ResponseStore`]),
+    /// its validators are sent and a `304 Not Modified` answer returns the
+    /// stored body; a 2xx answer is used and stored instead. Searches are
+    /// never sent conditionally.
     pub(crate) async fn get_json(&self, url: &Url) -> Result<(Value, HeaderMap), ApiError> {
-        let resp = self.send(Method::GET, url, None, None).await?;
+        let validators = if self.is_search(url) {
+            None
+        } else {
+            self.responses.validators(url)
+        };
+        let resp = self
+            .send(Method::GET, url, None, None, validators.as_ref())
+            .await?;
+        if resp.not_modified
+            && let Some(v) = validators
+        {
+            let value = parse_json(&v.body, url)?;
+            self.responses.reused(url);
+            self.with_stats(|s| s.not_modified += 1);
+            return Ok((value, resp.headers));
+        }
         let value = parse_json(&resp.body, url)?;
+        if !self.is_search(url) {
+            self.responses
+                .answered(url, &resp.headers, &resp.body, &value);
+        }
         Ok((value, resp.headers))
     }
 
@@ -426,7 +464,7 @@ impl Transport {
         let url = self.graphql_url.clone();
         let operation = Some(graphql_operation(query).unwrap_or("anonymous"));
         let resp = self
-            .send(Method::POST, &url, Some(&body), operation)
+            .send(Method::POST, &url, Some(&body), operation, None)
             .await?;
         let value = parse_json(&resp.body, &url)?;
         if !value.is_object() {
@@ -464,12 +502,16 @@ impl Transport {
     /// all of them. Searches are paced two backoff bases apart (two seconds
     /// by default, the search limit's 30 requests a minute) for a minute
     /// after the wait.
+    ///
+    /// With `validators`, the request is conditional and a `304 Not
+    /// Modified` answer is returned (with an empty body) instead of failing.
     async fn send(
         &self,
         method: Method,
         url: &Url,
         body: Option<&[u8]>,
         operation: Option<&str>,
+        validators: Option<&Validators>,
     ) -> Result<RawResponse, ApiError> {
         let graphql = operation.is_some();
         let max_attempts = self.config.max_attempts.max(1);
@@ -480,10 +522,10 @@ impl Transport {
             attempt += 1;
             let (permit, held) = self.slot(search, spacing).await?;
             let decision = match self
-                .attempt(permit, &method, url, body, operation, held)
+                .attempt(permit, &method, url, body, operation, held, validators)
                 .await
             {
-                Ok(resp) => self.decide(resp, url, &method, attempt, graphql),
+                Ok(resp) => self.decide(resp, url, &method, attempt, graphql, validators.is_some()),
                 Err(AttemptError::Timeout) => Decision::Retry {
                     delay: self.backoff(attempt),
                     error: ApiError::Timeout { attempts: attempt },
@@ -594,6 +636,7 @@ impl Transport {
         body: Option<&[u8]>,
         operation: Option<&str>,
         held: Duration,
+        validators: Option<&Validators>,
     ) -> Result<Attempted, AttemptError> {
         let _running = self.activity.start(activity::label(url, body));
         let started = Instant::now();
@@ -602,7 +645,7 @@ impl Transport {
             let mut req = self
                 .http
                 .request(method.clone(), url.clone())
-                .header(ACCEPT, "application/vnd.github+json")
+                .header(ACCEPT, conditional::ACCEPT)
                 .header("X-GitHub-Api-Version", "2022-11-28")
                 .header(USER_AGENT, self.config.user_agent.as_str());
             if let Some(token) = &self.token {
@@ -612,6 +655,22 @@ impl Transport {
                     })?;
                 value.set_sensitive(true);
                 req = req.header(AUTHORIZATION, value);
+            }
+            if let Some(v) = validators {
+                if let Some(etag) = v
+                    .etag
+                    .as_deref()
+                    .and_then(|e| HeaderValue::from_str(e).ok())
+                {
+                    req = req.header(IF_NONE_MATCH, etag);
+                }
+                if let Some(date) = v
+                    .last_modified
+                    .as_deref()
+                    .and_then(|d| HeaderValue::from_str(d).ok())
+                {
+                    req = req.header(IF_MODIFIED_SINCE, date);
+                }
             }
             if let Some(b) = body {
                 req = req
@@ -689,6 +748,7 @@ impl Transport {
         method: &Method,
         attempt: u32,
         graphql: bool,
+        conditional: bool,
     ) -> Decision {
         let Attempted {
             status,
@@ -702,7 +762,18 @@ impl Transport {
                     RateLimitDetail::for_log(&headers, || graphql_rate_limit_message(&body));
                 return self.primary_limit(&headers, attempt, detail);
             }
-            return Decision::Done(RawResponse { headers, body });
+            return Decision::Done(RawResponse {
+                headers,
+                body,
+                not_modified: false,
+            });
+        }
+        if status == 304 && conditional {
+            return Decision::Done(RawResponse {
+                headers,
+                body: Vec::new(),
+                not_modified: true,
+            });
         }
         match status {
             401 => Decision::Fail(ApiError::Unauthorized),
