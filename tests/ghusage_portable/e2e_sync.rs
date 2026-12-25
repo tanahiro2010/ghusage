@@ -3237,3 +3237,41 @@ async fn listings_started_early_for_repositories_no_longer_listed_are_dropped() 
         .unwrap_or_else(|| panic!("acme/gone missing: {rp}"));
     assert_eq!(gone["accessible"], true);
 }
+
+/// A listing started early that the sync does not need is not waited for:
+/// the sync finishes while it is still in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resync_does_not_wait_for_listings_started_early_and_not_needed() {
+    let mut world = World::base();
+    world.repos.push(acme_repo(
+        "R_gone",
+        "gone",
+        "2024-03-06T12:00:00Z",
+        &[(61, "2024-03-06T10:00:00Z")],
+    ));
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0).assert_clean();
+
+    // acme/gone is no longer in the repository list, and its listing,
+    // started early, answers only after a long delay.
+    let mut after = world.clone();
+    after.repos.truncate(3);
+    reserve(&server, &after).await;
+    let delay = std::time::Duration::from_secs(20);
+    let gone = record_arrivals(
+        &server,
+        "/repos/acme/gone/commits",
+        ResponseTemplate::new(200)
+            .set_body_json(Value::Array(world.repos[3].default_branch.clone()))
+            .set_delay(delay),
+    )
+    .await;
+
+    let started = std::time::Instant::now();
+    let r = env.sync(&["--full"]).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["status"], "complete");
+    assert_eq!(gone.lock().unwrap().len(), 1, "listed early");
+    assert!(started.elapsed() < delay, "{:?}", started.elapsed());
+}
