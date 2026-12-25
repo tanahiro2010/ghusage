@@ -3275,3 +3275,56 @@ async fn a_resync_does_not_wait_for_listings_started_early_and_not_needed() {
     assert_eq!(gone.lock().unwrap().len(), 1, "listed early");
     assert!(started.elapsed() < delay, "{:?}", started.elapsed());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_used_up_graphql_limit_during_repository_lookups_is_waited_for() {
+    // Once the hourly GraphQL limit is used up, GitHub answers 200 with a
+    // `RATE_LIMIT` error. The lookup waits for the reset and is retried
+    // instead of leaving the repository unresolved.
+    let mut world = World::base();
+    world
+        .repos
+        .push(outside_repo("R_tool0", "upstream", "tool0"));
+    world.prs.push(pr_in("upstream", "tool0", 100, 500));
+    let server = serve(&world).await;
+    mount_base_repo_list(&server).await;
+    let reset = jiff::Timestamp::now().as_second() + 1;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query RepositoryDetail"))
+        .and(body_partial_json(
+            json!({ "variables": { "owner": "upstream", "name": "tool0" } }),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+                .set_body_json(json!({
+                    "errors": [{
+                        "type": "RATE_LIMIT",
+                        "code": "graphql_rate_limit",
+                        "message": "API rate limit already exceeded for user ID 1."
+                    }]
+                })),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    let s = r.json();
+    assert_eq!(s["status"], "complete", "{s}");
+    assert!(
+        !s.to_string()
+            .contains("could not look up pull request repositories"),
+        "{s}"
+    );
+    assert!(s["api"]["rate_limit_waits"].as_u64().unwrap() >= 1, "{s}");
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(coverage_status(&o, "commits"), "complete");
+    let reasons = coverage_reasons(&o, "commits").join(" ");
+    assert!(!reasons.contains("could not look up"), "{reasons}");
+    assert!(repository_names(&o).contains(&"upstream/tool0".to_string()));
+}

@@ -53,10 +53,17 @@ pub(crate) struct GraphqlError {
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
     #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
     pub path: Vec<Value>,
 }
 
 impl GraphqlError {
+    /// Whether this error reports a rate limit (see [`is_rate_limit_error`]).
+    pub(crate) fn is_rate_limit(&self) -> bool {
+        is_rate_limit_error(self.kind.as_deref(), self.code.as_deref())
+    }
+
     pub(crate) fn message(&self) -> String {
         truncate(self.message.as_deref().unwrap_or("unknown error"), 300)
     }
@@ -945,14 +952,36 @@ fn body_message(body: &[u8]) -> Option<String> {
         .map(|m| truncate(m, 300))
 }
 
-/// The message of the `RATE_LIMITED` error in a GraphQL response. Other
-/// errors are skipped: their messages can name private repositories.
+/// Whether a GraphQL error with this `type` and `code` reports a rate
+/// limit. GitHub uses `RATE_LIMITED` for a query over the limit, and
+/// `RATE_LIMIT` with the code `graphql_rate_limit` once the hourly limit is
+/// used up.
+pub(crate) fn is_rate_limit_error(kind: Option<&str>, code: Option<&str>) -> bool {
+    matches!(kind, Some("RATE_LIMITED" | "RATE_LIMIT")) || code == Some("graphql_rate_limit")
+}
+
+/// The rate-limit errors of a GraphQL response body.
+fn graphql_rate_limit_errors(body: &[u8]) -> Vec<Value> {
+    let Ok(mut v) = serde_json::from_slice::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(Value::Array(errors)) = v.get_mut("errors").map(Value::take) else {
+        return Vec::new();
+    };
+    errors
+        .into_iter()
+        .filter(|e| {
+            let field = |name| e.get(name).and_then(Value::as_str);
+            is_rate_limit_error(field("type"), field("code"))
+        })
+        .collect()
+}
+
+/// The message of the rate-limit error in a GraphQL response. Other errors
+/// are skipped: their messages can name private repositories.
 fn graphql_rate_limit_message(body: &[u8]) -> Option<String> {
-    let v: Value = serde_json::from_slice(body).ok()?;
-    v.get("errors")?
-        .as_array()?
+    graphql_rate_limit_errors(body)
         .iter()
-        .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("RATE_LIMITED"))
         .find_map(|e| e.get("message").and_then(|m| m.as_str()))
         .map(|m| truncate(m, 300))
 }
@@ -966,15 +995,7 @@ fn graphql_cost(response: &Value) -> Option<u64> {
 }
 
 fn graphql_rate_limited(body: &[u8]) -> bool {
-    let Ok(v) = serde_json::from_slice::<Value>(body) else {
-        return false;
-    };
-    v.get("errors")
-        .and_then(|e| e.as_array())
-        .is_some_and(|errs| {
-            errs.iter()
-                .any(|e| e.get("type").and_then(|t| t.as_str()) == Some("RATE_LIMITED"))
-        })
+    !graphql_rate_limit_errors(body).is_empty()
 }
 
 pub(crate) fn truncate(s: &str, max: usize) -> String {

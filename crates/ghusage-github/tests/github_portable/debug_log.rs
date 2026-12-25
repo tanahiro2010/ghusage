@@ -263,3 +263,36 @@ async fn graphql_requests_show_the_points_they_used() {
     assert!(!rest[0].contains("graphql_cost"), "{log}");
     assert_eq!(c.stats().graphql_points, 3);
 }
+
+#[tokio::test]
+async fn graphql_rate_limit_error_is_a_primary_wait() {
+    let server = MockServer::start().await;
+    let reset = jiff::Timestamp::now().as_second();
+    let limited = ResponseTemplate::new(200)
+        .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+        .set_body_json(json!({
+            "errors": [{
+                "type": "RATE_LIMIT",
+                "code": "graphql_rate_limit",
+                "message": "API rate limit already exceeded for user ID 1."
+            }]
+        }));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(sequence(vec![
+            limited,
+            ResponseTemplate::new(200).set_body_json(json!({ "data": { "repository": null } })),
+        ]))
+        .mount(&server)
+        .await;
+    let (log, guard) = capture();
+    client(&server)
+        .repository("someowner", "hidden-repo-name")
+        .await
+        .unwrap_err();
+    drop(guard);
+    let log = log.text();
+    let retries = lines_with(&log, "retrying GitHub request");
+    assert_eq!(retries.len(), 1, "{log}");
+    assert!(retries[0].contains("wait=\"primary\""), "{log}");
+}
