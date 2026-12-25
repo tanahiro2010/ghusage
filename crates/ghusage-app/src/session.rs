@@ -1,6 +1,7 @@
 //! A working session: cache, subject and (optionally) the GitHub client.
 //! The CLI and the TUI both go through this type.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -766,6 +767,19 @@ impl Session {
             restrict_public(&mut ds);
         }
         Ok(ds)
+    }
+
+    /// Lower-case `owner/name` of every public repository of the subject,
+    /// as [`crate::report::public_names`] finds them in any
+    /// [`Session::dataset`], without loading the activity.
+    pub fn public_repository_names(&self) -> Result<BTreeSet<String>> {
+        Ok(self
+            .store
+            .account_repositories(&self.subject.login)?
+            .iter()
+            .filter(|r| r.visibility.is_public())
+            .map(|r| r.full_name().to_ascii_lowercase())
+            .collect())
     }
 
     /// Loads all cached details for one pull request.

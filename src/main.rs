@@ -658,7 +658,7 @@ async fn sync_cmd(
     let mut r = synced?;
     let out = if g.format == Format::Json {
         if !g.include_private {
-            let public = report::public_names(&s.dataset(Some(period))?);
+            let public = s.public_repository_names()?;
             for f in &mut r.failures {
                 *f = report::scrub_names(f, &public);
             }

@@ -319,6 +319,69 @@ async fn forbidden_private_repository_is_partial_not_an_auth_error() {
     }
 }
 
+/// Sync JSON names a cached public repository even when none of its activity
+/// falls in the period, and hides a private one and an unknown one.
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_json_names_cached_public_repositories_outside_the_period() {
+    let mut world = World::base();
+    world.prs.push(private_pr());
+    let mut quiet = widget();
+    quiet.name = "quiet".into();
+    quiet.gql["id"] = json!("R_quiet");
+    quiet.gql["name"] = json!("quiet");
+    quiet.rest = rest_repo("R_quiet", "acme", "Organization", "quiet", false);
+    quiet.listed = listed_repo(&quiet.rest, "push", "2024-03-06T00:00:00Z");
+    world.repos.push(quiet);
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    // My activity in acme/widget and acme/secret is all in March; acme/quiet
+    // has none and is never cached.
+    env.sync(&[]).await.expect_code(0).assert_clean();
+
+    // In February all three cannot be read.
+    for name in ["widget", "secret", "quiet"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/acme/{name}/commits")))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "message": "Resource protected by organization SAML enforcement.",
+                "documentation_url": "https://docs.github.com/rest",
+                "status": "403"
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    let february = [
+        "sync",
+        "--since",
+        "2024-02-01",
+        "--until",
+        "2024-02-07",
+        "--format",
+        "json",
+    ];
+    let r = env.run(&february).await;
+    r.expect_code(4).assert_clean();
+    let s = r.json();
+    let reason = s["coverage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "commits")
+        .unwrap()["reason"]
+        .to_string();
+    assert!(reason.contains("acme/widget"), "{s}");
+    assert!(reason.contains("[private repository]"), "{s}");
+    assert!(!s.to_string().contains("acme/secret"), "{s}");
+    assert!(!s.to_string().contains("acme/quiet"), "{s}");
+
+    let named = env
+        .run(&[&february[..], &["--include-private"]].concat())
+        .await
+        .json();
+    assert!(named.to_string().contains("acme/secret"), "{named}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn retry_after_429_is_honoured_and_the_sync_completes() {
     let world = World::base();
