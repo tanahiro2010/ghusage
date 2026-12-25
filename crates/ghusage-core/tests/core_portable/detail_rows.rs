@@ -228,6 +228,86 @@ fn commit_rows_respect_the_repository_filter_and_a_single_day() {
     assert_eq!(rows[0].sha.as_deref(), Some("a1"));
 }
 
+/// Commits at the same instant, one of them in two repositories (the same
+/// SHA in a fork and its parent is two commits, as in `summary`), and one
+/// commit seen again through its pull request.
+fn same_instant() -> Dataset {
+    let at = "2026-03-01T15:30:00Z";
+    Dataset::new(
+        Subject {
+            id: Some("U_me".into()),
+            login: "me".into(),
+        },
+        true,
+        vec![
+            repo("R1", "me", "app", Visibility::Public),
+            repo("R2", "org", "lib", Visibility::Public),
+        ],
+        vec![pull("P1", "R2", 1, me())],
+        Vec::new(),
+        Vec::new(),
+        vec![
+            commit("R2", "f2", me(), at),
+            commit("R2", "e2", me(), at),
+            commit("R1", "f2", me(), at),
+            commit("R1", "b1", me(), "2026-03-01T14:59:00Z"),
+            // The same commit again, as found in its pull request.
+            pr_commit("R2", "P1", "e2", me(), at),
+            commit("R2", "e2", me(), at),
+        ],
+        Vec::new(),
+    )
+}
+
+#[test]
+fn commit_rows_at_the_same_instant_are_ordered_by_repository_then_sha() {
+    let ds = same_instant();
+    let opts = period();
+    let rows = commit_rows(&ds, &opts);
+    let keys: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.repository.as_str(), r.sha.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            ("me/app", "b1"),
+            ("me/app", "f2"),
+            ("org/lib", "e2"),
+            ("org/lib", "f2"),
+        ]
+    );
+    assert_eq!(rows.len() as u64, summary(&ds, &opts).commits);
+}
+
+#[test]
+fn commit_rows_date_is_the_local_date_in_the_report_time_zone() {
+    let ds = same_instant();
+    // 15:30Z is 00:30 the next day in Tokyo; 14:59Z is still 03-01 there.
+    let opts = options(
+        "2026-03-01T00:00:00Z",
+        "2026-03-03T00:00:00Z",
+        zone("Asia/Tokyo"),
+    );
+    let rows = commit_rows(&ds, &opts);
+    assert_eq!(rows[0].sha.as_deref(), Some("b1"));
+    assert_eq!(rows[0].date, date("2026-03-01"));
+    assert!(rows[1..].iter().all(|r| r.date == date("2026-03-02")));
+
+    let utc_rows = commit_rows(&ds, &period());
+    assert!(utc_rows.iter().all(|r| r.date == date("2026-03-01")));
+
+    // A period that ends at local midnight in Tokyo leaves the 00:30 commits out.
+    let day = options(
+        "2026-02-28T15:00:00Z",
+        "2026-03-01T15:00:00Z",
+        zone("Asia/Tokyo"),
+    );
+    let rows = commit_rows(&ds, &day);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].date, date("2026-03-01"));
+}
+
 #[test]
 fn activity_rows_list_own_events_and_feedback_received_in_order() {
     let ds = world();

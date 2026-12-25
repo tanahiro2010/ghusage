@@ -35,8 +35,8 @@ Coverage: complete  (last sync: 2026-11-21 19:20)
 ## Features
 
 - **Period reports**: overview, daily, weekly (Monday weeks), monthly, yearly
-  (calendar months), per repository, pull requests, reviews, comments and
-  issues.
+  (calendar months), per repository, pull requests, reviews, comments,
+  issues and a list of your commits.
 - **Pull request detail**: `ghusage pr <url> --timeline` shows commits,
   reviews, inline and conversation comments, review threads, force pushes,
   review requests, labels, merges and CI results of a single pull request in
@@ -163,6 +163,7 @@ show the cached data.
 | `reviews` | Reviews you submitted and reviews you received |
 | `comments` | Comments you wrote and comments on your pull requests |
 | `issues` | Issues you opened, closed or reopened |
+| `commits` | Your commits with date, repository, short SHA and message headline |
 | `pr <URL>` | Detail and timeline of one pull request |
 | `tui` | Interactive terminal UI |
 | `sync` | Fetch data from GitHub into the local cache |

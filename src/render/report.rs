@@ -9,6 +9,7 @@ pub(crate) fn report(r: &Report, kind: ReportKind, details: bool, style: Style) 
         ReportKind::Reviews => render_reviews(&mut out, r, &zone, style),
         ReportKind::Comments => render_comments(&mut out, r, &zone, style),
         ReportKind::Issues => render_issues(&mut out, r, &zone, style),
+        ReportKind::Commits => render_commits(&mut out, r, &zone, style),
     }
     out.push('\n');
     out.push_str(&coverage_lines(&r.coverage, r.synced_at, &zone, style));
@@ -261,4 +262,30 @@ fn render_issues(out: &mut String, r: &Report, zone: &Zone, style: Style) {
         }
         out.push_str(&tb.render(style));
     }
+}
+
+fn render_commits(out: &mut String, r: &Report, zone: &Zone, style: Style) {
+    out.push_str(&header(r, zone, "Commits", style));
+    let s = &r.metrics;
+    out.push_str(&kv(&[(
+        "Commits",
+        format!("{} ({} merge)", s.commits, s.merge_commits),
+    )]));
+    let rows = r.commits.as_deref().unwrap_or(&[]);
+    if rows.is_empty() {
+        return;
+    }
+    out.push('\n');
+    let mut tb = Table::new(&["Committed", "Repository", "SHA", "Message"])
+        .limit(1, 32)
+        .limit(3, 72);
+    for c in rows {
+        tb.row(vec![
+            zone.format(c.committed_at, "%Y-%m-%d %H:%M"),
+            c.repository.clone(),
+            ghusage_core::commit::short_sha(c.sha.as_deref().unwrap_or("-")).to_string(),
+            c.message_headline.clone().unwrap_or_default(),
+        ]);
+    }
+    out.push_str(&tb.render(style));
 }

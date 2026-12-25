@@ -10,6 +10,7 @@ pub fn report_csv(r: &Report, kind: ReportKind) -> String {
         ReportKind::Reviews => write_review_csv(&mut w, r, overall),
         ReportKind::Comments => write_comment_csv(&mut w, r, overall),
         ReportKind::Issues => write_issue_csv(&mut w, r, overall),
+        ReportKind::Commits => write_commit_csv(&mut w, r, overall),
     }
     finish(w)
 }
@@ -116,6 +117,18 @@ fn write_issue_csv(w: &mut csv::Writer<Vec<u8>>, r: &Report, overall: &str) {
         w.write_record([
             i.repository.clone(), i.number.to_string(), text(&i.title), i.is_open.to_string(), i.opened_in_period.to_string(),
             i.closed_in_period.to_string(), i.reopened_in_period.to_string(), i.url.clone(), overall.to_string(),
+        ])
+        .ok();
+    }
+}
+
+fn write_commit_csv(w: &mut csv::Writer<Vec<u8>>, r: &Report, overall: &str) {
+    w.write_record(["date", "committed_at", "repository", "short_sha", "sha", "message", "merge_commit", "url", "period_coverage"]).ok();
+    for c in r.commits.iter().flatten() {
+        let sha = c.sha.as_deref().unwrap_or_default();
+        w.write_record([
+            c.date.to_string(), c.committed_at.to_string(), c.repository.clone(), ghusage_core::commit::short_sha(sha).to_string(), sha.to_string(),
+            text(c.message_headline.as_deref().unwrap_or_default()), c.is_merge_commit.to_string(), opt(c.url.clone()), overall.to_string(),
         ])
         .ok();
     }

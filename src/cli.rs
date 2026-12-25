@@ -163,6 +163,8 @@ pub(crate) enum Command {
     Comments,
     /// Issues you opened, closed or reopened.
     Issues,
+    /// Your commits with date, repository, short SHA and the first line of the message.
+    Commits,
     /// Detail and timeline of one pull request.
     Pr(PrArgs),
     /// One commit: message, author, parents, changed files and (with --patch) its diff.

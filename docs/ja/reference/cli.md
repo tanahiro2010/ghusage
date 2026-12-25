@@ -20,6 +20,7 @@ ghusage [OPTIONS] [COMMAND]
 | `reviews` | 自分が提出したレビューと、自分が受けたレビュー | 直近 7 日 |
 | `comments` | 自分が書いたコメントと、自分のプルリクエストに付いたコメント | 直近 7 日 |
 | `issues` | 自分が作成・クローズ・再オープンした Issue | 直近 7 日 |
+| `commits` | 自分のコミットの日付、リポジトリ、短い SHA、メッセージの1行目 | 直近 7 日 |
 | `pr <URL>` | 1つのプルリクエストの詳細とタイムライン | (期間に依存しません) |
 | `commit <COMMIT>` | 1 つのコミット。メッセージ、作者とコミッター、親コミット、変更ファイル。`--patch` を付けると diff も出す | (期間に依存しません) |
 | `tui` | 対話型のターミナル UI | 直近 30 日 |
@@ -33,7 +34,7 @@ ghusage [OPTIONS] [COMMAND]
 
 ### レポートのコマンド {#report-commands}
 
-`overview`、`daily`、`weekly`、`monthly`、`yearly`、`repos`、`prs`、`reviews`、`comments`、`issues` は、期間のうちまだ取得していない範囲を同期してから(`--offline` のときを除く)、レポートとそのカバレッジを表示します。それぞれの数値の意味は[指標の定義](./metrics.md)を参照してください。
+`overview`、`daily`、`weekly`、`monthly`、`yearly`、`repos`、`prs`、`reviews`、`comments`、`issues`、`commits` は、期間のうちまだ取得していない範囲を同期してから(`--offline` のときを除く)、レポートとそのカバレッジを表示します。それぞれの数値の意味は[指標の定義](./metrics.md)を参照してください。
 
 - `overview`: 期間の概要と、上位 5 つのリポジトリ。
 - `daily` / `weekly` / `monthly` / `yearly`: 暦の区切りごとに1行と、合計の行。週は ISO 週番号(`2026-W47`)、月は `2026-11` の形で表示します。
@@ -41,6 +42,7 @@ ghusage [OPTIONS] [COMMAND]
 - `reviews`: 状態ごとの件数に続けて、自分が提出したレビューと、自分のプルリクエストにほかの人が提出したレビュー。
 - `comments`: 種類ごとの件数に続けて、自分が書いたコメントと、自分のプルリクエストで受けたコメントの一つひとつ。
 - `issues`: 件数、自分が作成した Issue のうちオープンなものの数(現在の状態)、期間内に自分が作成・クローズ・再オープンした Issue の一つひとつ。
+- `commits`: コミットの数と、`metrics.commits` で数えたコミットを1件1行で表示します。各行はコミットした時刻、リポジトリ、短い SHA、メッセージの1行目です。コミットした時刻、リポジトリ、SHA の順に並びます。期間と全体のオプションによる絞り込み(`--repo`、`--owner`、`--visibility`、`--ownership`、`--public-only`、`--timezone`、`--commit-date`)は、ほかのレポートと同じように効きます。単独でもプルリクエストの中でも見つかったコミットは1行だけです。キャッシュにはメッセージの1行目しか保存しないので、メッセージ全体は [`commit`](#commit) で確認してください。
 
 ### `prs`
 

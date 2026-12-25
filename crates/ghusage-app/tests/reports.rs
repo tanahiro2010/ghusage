@@ -1222,7 +1222,7 @@ fn json_output_matches_documented_schema() {
         assert_keys(&s["ci"], &["passed", "failed", "pending", "other"]);
     };
 
-    let kinds: [(ReportKind, &[&str]); 9] = [
+    let kinds: [(ReportKind, &[&str]); 10] = [
         (ReportKind::Overview, &[]),
         (ReportKind::Breakdown(Granularity::Day), &["granularity"]),
         (ReportKind::Breakdown(Granularity::Week), &["granularity"]),
@@ -1242,6 +1242,7 @@ fn json_output_matches_documented_schema() {
         ),
         (ReportKind::Comments, &["comments"]),
         (ReportKind::Issues, &["issues"]),
+        (ReportKind::Commits, &["commits"]),
     ];
     for (kind, extra) in kinds {
         let v = serde_json::to_value(report::build(&ds, &ctx(false), kind)).unwrap();
@@ -1413,6 +1414,26 @@ fn json_output_matches_documented_schema() {
         ],
     );
 
+    let cs = serde_json::to_value(report::build(&ds, &ctx(false), ReportKind::Commits)).unwrap();
+    let commits = cs["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_keys(
+        &commits[0],
+        &[
+            "event_id",
+            "sha",
+            "committed_at",
+            "date",
+            "repository",
+            "is_merge_commit",
+            "url",
+            "message_headline",
+        ],
+    );
+    // Not cached: null, not omitted.
+    assert!(commits[0]["message_headline"].is_null());
+    assert_eq!(commits[0]["date"], "2026-11-01");
+
     let d = serde_json::to_value(report::pr_report(&ds, "PR_2", &[], Zone::utc(), false).unwrap())
         .unwrap();
     assert_keys(
@@ -1501,6 +1522,7 @@ fn building_from_an_owned_dataset_gives_the_same_report() {
         ReportKind::Reviews,
         ReportKind::Comments,
         ReportKind::Issues,
+        ReportKind::Commits,
     ];
     let ds = dataset();
     let mut filtered = ctx(true);
@@ -1516,4 +1538,107 @@ fn building_from_an_owned_dataset_gives_the_same_report() {
             );
         }
     }
+}
+
+/// My commits in the public and the private repository, with messages
+/// that try to break the terminal and the CSV.
+fn commit_dataset() -> Dataset {
+    let base = dataset();
+    let mut events = base.events.clone();
+    for e in &mut events {
+        if e.event_id.0 == "c1" {
+            e.meta.message_headline = Some("Fix \"parser\", again\u{1b}[31m red\u{7}".into());
+        }
+    }
+    let mut formula = ev(
+        "c2",
+        EventType::CommitAuthored,
+        me(),
+        "R_pub",
+        None,
+        t(3, 23),
+    );
+    formula.meta.sha = Some("0123456789abcdef".into());
+    formula.meta.message_headline = Some("=HYPERLINK(\"http://evil\")".into());
+    let mut private = ev(
+        "c3",
+        EventType::CommitAuthored,
+        me(),
+        "R_priv",
+        None,
+        t(2, 8),
+    );
+    private.meta.sha = Some("fedcba9876543210".into());
+    private.meta.message_headline = Some("Launch secret plans".into());
+    // The same commit seen twice (search and default branch).
+    events.extend([formula, private.clone(), private]);
+    Dataset::new(
+        base.subject.clone(),
+        true,
+        base.repositories.values().cloned(),
+        base.pull_requests.values().cloned(),
+        vec![],
+        vec![],
+        events,
+        base.coverage,
+    )
+}
+
+#[test]
+fn commit_list_counts_each_commit_once_and_matches_the_summary() {
+    let ds = commit_dataset();
+    let r = report::build(&ds, &ctx(false), ReportKind::Commits);
+    let rows = r.commits.as_ref().unwrap();
+    let ids: Vec<&str> = rows.iter().map(|c| c.event_id.as_str()).collect();
+    assert_eq!(ids, vec!["c1", "c3", "c2"]);
+    assert_eq!(rows.len() as u64, r.metrics.commits);
+}
+
+#[test]
+fn commit_list_hides_private_messages_unless_included() {
+    let ds = commit_dataset();
+    let red = report::build(&ds, &ctx(true), ReportKind::Commits);
+    let json = serde_json::to_string(&red).unwrap();
+    assert!(!json.contains("Launch secret plans"));
+    assert!(!json.contains("secret-plans"));
+    assert_eq!(red.commits.as_ref().unwrap().len(), 3);
+    let csv = csv_out::report_csv(&red, ReportKind::Commits);
+    assert!(!csv.contains("Launch secret plans"));
+
+    let plain = report::build(&ds, &ctx(false), ReportKind::Commits);
+    let csv = csv_out::report_csv(&plain, ReportKind::Commits);
+    assert!(csv.contains("Launch secret plans"));
+}
+
+#[test]
+fn commit_csv_quotes_messages_and_strips_control_characters() {
+    let ds = commit_dataset();
+    let mut c = ctx(false);
+    c.zone = Zone::parse("Asia/Tokyo").unwrap();
+    let r = report::build(&ds, &c, ReportKind::Commits);
+    let csv = csv_out::report_csv(&r, ReportKind::Commits);
+    assert!(!csv.contains('\u{1b}'));
+    assert!(!csv.contains('\u{7}'));
+    let lines: Vec<&str> = csv.lines().collect();
+    // Only commit coverage is recorded, so the period is partial.
+    assert_eq!(
+        lines,
+        vec![
+            "date,committed_at,repository,short_sha,sha,message,merge_commit,url,period_coverage",
+            "2026-11-01,2026-11-01T10:00:00Z,me/public-tool,abc,abc,\"Fix \"\"parser\"\", again red\",false,https://github.com/x/c1,partial",
+            "2026-11-02,2026-11-02T08:00:00Z,acme/secret-plans,fedcba9,fedcba9876543210,Launch secret plans,false,https://github.com/x/c3,partial",
+            // 23:00Z on 11-03 is 11-04 in Tokyo.
+            "2026-11-04,2026-11-03T23:00:00Z,me/public-tool,0123456,0123456789abcdef,\"'=HYPERLINK(\"\"http://evil\"\")\",false,https://github.com/x/c2,partial",
+        ]
+    );
+    let mut rd = csv::Reader::from_reader(csv.as_bytes());
+    let messages: Vec<String> = rd.records().map(|r| r.unwrap()[5].to_string()).collect();
+    assert_eq!(
+        messages,
+        vec![
+            "Fix \"parser\", again red",
+            "Launch secret plans",
+            "'=HYPERLINK(\"http://evil\")"
+        ]
+    );
 }

@@ -20,7 +20,7 @@ ghusage prs --format csv > prs.csv
 
 ## レポートのオブジェクト {#report-object}
 
-期間を対象にするレポート(`overview`、`daily`、`weekly`、`monthly`、`yearly`、`repos`、`prs`、`reviews`、`comments`、`issues`)は、次のルートフィールドを持つ JSON オブジェクトを1つ出力します。
+期間を対象にするレポート(`overview`、`daily`、`weekly`、`monthly`、`yearly`、`repos`、`prs`、`reviews`、`comments`、`issues`、`commits`)は、次のルートフィールドを持つ JSON オブジェクトを1つ出力します。
 
 | フィールド | 型 | 説明 |
 |---|---|---|
@@ -45,6 +45,7 @@ ghusage prs --format csv > prs.csv
 | `reviews` | `reviews_submitted`、`reviews_received`([ReviewRow](#reviewrow) の配列) |
 | `comments` | `comments`([CommentRow](#commentrow) の配列) |
 | `issues` | `issues`([IssueRow](#issuerow) の配列) |
+| `commits` | `commits`([CommitRow](#commitrow) の配列) |
 
 各件数の定義は[指標の定義](./metrics.md)にあります。
 
@@ -228,6 +229,21 @@ ghusage prs --format csv > prs.csv
 
 リポジトリと番号の順に並びます。
 
+### CommitRow
+
+| フィールド | 説明 |
+|---|---|
+| `event_id` | 変わらないイベントの識別子 |
+| `sha` | コミットの SHA(全桁)、または `null` |
+| `committed_at` | コミットした時刻 |
+| `date` | `committed_at` の、レポートのタイムゾーンでの日付(`YYYY-MM-DD`) |
+| `repository` | コミットのリポジトリ |
+| `is_merge_commit` | 親が2つ以上あるコミットか |
+| `url` | コミットへのリンク、または `null` |
+| `message_headline` | コミットメッセージの1行目。キャッシュにないときと、リポジトリを伏せたとき([private リポジトリ](#private-repositories)を参照)は `null` |
+
+`metrics.commits` で数えたコミットを1件1行で、`committed_at`、リポジトリ、SHA の順に並べます。単独でもプルリクエストの中でも見つかったコミットは1行だけです。同じ SHA が2つのリポジトリにあれば2行になります。キャッシュにはメッセージの1行目しか保存しないので、メッセージ全体は `ghusage commit` で確認してください。
+
 ## プルリクエストの詳細(`ghusage pr`) {#pull-request-detail-ghusage-pr}
 
 | フィールド | 説明 |
@@ -375,6 +391,14 @@ created_at,author,kind,written_by_you,repository,pr_number,edited,url,period_cov
 repository,number,title,open,opened_in_period,closed_in_period,reopened_in_period,url,period_coverage
 ```
 
+### commits
+
+```text
+date,committed_at,repository,short_sha,sha,message,merge_commit,url,period_coverage
+```
+
+`date` はレポートのタイムゾーンでの日付、`short_sha` は `sha` の先頭 7 文字、`message` はコミットメッセージの1行目です。
+
 ### pr
 
 プルリクエストのタイムラインを、イベントごとに1行で出力します。
@@ -397,6 +421,7 @@ error: --format csv is not available for this command; use table or json
 |---|---|
 | リポジトリ名 | `<owner>/repo-<8 hex characters>`。owner は、自分が所有するリポジトリでは自分のログイン名、それ以外では `private` です。後ろの部分はリポジトリ ID から作るので、実行するたびに変わることはありません |
 | プルリクエストと Issue のタイトル | `[private]` |
+| コミットメッセージの1行目(`commits`) | JSON では `null`、CSV では空 |
 | プルリクエストと Issue の URL | 空文字列 |
 | レビュー、コメント、イベントの URL、リポジトリの URL | `null` |
 | レビュースレッドのファイルパス、ラベル名とマイルストーン名、変更前のタイトル、CI のチェック名 | 削除 |

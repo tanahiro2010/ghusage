@@ -33,7 +33,7 @@ names, titles and URLs. See [Private repositories](#private-repositories).
 ## Report object
 
 All period reports (`overview`, `daily`, `weekly`, `monthly`, `yearly`, `repos`, `prs`,
-`reviews`, `comments`, `issues`) print one JSON object with these root fields:
+`reviews`, `comments`, `issues`, `commits`) print one JSON object with these root fields:
 
 | Field | Type | Description |
 |---|---|---|
@@ -58,6 +58,7 @@ Command-specific fields:
 | `reviews` | `reviews_submitted`, `reviews_received` (arrays of [ReviewRow](#reviewrow)) |
 | `comments` | `comments` (array of [CommentRow](#commentrow)) |
 | `issues` | `issues` (array of [IssueRow](#issuerow)) |
+| `commits` | `commits` (array of [CommitRow](#commitrow)) |
 
 Definitions of every count are in [Metric definitions](./metrics.md).
 
@@ -258,6 +259,25 @@ time order.
 
 Ordered by repository and number.
 
+### CommitRow
+
+| Field | Description |
+|---|---|
+| `event_id` | Stable event identifier |
+| `sha` | Full commit SHA, or `null` |
+| `committed_at` | Commit time |
+| `date` | Calendar date of `committed_at` in the report time zone (`YYYY-MM-DD`) |
+| `repository` | Repository of the commit |
+| `is_merge_commit` | Whether the commit has more than one parent |
+| `url` | Link to the commit, or `null` |
+| `message_headline` | First line of the commit message, or `null` when it is not cached or the repository is hidden (see [Private repositories](#private-repositories)) |
+
+One row per commit counted in `metrics.commits`, ordered by `committed_at`,
+then repository, then SHA. A commit seen both on its own and inside a pull
+request is listed once; the same SHA in two repositories is two rows. Only
+the first line of the message is cached; `ghusage commit` shows the full
+message.
+
 ## Pull request detail (`ghusage pr`)
 
 | Field | Description |
@@ -422,6 +442,15 @@ created_at,author,kind,written_by_you,repository,pr_number,edited,url,period_cov
 repository,number,title,open,opened_in_period,closed_in_period,reopened_in_period,url,period_coverage
 ```
 
+### commits
+
+```text
+date,committed_at,repository,short_sha,sha,message,merge_commit,url,period_coverage
+```
+
+`date` is the calendar date in the report time zone, `short_sha` the first
+7 characters of `sha`, and `message` the first line of the commit message.
+
 ### pr
 
 The timeline of the pull request, one row per event:
@@ -448,6 +477,7 @@ way.
 |---|---|
 | Repository name | `<owner>/repo-<8 hex characters>`, where the owner is your login for repositories you own and `private` otherwise. The suffix is derived from the repository ID, so it is stable across runs |
 | Pull request and issue titles | `[private]` |
+| Commit message headlines (`commits`) | `null` in JSON, empty in CSV |
 | Pull request and issue URLs | empty string |
 | Review, comment and event URLs, repository URLs | `null` |
 | Review thread file paths, label and milestone names, previous titles, CI check names | removed |
