@@ -4,8 +4,9 @@
 //! succeeds, a request gives up after three limits in a row, and once a
 //! request gives up on a rate limit, nothing more of that resource is sent.
 //! Requests of the other resources are never held. Once a response
-//! reports that little of a resource's quota is left, its requests are
-//! spread until the reset instead of running into the limit.
+//! reports that a resource's quota is nearly used up, its last requests
+//! are spread until the reset instead of running into the limit. A quota
+//! that is low but lasts the requests holds nothing.
 
 mod common;
 
@@ -400,7 +401,7 @@ async fn a_low_quota_spreads_the_requests_until_the_reset() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plentiful_quota_adds_no_delay() {
     let s = setup().await;
-    // 12% left, above the tenth that starts the spreading. Spread over the
+    // 12% left, far above the last 50 that are spread. Spread over the
     // minute to the reset, the requests would go out 100 ms apart.
     s.queue_rest(vec![core_quota(600, 5000, 60)]);
     s.user("a").await.unwrap().0.unwrap();
@@ -412,6 +413,38 @@ async fn a_plentiful_quota_adds_no_delay() {
     assert_eq!(later.len(), 8);
     assert!(spread(later) < Duration::from_millis(300), "{later:?}");
     assert_eq!(s.client.stats().rate_limit_waits, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_low_quota_that_lasts_the_sync_adds_no_delay() {
+    let s = setup().await;
+    // 8% left, ten minutes to the reset: far more than these requests need.
+    // Spread until the reset, they would go out 1.5 s apart.
+    s.queue_rest(vec![core_quota(400, 5000, 600)]);
+    s.user("a").await.unwrap().0.unwrap();
+    let tasks: Vec<_> = (0..8).map(|_| s.user("b")).collect();
+    for t in tasks {
+        t.await.unwrap().0.unwrap();
+    }
+    let later = &s.arrivals("/users/")[1..];
+    assert_eq!(later.len(), 8);
+    assert!(spread(later) < Duration::from_millis(300), "{later:?}");
+    assert_eq!(s.client.stats().rate_limit_waits, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_left_with_a_distant_reset_does_not_wait_ahead() {
+    let s = setup().await;
+    // The reset is two minutes away, longer than the gate holds a request
+    // for a low quota: the next request goes out at once and the limit is
+    // handled if GitHub reports it.
+    s.queue_rest(vec![core_quota(0, 5000, 120)]);
+    s.user("a").await.unwrap().0.unwrap();
+    s.user("b").await.unwrap().0.unwrap();
+    let arrivals = s.arrivals("/users/");
+    assert_eq!(arrivals.len(), 2);
+    let gap = arrivals[1].at - arrivals[0].at;
+    assert!(gap < Duration::from_millis(300), "{gap:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

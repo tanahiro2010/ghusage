@@ -224,9 +224,9 @@ impl Resource {
 /// frees up.
 ///
 /// Before any limit is hit, the gate also paces requests once a response
-/// reports that little of the resource's quota is left (see [`Quota`]):
-/// the remaining requests are spread until the quota resets instead of
-/// running into the limit.
+/// reports that the resource's quota is nearly used up (see [`Quota`]):
+/// the last requests are spread until the quota resets instead of running
+/// into the limit.
 ///
 /// The gate also counts secondary limits in a row, to make each wait
 /// longer than the last until a request succeeds, and is stopped once a
@@ -247,13 +247,17 @@ struct Quota {
     remaining: u64,
     /// The quota of the whole window.
     limit: u64,
+    /// The requests left at which the spreading starts.
+    reserve: u64,
     /// When this was reported.
     seen: Instant,
 }
 
-/// Below this share of its quota (one tenth), a resource's requests are
+/// The last requests of a quota, at most this share of it (one tenth), are
 /// spread until the reset.
-const LOW_QUOTA_DIVISOR: u64 = 10;
+const MAX_RESERVE_DIVISOR: u64 = 10;
+/// At least this share of a quota (one hundredth) is spread until the reset.
+const MIN_RESERVE_DIVISOR: u64 = 100;
 /// Longest spacing for a low quota. The requests still go out, and the
 /// limit itself is handled when it is hit, rather than holding a request
 /// without a word for most of an hour.
@@ -261,7 +265,8 @@ const MAX_QUOTA_SPACING: Duration = Duration::from_secs(60);
 
 impl Quota {
     /// Reads the quota from the `x-ratelimit-*` headers of a response.
-    fn from_headers(headers: &HeaderMap, now: Instant) -> Option<Self> {
+    /// `concurrency` is how many requests can be in flight at once.
+    fn from_headers(headers: &HeaderMap, now: Instant, concurrency: usize) -> Option<Self> {
         let number = |name| header_str(headers, name)?.trim().parse::<u64>().ok();
         let remaining = number("x-ratelimit-remaining")?;
         let limit = number("x-ratelimit-limit")?;
@@ -274,8 +279,21 @@ impl Quota {
             reset: now + until,
             remaining,
             limit,
+            reserve: Self::reserve(limit, concurrency),
             seen: now,
         })
+    }
+
+    /// How many requests are left when the spreading starts: two rounds of
+    /// requests in flight, or a hundredth of the quota if that is more, but
+    /// never more than a tenth of it. Until then nothing is held, so a sync
+    /// that does not use up the quota is never slowed down.
+    fn reserve(limit: u64, concurrency: usize) -> u64 {
+        let in_flight = u64::try_from(concurrency).unwrap_or(u64::MAX);
+        in_flight
+            .saturating_mul(2)
+            .max(limit / MIN_RESERVE_DIVISOR)
+            .min(limit / MAX_RESERVE_DIVISOR)
     }
 
     /// Whether this report replaces `old`: a later window, or less left in
@@ -293,13 +311,13 @@ impl Quota {
     }
 
     /// How far apart requests are sent at `now`: the time to the reset
-    /// shared by the requests left, while fewer than a tenth of the quota
-    /// is left, at most [`MAX_QUOTA_SPACING`]. With nothing left, the time
-    /// to the reset and a second, if that is not longer. `None` when the
-    /// quota is plentiful or already reset, or when the wait would be
+    /// shared by the requests left, once no more than the reserve is left,
+    /// at most [`MAX_QUOTA_SPACING`]. With nothing left, the time
+    /// to the reset and a second, if that is not longer. `None` when more
+    /// than the reserve is left or the quota already reset, or when the wait would be
     /// longer: the limit is then handled when it is hit.
     fn spacing(&self, now: Instant) -> Option<Duration> {
-        let low = self.remaining.saturating_mul(LOW_QUOTA_DIVISOR) < self.limit;
+        let low = self.remaining <= self.reserve;
         if !low || now >= self.reset {
             return None;
         }
@@ -341,9 +359,9 @@ impl RateLimitGate {
 
     /// Records the quota a successful response reports. Logs when the
     /// requests start being spread.
-    fn observe(&self, resource: Resource, headers: &HeaderMap) {
+    fn observe(&self, resource: Resource, headers: &HeaderMap, concurrency: usize) {
         let now = Instant::now();
-        let Some(quota) = Quota::from_headers(headers, now) else {
+        let Some(quota) = Quota::from_headers(headers, now, concurrency) else {
             return;
         };
         let mut s = self.state();
@@ -361,7 +379,7 @@ impl RateLimitGate {
                 remaining = quota.remaining,
                 limit = quota.limit,
                 spacing_ms = millis(spacing),
-                "little rate limit left; spreading requests until the reset"
+                "rate limit nearly used up; spreading requests until the reset"
             );
         }
     }
@@ -751,7 +769,7 @@ impl Transport {
     /// in the debug log.
     ///
     /// Every request passes the [`RateLimitGate`] of its resource. Once a
-    /// response reports less than a tenth of a resource's quota left, its
+    /// response reports that a resource's quota is nearly used up, its last
     /// requests are spread until the reset. A rate limit on one request
     /// holds all requests of the resource. After the
     /// wait they are paced two backoff bases apart (two seconds by default,
@@ -811,7 +829,8 @@ impl Transport {
                 Decision::Done(r) => {
                     self.gate(resource).succeeded(wave);
                     let named = Resource::named(&r.headers).unwrap_or(resource);
-                    self.gate(named).observe(named, &r.headers);
+                    self.gate(named)
+                        .observe(named, &r.headers, self.config.concurrency);
                     return Ok(r);
                 }
                 Decision::Fail(e) => return Err(e),
@@ -1504,5 +1523,73 @@ mod tests {
     fn truncate_keeps_short_strings() {
         assert_eq!(truncate("abc", 5), "abc");
         assert_eq!(truncate("abcdef", 3), "abc…");
+    }
+
+    /// A quota reported at `seen`, resetting `reset_in` later.
+    fn quota(seen: Instant, reset_in: Duration, remaining: u64, limit: u64) -> Quota {
+        Quota {
+            reset: seen + reset_in,
+            remaining,
+            limit,
+            reserve: Quota::reserve(limit, 8),
+            seen,
+        }
+    }
+
+    #[test]
+    fn a_report_of_a_later_window_replaces_an_earlier_one() {
+        let now = Instant::now();
+        let earlier = quota(now, Duration::from_secs(600), 100, 5000);
+        let later = quota(now, Duration::from_mins(20), 4000, 5000);
+        assert!(later.newer_than(&earlier));
+        assert!(!earlier.newer_than(&later));
+    }
+
+    #[test]
+    fn in_the_same_window_the_report_with_less_left_wins() {
+        let now = Instant::now();
+        let more = quota(now, Duration::from_secs(600), 40, 5000);
+        // Reset times are whole seconds, so the same window can be a second
+        // apart.
+        let less = quota(now, Duration::from_secs(601), 30, 5000);
+        assert!(less.newer_than(&more));
+        assert!(!more.newer_than(&less));
+    }
+
+    #[test]
+    fn the_reserve_is_two_rounds_of_requests_or_a_hundredth_but_at_most_a_tenth() {
+        assert_eq!(Quota::reserve(5000, 8), 50);
+        assert_eq!(Quota::reserve(5000, 16), 50);
+        assert_eq!(Quota::reserve(1000, 16), 32);
+        assert_eq!(Quota::reserve(30, 8), 3);
+    }
+
+    #[test]
+    fn requests_are_spread_only_over_the_reserve() {
+        let now = Instant::now();
+        let until = Duration::from_secs(500);
+        assert_eq!(quota(now, until, 51, 5000).spacing(now), None);
+        assert_eq!(
+            quota(now, until, 50, 5000).spacing(now),
+            Some(Duration::from_secs(10))
+        );
+        // After the reset the quota no longer holds anything.
+        assert_eq!(quota(now, until, 50, 5000).spacing(now + until), None);
+    }
+
+    #[test]
+    fn the_spacing_is_capped_at_a_minute() {
+        let now = Instant::now();
+        let q = quota(now, Duration::from_mins(50), 1, 5000);
+        assert_eq!(q.spacing(now), Some(MAX_QUOTA_SPACING));
+    }
+
+    #[test]
+    fn nothing_left_waits_for_a_near_reset_only() {
+        let now = Instant::now();
+        let near = quota(now, Duration::from_secs(30), 0, 5000);
+        assert_eq!(near.spacing(now), Some(Duration::from_secs(31)));
+        let far = quota(now, Duration::from_secs(120), 0, 5000);
+        assert_eq!(far.spacing(now), None);
     }
 }

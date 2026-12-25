@@ -421,12 +421,14 @@ deleting a repository that was already in the account's cache.
   rate-limit error. Secondary rate limits and `Retry-After` are honored.
   A rate limit holds every request of the same kind (REST, search or
   GraphQL), and a request gives up after three rate limits in a row.
-- Once a response reports that less than a tenth of a kind's rate limit is
-  left, `ghusage` spreads the following requests of that kind evenly until
-  the reset instead of using up the rest at once. A sync with plenty of rate
-  limit left is not slowed down. The rate limit is shared with every other
-  tool that uses the same token, so a sync started while another tool used
-  most of it can take until the reset.
+- Once a response reports that a kind's rate limit is nearly used up (at most
+  a hundredth of it or twice `--jobs` requests left, whichever is more, but
+  never more than a tenth), `ghusage` spreads the last requests of that kind
+  evenly until the reset instead of running into the limit. Until then no
+  request is held, so a sync that does not use up the rate limit is not
+  slowed down. The rate limit is shared with every other tool that uses the
+  same token, so a sync that uses up what another tool left can take until
+  the reset.
 - Pull requests, commits and issues are synced at the same time. If one of
   them fails as a whole, for example because its search keeps failing (a
   rate limit too far away, or an error that persists after the retries),
