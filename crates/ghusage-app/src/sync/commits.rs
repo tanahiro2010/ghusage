@@ -298,6 +298,10 @@ fn commit_sha(c: &CommitRecord) -> Option<&str> {
 /// Both sources produce the same event ids, so a commit found by both is
 /// stored once. In repositories that are not [`Related`], search results
 /// are used as they are, without listing, and copies are left out.
+///
+/// The default branches of repositories the cache already links to a range
+/// are listed right away, before the repository list arrives (see
+/// [`EarlyListings`]).
 async fn sync_commits(
     sh: &Shared<'_, '_, '_>,
     ranges: &[Period],
@@ -305,7 +309,39 @@ async fn sync_commits(
     cached_issue_repos: &HashSet<String>,
     pr_repos: tokio::sync::oneshot::Receiver<Vec<RepositoryRef>>,
     issue_repos: tokio::sync::oneshot::Receiver<Vec<RepositoryRef>>,
+    known_repos: HashMap<String, Repository>,
+) -> Result<()> {
+    let (early, jobs) =
+        EarlyListings::plan(sh, ranges, cached_prs, cached_issue_repos, &known_repos)?;
+    let listing = list_early(sh, jobs);
+    let synced = sync_listed_commits(
+        sh,
+        ranges,
+        cached_prs,
+        cached_issue_repos,
+        pr_repos,
+        issue_repos,
+        known_repos,
+        &early,
+    );
+    // The early listings are not waited for once the commits are synced:
+    // the rest were not needed. Both are boxed to keep the sync future small.
+    let (synced, listing) = (Box::pin(synced), Box::pin(listing));
+    match futures::future::select(synced, listing).await {
+        futures::future::Either::Left((result, _)) => result,
+        futures::future::Either::Right(((), synced)) => synced.await,
+    }
+}
+
+async fn sync_listed_commits(
+    sh: &Shared<'_, '_, '_>,
+    ranges: &[Period],
+    cached_prs: &[CachedPr],
+    cached_issue_repos: &HashSet<String>,
+    pr_repos: tokio::sync::oneshot::Receiver<Vec<RepositoryRef>>,
+    issue_repos: tokio::sync::oneshot::Receiver<Vec<RepositoryRef>>,
     mut known_repos: HashMap<String, Repository>,
+    early: &EarlyListings,
 ) -> Result<()> {
     let (client, subject, opts, progress) = (sh.client, sh.subject, sh.opts, sh.progress);
     let known_repos = &mut known_repos;
@@ -347,7 +383,7 @@ async fn sync_commits(
             };
             let to_list = listable(candidates.into_values(), opts);
             let total = to_list.len();
-            list_default_branches(sh, *range, to_list, total, &mut listed).await?;
+            list_default_branches(sh, *range, to_list, total, &mut listed, early).await?;
             listings.push(listed);
         }
         Ok((pushed, listing_failure, listings))
@@ -409,6 +445,7 @@ async fn sync_commits(
             &unknown_relations,
             &related,
             known_repos,
+            early,
         )
         .await?;
     }
@@ -428,6 +465,7 @@ async fn sync_commit_range(
     unknown_relations: &[String],
     related: &Related<'_>,
     known_repos: &mut HashMap<String, Repository>,
+    early: &EarlyListings,
 ) -> Result<()> {
     let (subject, opts) = (sh.subject, sh.opts);
             // Search results in repositories not known to be related are used as
@@ -464,13 +502,7 @@ async fn sync_commit_range(
                 .entry(c.repository.id.clone())
                 .or_insert_with(|| c.repository.clone());
         }
-        let cached_pr_ids = cached_prs
-            .iter()
-            .filter(|(_, created, updated)| {
-                *created < range.end && updated.is_none_or(|u| u >= range.start)
-            })
-            .map(|(id, _, _)| id);
-        for id in pr_repo_ids.iter().chain(cached_pr_ids) {
+        for id in pr_repo_ids.iter().chain(cached_pr_repo_ids(cached_prs, range)) {
             if let Some(r) = known_repos.get(id) {
                 candidates.entry(id.clone()).or_insert_with(|| r.clone());
             }
@@ -478,7 +510,7 @@ async fn sync_commit_range(
         candidates.retain(|id, _| !listed.repository_ids.contains(id));
         let to_list = listable(candidates.into_values(), opts);
         let total = listed.done + to_list.len();
-        list_default_branches(sh, range, to_list, total, &mut listed).await?;
+        list_default_branches(sh, range, to_list, total, &mut listed, early).await?;
 
         let mut found: BTreeMap<EventId, CommitRecord> = BTreeMap::new();
         for c in items {
@@ -505,6 +537,17 @@ async fn sync_commit_range(
         )
     .await?;
     Ok(())
+}
+
+/// Repository ids of the cached pull requests that may have activity in
+/// `range`.
+fn cached_pr_repo_ids(cached_prs: &[CachedPr], range: Period) -> impl Iterator<Item = &String> {
+    cached_prs
+        .iter()
+        .filter(move |(_, created, updated)| {
+            *created < range.end && updated.is_none_or(|u| u >= range.start)
+        })
+        .map(|(id, _, _)| id)
 }
 
 /// Repositories of the repository list pushed to since the start of `range`,
@@ -542,12 +585,14 @@ struct Listings {
 
 /// Lists the subject's commits on the default branches of `repos` in
 /// `range` into `listed`, `total` being the number of listings of the range.
+/// A listing started early is used instead of listing again.
 async fn list_default_branches(
     sh: &Shared<'_, '_, '_>,
     range: Period,
     repos: Vec<Repository>,
     total: usize,
     listed: &mut Listings,
+    early: &EarlyListings,
 ) -> Result<()> {
     let (client, subject, opts, progress) = (sh.client, sh.subject, sh.opts, sh.progress);
     progress(SyncProgress::Fetching {
@@ -555,11 +600,29 @@ async fn list_default_branches(
         done: listed.done,
         total,
     });
-    let mut stream = futures::stream::iter(repos.into_iter().map(|repo| async move {
-        let res = client
-            .default_branch_commits(&repo, &subject.login, range)
-            .await;
-        (repo, res)
+    let mut stream = futures::stream::iter(repos.into_iter().map(|repo| {
+        let started = early.take(range, &repo);
+        async move {
+            let res = match started {
+                Some(started) => started.await.ok(),
+                None => None,
+            };
+            let res = match res {
+                Some(res) => res.map(|mut found| {
+                    // The same commits, with the repository as listed now.
+                    for c in &mut found.items {
+                        c.repository = repo.clone();
+                    }
+                    found
+                }),
+                None => {
+                    client
+                        .default_branch_commits(&repo, &subject.login, range)
+                        .await
+                }
+            };
+            (repo, res)
+        }
     }))
     .buffer_unordered(opts.concurrency.clamp(1, 16));
     while let Some((repo, res)) = stream.next().await {
@@ -595,4 +658,109 @@ async fn list_default_branches(
         }
     }
     Ok(())
+}
+
+/// Result of listing the commits on one default branch.
+type BranchListing = std::result::Result<ghusage_github::Fetched<Vec<CommitRecord>>, ApiError>;
+
+/// One listing to start early: its range, the repository as cached, and
+/// where its result goes.
+type EarlyJob = (Period, Repository, tokio::sync::oneshot::Sender<BranchListing>);
+
+/// A listing started early: the repository as cached, and its result.
+type StartedListing = (Repository, tokio::sync::oneshot::Receiver<BranchListing>);
+
+/// Default branch listings started before the repository list arrives, for
+/// the repositories of cached pull requests of each range, and those of
+/// cached commits that the cache relates to the subject (see
+/// [`EarlyListings::plan`]). Which repositories are listed is still decided
+/// as without them,
+/// by the repository list, commit search and pull requests. A listing
+/// started early only stands in for the listing of the same range,
+/// repository, owner and name; any other is dropped, result and error alike,
+/// so a repository that is gone or no longer pushed to is not reported.
+#[derive(Default)]
+struct EarlyListings {
+    started: RefCell<HashMap<(Period, String), StartedListing>>,
+}
+
+impl EarlyListings {
+    /// The listings to start early for `ranges`, from the cache.
+    ///
+    /// Cached commits alone do not relate a repository to the subject:
+    /// commit search also finds them in repositories that are never listed,
+    /// such as copies. Those of cached commits are listed early only when
+    /// the cache shows the subject owns the repository, can push to it, or
+    /// has pull requests or issues in it.
+    fn plan(
+        sh: &Shared<'_, '_, '_>,
+        ranges: &[Period],
+        cached_prs: &[CachedPr],
+        cached_issue_repos: &HashSet<String>,
+        known_repos: &HashMap<String, Repository>,
+    ) -> Result<(Self, Vec<EarlyJob>)> {
+        let (subject, opts) = (sh.subject, sh.opts);
+        let pr_repo_ids: HashSet<&String> = cached_prs.iter().map(|(id, _, _)| id).collect();
+        let related = |r: &Repository| {
+            r.owner.eq_ignore_ascii_case(&subject.login)
+                || (opts.subject_is_viewer
+                    && matches!(
+                        r.viewer_permission.as_deref(),
+                        Some("ADMIN" | "MAINTAIN" | "WRITE")
+                    ))
+                || pr_repo_ids.contains(&r.id)
+                || cached_issue_repos.contains(&r.id)
+        };
+        let early = Self::default();
+        let mut jobs = Vec::new();
+        for range in ranges {
+            let cached = sh.store.borrow().commits_in(&subject.login, *range)?;
+            let of_commits = cached
+                .iter()
+                .filter_map(|c| known_repos.get(&c.repository_id))
+                .filter(|r| related(r));
+            let of_prs =
+                cached_pr_repo_ids(cached_prs, *range).filter_map(|id| known_repos.get(id));
+            let repos: BTreeMap<&String, &Repository> =
+                of_commits.chain(of_prs).map(|r| (&r.id, r)).collect();
+            let repos = repos.into_values().cloned();
+            for repo in listable(repos, opts) {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                early
+                    .started
+                    .borrow_mut()
+                    .insert((*range, repo.id.clone()), (repo.clone(), rx));
+                jobs.push((*range, repo, tx));
+            }
+        }
+        Ok((early, jobs))
+    }
+
+    /// The listing started early for `repo` in `range`, if any.
+    fn take(
+        &self,
+        range: Period,
+        repo: &Repository,
+    ) -> Option<tokio::sync::oneshot::Receiver<BranchListing>> {
+        let (started, rx) = self.started.borrow_mut().remove(&(range, repo.id.clone()))?;
+        (started.owner == repo.owner && started.name == repo.name).then_some(rx)
+    }
+}
+
+/// Runs the listings of `jobs`, up to the sync's concurrency at a time.
+/// A listing no longer wanted is not started.
+async fn list_early(sh: &Shared<'_, '_, '_>, jobs: Vec<EarlyJob>) {
+    let (client, subject) = (sh.client, sh.subject);
+    futures::stream::iter(jobs.into_iter().map(|(range, repo, tx)| async move {
+        if tx.is_closed() {
+            return;
+        }
+        let res = client
+            .default_branch_commits(&repo, &subject.login, range)
+            .await;
+        drop(tx.send(res));
+    }))
+    .buffer_unordered(sh.opts.concurrency.clamp(1, 16))
+    .collect::<()>()
+    .await;
 }

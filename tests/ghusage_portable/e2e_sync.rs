@@ -1216,6 +1216,15 @@ async fn copies_found_by_search_are_skipped_and_other_search_results_kept() {
         !names.contains(&"copier/widget-copy".to_string()),
         "{names:?}"
     );
+
+    // A resync lists the same repositories: someone/patched now has a
+    // cached commit, but nothing relates it to me.
+    env.sync(&["--full"]).await.expect_code(0).assert_clean();
+    let reqs = requests(&server).await;
+    assert_eq!(request_count(&reqs, "/repos/copier/widget-copy/commits"), 0);
+    assert_eq!(request_count(&reqs, "/repos/someone/patched/commits"), 0);
+    assert_eq!(request_count(&reqs, "/repos/upstream/tool/commits"), 2);
+    assert_eq!(request_count(&reqs, "/repos/acme/widget/commits"), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1232,12 +1241,17 @@ async fn copies_already_cached_are_removed_by_a_resync() {
     env.sync(&[]).await.expect_code(0).assert_clean();
     let o = env.offline_json(&["overview"]).await.json();
     assert_eq!(o["metrics"]["commits"], 8);
+    let copy_listings =
+        |reqs: &[wiremock::Request]| request_count(reqs, "/repos/copier/widget-copy/commits");
+    assert_eq!(copy_listings(&requests(&server).await), 1);
 
     // Once it is not, a sync of the period takes out the copy of sha 1 but
-    // keeps sha 60, which search still finds there.
+    // keeps sha 60, which search still finds there. The copy is no longer
+    // listed, although its commits are cached.
     mount_base_repo_list(&server).await;
     let r = env.sync(&["--full"]).await;
     r.expect_code(0).assert_clean();
+    assert_eq!(copy_listings(&requests(&server).await), 1);
     let o = env.offline_json(&["overview"]).await.json();
     assert_eq!(o["metrics"]["commits"], 7);
     assert_eq!(coverage_status(&o, "commits"), "complete");
@@ -1256,6 +1270,7 @@ async fn copies_already_cached_are_removed_by_a_resync() {
     env.sync(&["--full"]).await.expect_code(0);
     let again = env.offline_json(&["overview"]).await.json();
     assert_eq!(again["metrics"], o["metrics"]);
+    assert_eq!(copy_listings(&requests(&server).await), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3040,4 +3055,223 @@ async fn each_repository_lookup_answer_goes_to_the_repository_it_was_asked_for()
     assert_eq!(repo("R_2current")["full_name"], "someone/current");
     // Reports hide the name of a private repository.
     assert_eq!(repo("R_3third")["visibility"], "private");
+}
+
+/// An acme repository pushed to at `pushed_at` with my commits on its
+/// default branch, numbered and dated by `commits`; commit search misses
+/// them.
+fn acme_repo(node_id: &str, name: &str, pushed_at: &str, commits: &[(u64, &str)]) -> RepoFixture {
+    let rest = rest_repo(node_id, "acme", "Organization", name, false);
+    let mine = Some((ME, ME_ID, "User"));
+    RepoFixture {
+        owner: "acme".into(),
+        name: name.into(),
+        gql: gql_repo(
+            node_id,
+            gql_actor("Organization", "acme", "O_acme"),
+            name,
+            "PUBLIC",
+            "WRITE",
+        ),
+        listed: listed_repo(&rest, "push", pushed_at),
+        default_branch: commits
+            .iter()
+            .map(|(n, at)| list_commit(&rest, &sha(*n), mine, at, 1))
+            .collect(),
+        rest,
+    }
+}
+
+/// `GET /user/repos` for `world`, answered only after `delay`.
+fn slow_repo_list(world: &World, delay: std::time::Duration) -> ResponseTemplate {
+    let mut listed: Vec<Value> = world.repos.iter().map(|r| r.listed.clone()).collect();
+    listed.sort_by(|a, b| {
+        b["pushed_at"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(a["pushed_at"].as_str().unwrap_or(""))
+    });
+    ResponseTemplate::new(200)
+        .set_body_json(Value::Array(listed))
+        .set_delay(delay)
+}
+
+/// On a resync, the default branches of repositories with cached commits
+/// are listed before the repository list arrives, and that listing is
+/// used: every repository is still listed exactly once, and the result is
+/// the same as a sync that lists them after the repository list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resync_lists_cached_repositories_before_the_repository_list_arrives() {
+    let world = World::base();
+    let server = serve(&world).await;
+    let expected = Env::new(&server);
+    expected.sync(&[]).await.expect_code(0);
+    expected
+        .sync(&["--full"])
+        .await
+        .expect_code(0)
+        .assert_clean();
+
+    reserve(&server, &world).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0).assert_clean();
+    reserve(&server, &world).await;
+    let delay = std::time::Duration::from_millis(1500);
+    let repo_list = record_arrivals(&server, "/user/repos", slow_repo_list(&world, delay)).await;
+    let listing = |r: &RepoFixture| {
+        ResponseTemplate::new(200).set_body_json(Value::Array(r.default_branch.clone()))
+    };
+    let widget = record_arrivals(
+        &server,
+        "/repos/acme/widget/commits",
+        listing(&world.repos[0]),
+    )
+    .await;
+    let secret = record_arrivals(
+        &server,
+        "/repos/acme/secret/commits",
+        listing(&world.repos[2]),
+    )
+    .await;
+    let r = env.sync(&["--full"]).await;
+    r.expect_code(0).assert_clean();
+
+    let reqs = requests(&server).await;
+    for repo in ["acme/widget", "me/dotfiles", "acme/secret"] {
+        assert_eq!(
+            request_count(&reqs, &format!("/repos/{repo}/commits")),
+            1,
+            "{repo}"
+        );
+    }
+    let answered = repo_list.lock().unwrap()[0] + delay;
+    // acme/widget has cached commits and pull requests: listed early.
+    assert!(widget.lock().unwrap()[0] < answered);
+    // acme/secret has none: listed once the repository list says so.
+    assert!(secret.lock().unwrap()[0] >= answered);
+
+    for cmd in REPORTS {
+        let a = expected.offline_json(&[cmd]).await;
+        let b = env.offline_json(&[cmd]).await;
+        a.expect_code(0);
+        b.expect_code(0);
+        assert_eq!(without_times(a.json()), without_times(b.json()), "{cmd}");
+    }
+}
+
+/// A repository with cached commits that the repository list no longer
+/// has, and that nothing else relates to the subject, is not listed: a
+/// listing started early for it is dropped, whether it found commits or
+/// failed because the repository is gone. The commits stay complete and
+/// the repository is not marked inaccessible.
+#[tokio::test(flavor = "multi_thread")]
+async fn listings_started_early_for_repositories_no_longer_listed_are_dropped() {
+    let mut world = World::base();
+    world.repos.push(acme_repo(
+        "R_gizmo",
+        "gizmo",
+        "2024-03-07T12:00:00Z",
+        &[(60, "2024-03-07T10:00:00Z")],
+    ));
+    world.repos.push(acme_repo(
+        "R_gone",
+        "gone",
+        "2024-03-06T12:00:00Z",
+        &[(61, "2024-03-06T10:00:00Z")],
+    ));
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0).assert_clean();
+    let before = env.offline_json(&["overview"]).await.json();
+    // The base 6 plus sha 60 and 61.
+    assert_eq!(before["metrics"]["commits"], 8);
+
+    // Neither repository is in the repository list any more. acme/gizmo
+    // now has one more commit of mine (sha 62), which a resync does not
+    // list; acme/gone is deleted.
+    let mut after = world.clone();
+    after.repos.truncate(3);
+    reserve(&server, &after).await;
+    let delay = std::time::Duration::from_millis(500);
+    record_arrivals(&server, "/user/repos", slow_repo_list(&after, delay)).await;
+    let mut gizmo = world.repos[3].clone();
+    let mine = Some((ME, ME_ID, "User"));
+    gizmo.default_branch.insert(
+        0,
+        list_commit(&gizmo.rest, &sha(62), mine, "2024-03-08T10:00:00Z", 1),
+    );
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/gizmo/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(Value::Array(gizmo.default_branch)))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/gone/commits"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "message": "Not Found",
+            "documentation_url": "https://docs.github.com/rest/commits/commits#list-commits",
+            "status": "404"
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let r = env.sync(&["--full"]).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["status"], "complete");
+    let reqs = requests(&server).await;
+    // Both were listed early, before the repository list arrived.
+    assert_eq!(request_count(&reqs, "/repos/acme/gizmo/commits"), 1);
+    assert_eq!(request_count(&reqs, "/repos/acme/gone/commits"), 1);
+
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"], before["metrics"]);
+    assert_eq!(coverage_status(&o, "commits"), "complete");
+    let rp = env.offline_json(&["repos"]).await.json();
+    let gone = rp["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["repository_id"] == "R_gone")
+        .unwrap_or_else(|| panic!("acme/gone missing: {rp}"));
+    assert_eq!(gone["accessible"], true);
+}
+
+/// A listing started early that the sync does not need is not waited for:
+/// the sync finishes while it is still in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resync_does_not_wait_for_listings_started_early_and_not_needed() {
+    let mut world = World::base();
+    world.repos.push(acme_repo(
+        "R_gone",
+        "gone",
+        "2024-03-06T12:00:00Z",
+        &[(61, "2024-03-06T10:00:00Z")],
+    ));
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0).assert_clean();
+
+    // acme/gone is no longer in the repository list, and its listing,
+    // started early, answers only after a long delay.
+    let mut after = world.clone();
+    after.repos.truncate(3);
+    reserve(&server, &after).await;
+    let delay = std::time::Duration::from_secs(20);
+    let gone = record_arrivals(
+        &server,
+        "/repos/acme/gone/commits",
+        ResponseTemplate::new(200)
+            .set_body_json(Value::Array(world.repos[3].default_branch.clone()))
+            .set_delay(delay),
+    )
+    .await;
+
+    let started = std::time::Instant::now();
+    let r = env.sync(&["--full"]).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["status"], "complete");
+    assert_eq!(gone.lock().unwrap().len(), 1, "listed early");
+    assert!(started.elapsed() < delay, "{:?}", started.elapsed());
 }
