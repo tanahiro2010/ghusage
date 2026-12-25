@@ -79,6 +79,11 @@ jobs:
         || (github.event_name == 'pull_request' && github.base_ref == 'release') }}
       # The default MSVC linker is slow to link the many test binaries.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
+      # Test builds keep line tables, so panics and backtraces still name
+      # files and lines, but skip the rest of the debug info. That shrinks
+      # the cached dependencies and the work of compiling and linking every
+      # test binary, which dominates the slower runners.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
         with:
