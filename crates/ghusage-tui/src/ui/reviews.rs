@@ -46,7 +46,8 @@ fn draw_reviews(f: &mut Frame<'_>, app: &App, area: Rect) {
     let flex = flex_width(table_area, &fixed);
     let pr_w = (flex * 2 / 5).max(8);
     let title_w = flex.saturating_sub(pr_w + 1).max(8);
-    let rows: Vec<Row<'_>> = vis
+    let window = table_window(app, table_area, list, vis.len(), true);
+    let rows: Vec<Row<'_>> = vis[window.clone()]
         .iter()
         .map(|&i| {
             let x = &rows_all[i];
@@ -77,5 +78,5 @@ fn draw_reviews(f: &mut Frame<'_>, app: &App, area: Rect) {
         &["Submitted", "Reviewer", "State", "PR", "Title"],
     )
     .block(block(title, true));
-    stateful_table(f, app, table_area, list, t, true);
+    stateful_table(f, app, table_area, list, t, true, &window);
 }

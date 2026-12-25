@@ -21,8 +21,9 @@ fn draw_issues(f: &mut Frame<'_>, app: &App, area: Rect) {
     if vis.is_empty() {
         return empty(f, area, title, &[&no_match(app, list)]);
     }
-    let t = issue_table(rows_all, &vis, area).block(block(title, true));
-    stateful_table(f, app, area, list, t, true);
+    let window = table_window(app, area, list, vis.len(), true);
+    let t = issue_table(rows_all, &vis[window.clone()], area).block(block(title, true));
+    stateful_table(f, app, area, list, t, true, &window);
 }
 
 fn draw_issue_detail(f: &mut Frame<'_>, app: &App, area: Rect) {
@@ -82,7 +83,8 @@ fn draw_issue_detail(f: &mut Frame<'_>, app: &App, area: Rect) {
     if vis.is_empty() {
         return empty(f, events, title, &[&no_match(app, list)]);
     }
-    let rows: Vec<Row<'_>> = vis
+    let window = table_window(app, events, list, vis.len(), true);
+    let rows: Vec<Row<'_>> = vis[window.clone()]
         .iter()
         .map(|&i| {
             let e = &r.events[i];
@@ -103,5 +105,5 @@ fn draw_issue_detail(f: &mut Frame<'_>, app: &App, area: Rect) {
         &["Time", "Actor", "Event"],
     )
     .block(block(title, true));
-    stateful_table(f, app, events, list, t, true);
+    stateful_table(f, app, events, list, t, true, &window);
 }

@@ -242,6 +242,37 @@ fn no_match(app: &App, list: ListId) -> String {
     )
 }
 
+/// The rows of `list` (of `len` rows) that a table drawn in `area` shows:
+/// from the remembered offset, scrolled so the selected row is visible, the
+/// way ratatui's `Table` scrolls. Only these rows need to be built, so a
+/// long list draws as fast as a short one.
+fn table_window(app: &App, area: Rect, list: ListId, len: usize, focused: bool) -> Range<usize> {
+    if len == 0 {
+        return 0..0;
+    }
+    // Inside the borders and below the header; every row is one line high.
+    // When no row fits, the selected row is still built so the table keeps
+    // its selection and the space for the selection marker.
+    let height = usize::from(area.height.saturating_sub(3)).max(1);
+    let last_row = len - 1;
+    let offset = app.offsets.borrow().get(&list).copied().unwrap_or(0);
+    let selected = focused.then(|| app.selected(list));
+    let mut start = offset.min(last_row);
+    if let Some(sel) = selected {
+        start = start.min(sel);
+    }
+    let mut end = (start + height).min(len);
+    if let Some(sel) = selected.map(|sel| sel.min(last_row))
+        && sel >= end
+    {
+        end = sel + 1;
+        start = end.saturating_sub(height);
+    }
+    start..end
+}
+
+/// Draws `table`, built from the rows `window` (see [`table_window`]) of
+/// `list`, and remembers where ratatui scrolled the list to.
 fn stateful_table(
     f: &mut Frame<'_>,
     app: &App,
@@ -249,14 +280,19 @@ fn stateful_table(
     list: ListId,
     table: Table<'_>,
     focused: bool,
+    window: &Range<usize>,
 ) {
     let sel = app.selected(list);
-    let offset = app.offsets.borrow().get(&list).copied().unwrap_or(0);
-    let mut state = TableState::new()
-        .with_offset(offset)
-        .with_selected(focused.then_some(sel));
+    let mut state = TableState::new().with_selected(focused.then(|| sel.saturating_sub(window.start)));
     f.render_stateful_widget(table, area, &mut state);
-    app.offsets.borrow_mut().insert(list, state.offset());
+    // ratatui leaves the offset alone when it draws no rows: when the list is
+    // empty or there is no room inside the borders.
+    let drew_rows = !window.is_empty() && area.width > 2 && area.height > 2;
+    if drew_rows {
+        app.offsets
+            .borrow_mut()
+            .insert(list, window.start + state.offset());
+    }
 }
 
 fn styled_table<'a>(rows: Vec<Row<'a>>, widths: Vec<Constraint>, header: &[&'a str]) -> Table<'a> {
@@ -402,8 +438,9 @@ fn dashboard_repos(f: &mut Frame<'_>, app: &App, r: &Report, area: Rect) {
     let wide = area.width >= 50;
     let fixed: &[u16] = if wide { &[7, 4, 7] } else { &[7] };
     let name_w = flex_width(area, fixed);
-    let rows: Vec<Row<'_>> = r
-        .repositories
+    let list = ListId::DashboardRepos;
+    let window = table_window(app, area, list, r.repositories.len(), focused);
+    let rows: Vec<Row<'_>> = r.repositories[window.clone()]
         .iter()
         .map(|x| {
             let s = &x.summary;
@@ -423,7 +460,7 @@ fn dashboard_repos(f: &mut Frame<'_>, app: &App, r: &Report, area: Rect) {
         &["Repository", "Commits"]
     };
     let t = styled_table(rows, widths, header).block(block(title, focused));
-    stateful_table(f, app, area, ListId::DashboardRepos, t, focused);
+    stateful_table(f, app, area, list, t, focused, &window);
 }
 
 fn dashboard_prs(f: &mut Frame<'_>, app: &App, r: &Report, area: Rect) {
@@ -443,7 +480,9 @@ fn dashboard_prs(f: &mut Frame<'_>, app: &App, r: &Report, area: Rect) {
     let flex = flex_width(area, fixed);
     let pr_w = (flex * 2 / 5).max(6);
     let title_w = flex.saturating_sub(pr_w + 1).max(4);
-    let rows: Vec<Row<'_>> = rows_all
+    let list = ListId::DashboardPrs;
+    let window = table_window(app, area, list, rows_all.len(), focused);
+    let rows: Vec<Row<'_>> = rows_all[window.clone()]
         .iter()
         .map(|p| {
             let mut cells = vec![
@@ -476,7 +515,7 @@ fn dashboard_prs(f: &mut Frame<'_>, app: &App, r: &Report, area: Rect) {
         &["State", "PR", "Title"]
     };
     let t = styled_table(rows, widths, header).block(block(title, focused));
-    stateful_table(f, app, area, ListId::DashboardPrs, t, focused);
+    stateful_table(f, app, area, list, t, focused, &window);
 }
 
 const fn issue_state_text(open: bool) -> &'static str {

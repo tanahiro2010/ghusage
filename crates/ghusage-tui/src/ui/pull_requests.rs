@@ -25,7 +25,8 @@ fn draw_pull_requests(f: &mut Frame<'_>, app: &App, area: Rect) {
     let flex = flex_width(area, &fixed);
     let repo_w = (flex * 2 / 5).max(8);
     let title_w = flex.saturating_sub(repo_w + 1).max(8);
-    let rows: Vec<Row<'_>> = vis
+    let window = table_window(app, area, list, vis.len(), true);
+    let rows: Vec<Row<'_>> = vis[window.clone()]
         .iter()
         .map(|&i| {
             let p = &rows_all[i];
@@ -74,7 +75,7 @@ fn draw_pull_requests(f: &mut Frame<'_>, app: &App, area: Rect) {
         ],
     )
     .block(block(title, true));
-    stateful_table(f, app, area, list, t, true);
+    stateful_table(f, app, area, list, t, true, &window);
 }
 
 fn draw_pr_detail(f: &mut Frame<'_>, app: &App, area: Rect) {
@@ -282,7 +283,8 @@ fn draw_pr_commits(
     let wide = area.width >= 70;
     let fixed: &[u16] = if wide { &[8, 7, 11, 14, 13] } else { &[8, 7] };
     let msg_w = flex_width(area, fixed);
-    let rows: Vec<Row<'_>> = vis
+    let window = table_window(app, area, list, vis.len(), focused);
+    let rows: Vec<Row<'_>> = vis[window.clone()]
         .iter()
         .map(|&i| {
             let c = &all[i];
@@ -318,7 +320,7 @@ fn draw_pr_commits(
         &["SHA", "", "Message"]
     };
     let t = styled_table(rows, widths, header).block(block(title, focused));
-    stateful_table(f, app, area, list, t, focused);
+    stateful_table(f, app, area, list, t, focused, &window);
 }
 
 fn draw_commit_detail(f: &mut Frame<'_>, app: &App, area: Rect) {
@@ -474,7 +476,8 @@ fn draw_pr_timeline(f: &mut Frame<'_>, app: &App, area: Rect) {
         return empty(f, table_area, title, &[&msg]);
     }
     let detail_w = flex_width(table_area, &[19, 24, 22]);
-    let rows: Vec<Row<'_>> = vis
+    let window = table_window(app, table_area, list, vis.len(), true);
+    let rows: Vec<Row<'_>> = vis[window.clone()]
         .iter()
         .map(|&i| {
             let e = &r.timeline[i];
@@ -505,5 +508,5 @@ fn draw_pr_timeline(f: &mut Frame<'_>, app: &App, area: Rect) {
         &["Time", "Actor", "Event", "Detail"],
     )
     .block(block(title, true));
-    stateful_table(f, app, table_area, list, t, true);
+    stateful_table(f, app, table_area, list, t, true, &window);
 }
