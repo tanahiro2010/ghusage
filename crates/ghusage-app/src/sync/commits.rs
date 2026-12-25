@@ -122,7 +122,9 @@ async fn persist_commit_range(
                 // its id. A name that now leads to another repository keeps
                 // the one found by search.
                 Ok(full) if full.id == repo.id => *repo = full,
-                Ok(_) => tracing::debug!(
+                Ok(full) => tracing::debug!(
+                    searched_id = %repo.id,
+                    returned_id = %full.id,
                     "repository lookup answered with another repository; keeping the one found by search"
                 ),
                 Err(e @ ApiError::Unauthorized) => return Err(e.into()),
