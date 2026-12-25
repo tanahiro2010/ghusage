@@ -16,7 +16,8 @@ before relying on the numbers.
   is not enough: its index can silently miss commits, even weeks after they
   were pushed to an indexed repository, so `ghusage` does not rely on it.
 - **Commits only on other branches are not counted** unless they are part
-  of a pull request that `ghusage` synced (because it involves you). Work on
+  of a pull request that `ghusage` synced (see
+  [Which pull requests are known](./metrics.md#which-pull-requests-are-known)). Work on
   a feature branch without a pull request, or on a branch that was deleted
   without merging, is outside the commit scope.
 - **Repository discovery depends on who is analyzed.** For the
@@ -113,8 +114,16 @@ See [Lines changed](./metrics.md#lines-changed) for the definitions.
   and returned incomplete results, coverage is `partial`.
 - **Discovery is based on involvement.** Pull requests are found when they
   "involve" you (author, assignee, mentioned, commenter) or were reviewed by
-  you; issues when they involve you. Activity in pull requests that GitHub
-  search does not associate with you is not found.
+  you; issues when they involve you. GitHub search does not count the person
+  who merged a pull request as involved, so merged pull requests in
+  repositories you own are searched as well, and the ones you merged are
+  synced. Activity in other pull requests that GitHub search does not
+  associate with you is not found. In particular, commits you pushed to
+  someone else's pull request that you never otherwise took part in (no
+  review, comment, assignment, mention or merge) are not found: GitHub
+  search cannot find pull requests by commit author, and those commits
+  usually never reach a default branch on their own when the pull request is
+  merged by squash.
 - **Search indexing delay.** Very recent activity may not be in GitHub's
   search index yet. Each incremental sync starts 3 days before the missing
   range to catch late-indexed items, and the next sync picks up the rest.

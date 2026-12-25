@@ -45,6 +45,17 @@ default; with `--commit-date author` it is the author date. Commit times are
 when the commit was made, not when it was pushed; GitHub does not provide
 push times.
 
+### Which pull requests are known
+
+Every pull request metric (pull request commits, reviews, comments, merges,
+pull request events, CI, and the activity of others) only covers the pull
+requests that a sync found. Those are the pull requests that involve you
+(you authored it, were assigned, were mentioned or commented), that you
+reviewed, and, in repositories you own, the ones you merged. Activity in
+any other pull request is not counted. For example, commits you pushed to
+someone else's pull request in which you did nothing else are not counted as
+pull request commits; see [Limitations](./limitations.md).
+
 ### Activity, not CI
 
 Check runs and commit statuses (CI) are **automation**. They are never
@@ -237,8 +248,8 @@ review, a comment, a label, ...). Unique count.
 
 **With anyone's activity** (`active_prs_all_participants`): the number of
 distinct synced pull requests in which anyone (you, others or bots) had at
-least one non-CI event in the period. Unique count. Only pull requests that
-were synced because they involve you are known to `ghusage`.
+least one non-CI event in the period. Unique count. Only the pull requests that a sync found are known to `ghusage` (see
+[Which pull requests are known](#which-pull-requests-are-known)).
 
 **PR internal events** (`pr_internal_events`): the number of your events
 inside pull requests in the period: pull request commits, lifecycle events

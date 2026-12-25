@@ -11,7 +11,7 @@ For the requested period, a sync fetches three kinds of data:
 | Data kind | How it is found | What is stored |
 |---|---|---|
 | `commits` | Commits whose author is your account, by committer date: GitHub commit search, plus the default-branch commit list of each of your repositories pushed to in the period and each repository you are related to with your commits or pull requests. Copies of your commits are left out | Commits, plus your commits found inside synced pull requests |
-| `pull_requests` | Issue search: pull requests that `involves:` you or are `reviewed-by:` you, updated in the period | Each pull request with all of its commits (including their line counts), reviews, review threads and their comments, conversation comments, timeline events, the CI results of its head commit, its current diff and how it was merged |
+| `pull_requests` | Issue search: pull requests that `involves:` you or are `reviewed-by:` you, updated in the period, plus pull requests merged in the period in repositories you own that you merged (`involves:` does not match the person who merged) | Each pull request with all of its commits (including their line counts), reviews, review threads and their comments, conversation comments, timeline events, the CI results of its head commit, its current diff and how it was merged |
 | `issues` | Issue search: issues that `involves:` you, updated in the period | Each issue with its open/close/reopen history |
 
 Each pull request and issue is written in its own transaction, so an
