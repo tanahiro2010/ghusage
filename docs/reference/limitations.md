@@ -204,17 +204,34 @@ the API does not keep cannot be recovered later:
   fails is marked `partial`; the other kinds are still fetched, and the sync
   exits with code 4. Everything fetched so far is kept and the next run
   continues.
-- Secondary rate limits are honored with waits of up to 60 seconds.
+- A secondary rate limit, or a 429 response without `Retry-After`, is
+  waited out for 60 seconds. If it is hit again before any request
+  succeeds, the wait doubles to 120 and then 240 seconds, and keeps
+  doubling (480 seconds, ...) while no request succeeds, also after a
+  request gave up; requests that were already sent when the limit was hit
+  count as hit once, not again.
   `Retry-After` is honored when given in seconds.
-- All searches share one rate limit. When a search is rate limited (a
-  secondary limit, `Retry-After`, the exhausted search limit, or a plain
-  429 response), every search waits until the end of that wait, including
-  searches started during it. After the wait, searches are sent one at a
-  time, 2 seconds apart, for one minute, so the retried searches do not hit
-  the limit again together. Searches that were already waiting when the
-  minute ends are still sent 2 seconds apart. Other requests (repository
-  lists, GraphQL) are not held, and searches that are never rate limited
-  are not slowed down.
+- A request gives up after three rate limits in a row, and also when the
+  wait would be longer than 15 minutes. The work it belonged to is marked
+  `partial` with a rate-limit error, as above.
+- REST requests, searches and GraphQL requests each share one rate limit
+  (GitHub's `core`, `search` and `graphql` resources). When a request is
+  rate limited (a secondary limit, `Retry-After`, an exhausted limit, or a
+  plain 429 response), every request of the same resource waits until the
+  end of that wait, including requests started during it. After the wait,
+  requests of that resource are sent one at a time, 2 seconds apart, for
+  one minute, so the retried requests do not hit the limit again together.
+  Requests that were already waiting when the minute ends are still sent
+  2 seconds apart. Requests of the other resources are not held, and
+  resources that are never rate limited are not slowed down.
+- Once a request gives up on a rate limit, no more requests of that
+  resource are sent until the limit is expected to be over (the reset
+  time, the `Retry-After` time or the last wait); they fail at once with
+  the same rate-limit error, and their work is marked `partial`. The next
+  sync tries again.
+- When the hourly GraphQL limit is used up, GitHub answers with a
+  `RATE_LIMIT` error instead of an error status. `ghusage` treats it like
+  any other exhausted limit and waits for the reset.
 - Waiting for an exhausted primary rate limit has been checked against the
   real API by using up the search limit. Secondary rate limits and resets
   more than 15 minutes away are covered only by automated tests that

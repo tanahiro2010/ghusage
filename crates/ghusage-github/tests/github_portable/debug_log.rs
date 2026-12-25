@@ -34,6 +34,21 @@ impl Write for Captured {
 /// buffer until the guard is dropped. Tests run on a current-thread runtime,
 /// so the client's events are emitted on this thread.
 fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+    // `tracing` keeps one process-wide maximum level, worked out again
+    // whenever a subscriber is set or dropped. When one test drops its
+    // subscriber while another sets one, the result can be "off" for a
+    // moment and the other test's first debug events are skipped. A
+    // subscriber that lives as long as the process (and is never the
+    // default anywhere, so it prints nothing) keeps debug events on.
+    static KEEP_DEBUG_ON: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    KEEP_DEBUG_ON.get_or_init(|| {
+        tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(std::io::sink)
+                .finish(),
+        )
+    });
     let out = Captured::default();
     let writer = out.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -262,4 +277,102 @@ async fn graphql_requests_show_the_points_they_used() {
     let rest = lines_with(&log, "/user");
     assert!(!rest[0].contains("graphql_cost"), "{log}");
     assert_eq!(c.stats().graphql_points, 3);
+}
+
+#[tokio::test]
+async fn rate_limits_show_when_the_limit_resets() {
+    let server = MockServer::start().await;
+    let reset = jiff::Timestamp::now().as_second();
+    let limited = ResponseTemplate::new(403)
+        .insert_header("x-ratelimit-remaining", "0")
+        .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+        .insert_header("x-ratelimit-resource", "core")
+        .set_body_json(json!({ "message": "API rate limit exceeded" }));
+    Mock::given(path("/user"))
+        .respond_with(sequence(vec![
+            limited,
+            ResponseTemplate::new(200).set_body_json(rest_user("octocat", "U_octocat", "User")),
+        ]))
+        .mount(&server)
+        .await;
+    let (log, guard) = capture();
+    client(&server).viewer().await.unwrap();
+    drop(guard);
+    let log = log.text();
+    let expected = [
+        format!("ratelimit_reset=\"{reset}\""),
+        format!("ratelimit_reset={reset}"),
+    ];
+    let limited = lines_with(&log, "status=403");
+    assert_eq!(limited.len(), 1, "{log}");
+    assert!(expected.iter().any(|e| limited[0].contains(e)), "{log}");
+    let retries = lines_with(&log, "retrying GitHub request");
+    assert_eq!(retries.len(), 1, "{log}");
+    assert!(expected.iter().any(|e| retries[0].contains(e)), "{log}");
+}
+
+#[tokio::test]
+async fn graphql_rate_limit_error_is_a_primary_wait() {
+    let server = MockServer::start().await;
+    let reset = jiff::Timestamp::now().as_second();
+    let limited = ResponseTemplate::new(200)
+        .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+        .set_body_json(json!({
+            "errors": [{
+                "type": "RATE_LIMIT",
+                "code": "graphql_rate_limit",
+                "message": "API rate limit already exceeded for user ID 1."
+            }]
+        }));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(sequence(vec![
+            limited,
+            ResponseTemplate::new(200).set_body_json(json!({ "data": { "repository": null } })),
+        ]))
+        .mount(&server)
+        .await;
+    let (log, guard) = capture();
+    client(&server)
+        .repository("someowner", "hidden-repo-name")
+        .await
+        .unwrap_err();
+    drop(guard);
+    let log = log.text();
+    let retries = lines_with(&log, "retrying GitHub request");
+    assert_eq!(retries.len(), 1, "{log}");
+    assert!(retries[0].contains("wait=\"primary\""), "{log}");
+}
+
+#[tokio::test]
+async fn graphql_errors_show_their_type_and_code_but_not_their_message() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "repository": null },
+            "errors": [{
+                "type": "NOT_FOUND",
+                "code": "undefinedField\u{1b}[2J",
+                "path": ["repository"],
+                "message": "Could not resolve to a Repository with the name 'someowner/hidden-repo-name'."
+            }]
+        })))
+        .mount(&server)
+        .await;
+    let (log, guard) = capture();
+    client(&server)
+        .repository("someowner", "hidden-repo-name")
+        .await
+        .unwrap_err();
+    drop(guard);
+    let log = log.text();
+    let requests = lines_with(&log, "GitHub request");
+    assert_eq!(requests.len(), 1, "{log}");
+    assert!(requests[0].contains("graphql_errors"), "{log}");
+    assert!(requests[0].contains("NOT_FOUND"), "{log}");
+    assert!(requests[0].contains("undefinedField"), "{log}");
+    assert!(!log.contains('\u{1b}'), "{log}");
+    assert!(!log.contains("hidden-repo-name"), "{log}");
+    assert!(!log.contains("Could not resolve"), "{log}");
 }

@@ -578,3 +578,84 @@ async fn rate_limit_resources_are_reported() {
     assert_eq!(r.search_limit, 30);
     assert_eq!(r.graphql_remaining, 4993);
 }
+
+/// The answer GitHub gives once the hourly GraphQL limit is used up: 200
+/// with a `RATE_LIMIT` error, resetting `reset_in_secs` from now.
+fn graphql_limit_already_exceeded(reset_in_secs: i64) -> ResponseTemplate {
+    let reset = jiff::Timestamp::now().as_second() + reset_in_secs;
+    ResponseTemplate::new(200)
+        .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+        .set_body_json(json!({
+            "errors": [{
+                "type": "RATE_LIMIT",
+                "code": "graphql_rate_limit",
+                "message": "API rate limit already exceeded for user ID 1."
+            }]
+        }))
+}
+
+#[tokio::test]
+async fn graphql_rate_limit_error_waits_for_the_reset_and_is_retried() {
+    let server = MockServer::start().await;
+    let repo = gql_repo("R_widget", user("acme"), "widget", "PUBLIC", false);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(Sequence::new(vec![
+            graphql_limit_already_exceeded(1),
+            ResponseTemplate::new(200).set_body_json(gql_data(json!({ "repository": repo }))),
+        ]))
+        .mount(&server)
+        .await;
+    let c = client(&server);
+    let started = std::time::Instant::now();
+    let r = c.repository("acme", "widget").await.unwrap();
+    assert_eq!(r.id, "R_widget");
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "reset not awaited"
+    );
+    let s = c.stats();
+    assert_eq!(s.requests, 2);
+    assert_eq!(s.retries, 1);
+    assert_eq!(s.rate_limit_waits, 1);
+}
+
+#[tokio::test]
+async fn graphql_rate_limit_error_beyond_max_wait_fails_fast() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(graphql_limit_already_exceeded(3600))
+        .mount(&server)
+        .await;
+    let started = std::time::Instant::now();
+    let err = client(&server)
+        .repository("acme", "widget")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ApiError::RateLimited { reset_at: Some(_) }),
+        "{err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(request_count(&server).await, 1);
+}
+
+#[tokio::test]
+async fn graphql_rate_limit_code_alone_is_a_rate_limit() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "errors": [{ "code": "graphql_rate_limit", "message": "API rate limit exceeded" }]
+        })))
+        .mount(&server)
+        .await;
+    let err = client(&server)
+        .repository("acme", "widget")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApiError::RateLimited { .. }), "{err:?}");
+    // Retried as a rate limit, up to the attempts allowed.
+    assert_eq!(request_count(&server).await, 3);
+}

@@ -133,7 +133,7 @@ pub(crate) fn failure(errors: &[GraphqlError], what: &str) -> ApiError {
         match e.kind.as_deref() {
             Some("NOT_FOUND") => return ApiError::NotFound(what.to_string()),
             Some("FORBIDDEN") => return ApiError::Forbidden(format!("{what}: {}", e.message())),
-            Some("RATE_LIMITED") => return ApiError::RateLimited { reset_at: None },
+            _ if e.is_rate_limit() => return ApiError::RateLimited { reset_at: None },
             _ => {}
         }
     }
