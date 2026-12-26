@@ -18,7 +18,7 @@
 //! between tokens or accounts.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use reqwest::Url;
 use reqwest::header::HeaderMap;
@@ -90,12 +90,9 @@ impl ResponseChanges {
     }
 }
 
-/// Validators to send with a request, and the body they stand for.
-pub(crate) struct Validators {
-    pub etag: Option<String>,
-    pub last_modified: Option<String>,
-    pub body: Vec<u8>,
-}
+/// Validators to send with a request, and the body they stand for: the
+/// stored response itself, shared rather than copied.
+pub(crate) type Validators = Arc<StoredResponse>;
 
 /// The stored responses in use by a client. Disabled (nothing is sent
 /// conditionally or stored) until responses are loaded.
@@ -109,8 +106,10 @@ struct State {
     enabled: bool,
     /// The only URL handled, until every stored response is loaded.
     only: Option<String>,
-    entries: HashMap<String, StoredResponse>,
-    stored: HashMap<String, StoredResponse>,
+    /// Responses in use. A response answered in this run is shared with
+    /// `stored`, so its body is held once.
+    entries: HashMap<String, Arc<StoredResponse>>,
+    stored: HashMap<String, Arc<StoredResponse>>,
     reused: HashSet<String>,
     removed: HashSet<String>,
 }
@@ -131,7 +130,7 @@ impl ResponseStore {
             entries: entry
                 .into_iter()
                 .filter(|e| e.url == url.as_str())
-                .map(|e| (e.url.clone(), e))
+                .map(|e| (e.url.clone(), Arc::new(e)))
                 .collect(),
             ..State::default()
         };
@@ -148,7 +147,7 @@ impl ResponseStore {
             if s.entries.contains_key(&entry.url) || s.removed.contains(&entry.url) {
                 continue;
             }
-            s.entries.insert(entry.url.clone(), entry);
+            s.entries.insert(entry.url.clone(), Arc::new(entry));
         }
     }
 
@@ -162,7 +161,11 @@ impl ResponseStore {
         let mut changes = {
             let mut s = self.state();
             ResponseChanges {
-                stored: s.stored.drain().map(|(_, v)| v).collect(),
+                stored: s
+                    .stored
+                    .drain()
+                    .map(|(_, v)| Arc::unwrap_or_clone(v))
+                    .collect(),
                 reused: s.reused.drain().collect(),
                 removed: s.removed.drain().collect(),
             }
@@ -183,11 +186,7 @@ impl ResponseStore {
         }
         let entry = s.entries.get(key)?;
         if entry.intact() {
-            return Some(Validators {
-                etag: entry.etag.clone(),
-                last_modified: entry.last_modified.clone(),
-                body: entry.body.clone(),
-            });
+            return Some(Arc::clone(entry));
         }
         s.entries.remove(key);
         s.removed.insert(key.to_string());
@@ -224,15 +223,15 @@ impl ResponseStore {
                 .is_none_or(|items| items.len() < per_page(url));
         s.reused.remove(&key);
         if complete && (etag.is_some() || last_modified.is_some()) {
-            let entry = StoredResponse {
+            let entry = Arc::new(StoredResponse {
                 url: key.clone(),
                 etag,
                 last_modified,
                 body: body.to_vec(),
                 body_sha256: sha256_hex(body),
-            };
+            });
             s.removed.remove(&key);
-            s.entries.insert(key.clone(), entry.clone());
+            s.entries.insert(key.clone(), Arc::clone(&entry));
             s.stored.insert(key, entry);
         } else {
             s.stored.remove(&key);

@@ -7,8 +7,9 @@ use ghusage_core::model::{Repository, Source, Visibility};
 use ghusage_core::time::Period;
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
+use serde_json::Value;
 
-use crate::http::{Transport, parse_time};
+use crate::http::{Transport, into_array, parse_time};
 use crate::pull_request::RestUser;
 use crate::search::{SearchCommit, commit_record, finish};
 use crate::{ApiError, CommitRecord, Fetched, PushedRepository};
@@ -157,12 +158,11 @@ pub(crate) async fn pushed_repositories(
             ));
         }
         let (value, headers) = t.get_json(&url).await?;
-        let items = value
-            .as_array()
+        let items = into_array(value)
             .ok_or_else(|| ApiError::InvalidResponse("repository list is not an array".into()))?;
         let mut reached_older = false;
         for v in items {
-            let Ok(raw) = serde_json::from_value::<RestRepo>(v.clone()) else {
+            let Ok(raw) = serde_json::from_value::<RestRepo>(v) else {
                 return Err(ApiError::InvalidResponse(
                     "unreadable repository in repository list".into(),
                 ));
@@ -213,7 +213,17 @@ pub(crate) async fn default_branch_commits(
             ("per_page", "100"),
         ],
     );
-    let items = match t.get_paginated(first, |v| v.as_array().cloned()).await {
+    // Each page is read into commits as it arrives, so the JSON of a page
+    // is not kept until the last page is in.
+    let read_page = |page: Value| {
+        into_array(page).map(|items| {
+            items
+                .into_iter()
+                .map(|v| serde_json::from_value::<SearchCommit>(v).ok())
+                .collect::<Vec<_>>()
+        })
+    };
+    let items = match t.get_paginated(first, read_page).await {
         Ok(items) => items,
         Err(ApiError::Http { status: 409, .. }) => Vec::new(),
         Err(e) => return Err(e),
@@ -222,8 +232,8 @@ pub(crate) async fn default_branch_commits(
     let mut seen = HashSet::new();
     let mut records = Vec::new();
     let mut bad = 0usize;
-    for v in items {
-        let Ok(item) = serde_json::from_value::<SearchCommit>(v) else {
+    for item in items {
+        let Some(item) = item else {
             bad += 1;
             continue;
         };

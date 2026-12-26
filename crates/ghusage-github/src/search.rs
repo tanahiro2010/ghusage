@@ -13,7 +13,7 @@ use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::http::{Transport, page_of, parse_time, with_page};
+use crate::http::{Transport, into_array, page_of, parse_time, with_page};
 use crate::pull_request::RestUser;
 use crate::repos::RestRepo;
 use crate::{ApiError, CommitRecord, Fetched, IssueKind, IssueRef};
@@ -94,9 +94,9 @@ fn iso(secs: i64) -> String {
         .unwrap_or_default()
 }
 
-/// Raw search results of a whole period.
-struct SearchOutcome {
-    items: Vec<Value>,
+/// The search results of a whole period, each read as it arrived.
+struct SearchOutcome<T> {
+    items: Vec<T>,
     reasons: Vec<String>,
 }
 
@@ -131,15 +131,11 @@ enum Continuation {
     Halves,
 }
 
-/// Decides how to go on after `items`, the results of `range` in the order
-/// returned, sorted ascending by the key `sort_key` reads. The key must be
-/// the field the range filters on, at whole-second precision.
-fn continuation(
-    items: &[Value],
-    range: Range,
-    sort_key: fn(&Value) -> Option<i64>,
-) -> Continuation {
-    let keys: Vec<i64> = items.iter().filter_map(sort_key).collect();
+/// Decides how to go on after the results of `range`, given by `keys`: the
+/// sort keys of the results that have one, in the order returned. Results
+/// are sorted ascending by the key, which must be the field the range
+/// filters on, at whole-second precision.
+fn continuation(keys: &[i64], range: Range) -> Continuation {
     let in_order = keys.windows(2).all(|w| w[0] <= w[1]);
     let in_range = keys.iter().all(|k| (range.lo..range.hi).contains(k));
     match keys.last() {
@@ -163,14 +159,18 @@ fn continuation(
 /// by the caller. Without one, the range is split in halves. The earlier
 /// part is searched first, so an item updated again while an open range is
 /// searched moves to a part that is still to come.
-async fn search(
+///
+/// Each result is passed to `read` as its page arrives, so the JSON of the
+/// results is not kept until the whole period is searched.
+async fn search<T>(
     t: &Transport,
     endpoint: &str,
     sort: &str,
     sort_key: Option<fn(&Value) -> Option<i64>>,
     range: Range,
     build_query: impl Fn(&str) -> String,
-) -> Result<SearchOutcome, ApiError> {
+    read: impl Fn(Value) -> T,
+) -> Result<SearchOutcome<T>, ApiError> {
     let mut out = SearchOutcome {
         items: Vec::new(),
         reasons: Vec::new(),
@@ -210,19 +210,26 @@ async fn search(
         }
         let mut incomplete = false;
         let mut items = Vec::new();
+        let mut keys = Vec::new();
         let mut seen_urls = HashSet::from([first.to_string()]);
-        let mut take = |value: &Value| -> Result<(), ApiError> {
+        let mut take = |mut value: Value| -> Result<(), ApiError> {
             if value.get("incomplete_results").and_then(Value::as_bool) == Some(true) {
                 incomplete = true;
             }
             let page = value
-                .get("items")
-                .and_then(Value::as_array)
+                .get_mut("items")
+                .map(Value::take)
+                .and_then(into_array)
                 .ok_or_else(|| ApiError::InvalidResponse("search response without items".into()))?;
-            items.extend(page.iter().cloned());
+            for item in page {
+                if let Some(key) = sort_key.and_then(|sort_key| sort_key(&item)) {
+                    keys.push(key);
+                }
+                items.push(read(item));
+            }
             Ok(())
         };
-        take(&value)?;
+        take(value)?;
         // The total says how many pages there are. The rest are fetched at
         // once (the transport limits how many run at the same time) from
         // the first page's `next` link with only its page number changed.
@@ -237,7 +244,7 @@ async fn search(
                 futures::future::try_join_all(urls.iter().map(|u| get_page(t, u))).await?;
             for (url, (value, headers)) in urls.iter().zip(fetched) {
                 seen_urls.insert(url.to_string());
-                take(&value)?;
+                take(value)?;
                 last_headers = headers;
             }
             pages
@@ -258,7 +265,7 @@ async fn search(
                 ));
             }
             let (value, headers) = get_page(t, &next).await?;
-            take(&value)?;
+            take(value)?;
             last_headers = headers;
         }
         if incomplete {
@@ -267,10 +274,8 @@ async fn search(
                 range.qualifier()
             ));
         }
-        if let Some(sort_key) = sort_key
-            && splittable
-        {
-            match continuation(&items, range, sort_key) {
+        if sort_key.is_some() && splittable {
+            match continuation(&keys, range) {
                 Continuation::From(lo) => stack.push(Range { lo, ..range }),
                 Continuation::CrowdedFirstSecond => {
                     let second = Range {
@@ -357,6 +362,7 @@ pub(crate) async fn commits(
         Some(committer_second),
         Range::of(period),
         |range| format!("author:{author_login} committer-date:{range}{visibility}"),
+        |v| serde_json::from_value::<SearchCommit>(v).ok(),
     )
     .await?;
     let mut reasons = outcome.reasons;
@@ -364,8 +370,8 @@ pub(crate) async fn commits(
     let mut seen = HashSet::new();
     let mut records = Vec::new();
     let mut bad = 0usize;
-    for v in outcome.items {
-        let Ok(item) = serde_json::from_value::<SearchCommit>(v) else {
+    for item in outcome.items {
+        let Some(item) = item else {
             bad += 1;
             continue;
         };
@@ -485,18 +491,26 @@ pub(crate) async fn issues(
     };
     let visibility = if public_only { " is:public" } else { "" };
     let qualifiers = qualifiers.trim();
-    let outcome = search(t, "issues", "created", None, Range::since(since), |range| {
-        format!("{qualifiers} {kind_q} updated:{range}{visibility}")
-            .trim()
-            .to_string()
-    })
+    let outcome = search(
+        t,
+        "issues",
+        "created",
+        None,
+        Range::since(since),
+        |range| {
+            format!("{qualifiers} {kind_q} updated:{range}{visibility}")
+                .trim()
+                .to_string()
+        },
+        |v| serde_json::from_value::<SearchIssue>(v).ok(),
+    )
     .await?;
     let mut reasons = outcome.reasons;
     let mut seen = HashSet::new();
     let mut refs = Vec::new();
     let mut bad = 0usize;
-    for v in outcome.items {
-        let Ok(item) = serde_json::from_value::<SearchIssue>(v) else {
+    for item in outcome.items {
+        let Some(item) = item else {
             bad += 1;
             continue;
         };
