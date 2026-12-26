@@ -1185,21 +1185,53 @@ async fn expected_commits_found(env: &Env) -> Value {
     env.sync(&["--full"]).await.json()["commits_found"].clone()
 }
 
+/// A search rate limit too far away to wait for, as GitHub answers once
+/// the hourly search quota is used up.
+fn search_limit_used_up() -> ResponseTemplate {
+    let reset = (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp();
+    ResponseTemplate::new(403)
+        .insert_header("x-ratelimit-remaining", "0")
+        .insert_header("x-ratelimit-limit", "30")
+        .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+        .set_body_json(json!({ "message": "API rate limit exceeded" }))
+}
+
+/// Search requests for pull requests among `reqs`.
+fn pull_request_searches(reqs: &[wiremock::Request]) -> usize {
+    reqs.iter()
+        .filter(|r| r.url.path() == "/search/issues")
+        .filter(|r| {
+            r.url
+                .query_pairs()
+                .any(|(k, v)| k == "q" && v.contains("is:pr"))
+        })
+        .count()
+}
+
+/// The issue search hits a rate limit too far away to wait for: the sync
+/// does not wait, and the pull requests already covered stay complete.
+///
+/// A search rate limit stops every search of the sync, because GitHub
+/// counts them all against one quota. A phase whose searches are not all
+/// sent yet when that happens cannot complete, whatever order the requests
+/// happen to go out in. So the pull requests are synced first by a sync
+/// whose issue search fails with a server error, which stops nothing; the
+/// second sync then has no pull request search left to send.
 #[tokio::test(flavor = "multi_thread")]
 async fn issue_search_waiting_too_long_for_the_rate_limit_keeps_the_other_phases() {
-    let reset = (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp();
     let world = World::base();
     let server = serve(&world).await;
-    mount_issue_search(
-        &server,
-        ResponseTemplate::new(403)
-            .insert_header("x-ratelimit-remaining", "0")
-            .insert_header("x-ratelimit-limit", "30")
-            .insert_header("x-ratelimit-reset", reset.to_string().as_str())
-            .set_body_json(json!({ "message": "API rate limit exceeded" })),
-    )
-    .await;
+    mount_issue_search(&server, server_error()).await;
     let env = Env::new(&server);
+    let r = env.sync(&[]).await;
+    r.expect_code(4).assert_clean();
+    assert_eq!(r.json()["pull_requests_fetched"], 3, "{}", r.stdout);
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(coverage_status(&o, "pull_requests"), "complete");
+    assert_eq!(coverage_status(&o, "issues"), "partial");
+
+    reserve(&server, &world).await;
+    mount_issue_search(&server, search_limit_used_up()).await;
     let start = Instant::now();
     let r = env.sync(&[]).await;
     assert!(start.elapsed() < Duration::from_secs(20), "sync waited");
@@ -1207,11 +1239,48 @@ async fn issue_search_waiting_too_long_for_the_rate_limit_keeps_the_other_phases
     assert!(r.stderr.contains("rate limit"), "{}", r.stderr);
     let s = r.json();
     assert_eq!(s["status"], "partial");
-    assert_eq!(s["pull_requests_fetched"], 3, "{s}");
+    assert_eq!(pull_request_searches(&requests(&server).await), 0, "{s}");
     assert_eq!(cached_prs(&env).await, vec![3, 10, 20]);
     let o = env.offline_json(&["overview"]).await.json();
     assert_eq!(coverage_status(&o, "pull_requests"), "complete");
     assert_eq!(coverage_status(&o, "issues"), "partial");
+    let reasons = coverage_reasons(&o, "issues").join(" ");
+    assert!(reasons.contains("rate limit"), "{reasons}");
+}
+
+/// The `reviewed-by:` search hits a rate limit too far away to wait for.
+/// It is only sent once the `involves:` search has answered, so the pull
+/// requests that search found are still fetched, but the pull requests are
+/// not complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_request_search_waiting_too_long_for_the_rate_limit_keeps_what_was_found() {
+    let world = World::base();
+    let server = serve(&world).await;
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .and(query_param_contains("q", format!("reviewed-by:{ME} is:pr")))
+        .respond_with(search_limit_used_up())
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    let start = Instant::now();
+    let r = env.sync(&[]).await;
+    assert!(start.elapsed() < Duration::from_secs(20), "sync waited");
+    r.expect_code(4).assert_clean();
+    assert!(
+        r.stderr.contains("pull request sync failed"),
+        "{}",
+        r.stderr
+    );
+    let s = r.json();
+    assert_eq!(s["status"], "partial");
+    assert_eq!(s["pull_requests_fetched"], 3, "{s}");
+    assert_eq!(cached_prs(&env).await, vec![3, 10, 20]);
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(coverage_status(&o, "pull_requests"), "partial");
+    let reasons = coverage_reasons(&o, "pull_requests").join(" ");
+    assert!(reasons.contains("rate limit"), "{reasons}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
