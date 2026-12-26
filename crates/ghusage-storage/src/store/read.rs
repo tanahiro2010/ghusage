@@ -117,7 +117,7 @@ impl Store {
                 )?;
                 let in_period = |e: &ActivityEvent| {
                     period.contains(e.occurred_at)
-                        || e.meta.author_date.is_some_and(|d| period.contains(d))
+                        || e.meta.author_date().is_some_and(|d| period.contains(d))
                 };
                 events.retain(in_period);
                 // The subject's pull requests active in the period come with

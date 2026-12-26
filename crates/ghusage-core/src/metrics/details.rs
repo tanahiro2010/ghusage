@@ -58,7 +58,7 @@ pub fn pr_detail(ds: &Dataset, pr_id: &str, types: &[EventType]) -> Option<PrDet
         .filter(|e| e.parent_pr_id.as_deref() == Some(pr_id))
     {
         if e.event_type == EventType::PrCommit {
-            let sha = e.meta.sha.clone().unwrap_or_default();
+            let sha = e.meta.sha().map(String::from).unwrap_or_default();
             if e.is_removed() {
                 removed_commits.insert(sha);
             } else {
@@ -150,12 +150,12 @@ pub fn pr_commit_rows(ds: &Dataset, pr_id: &str) -> Vec<PrCommitRow> {
         .iter()
         .filter(|e| e.event_type == EventType::PrCommit && e.parent_pr_id.as_deref() == Some(pr_id))
     {
-        let sha = e.meta.sha.clone().unwrap_or_else(|| e.entity_id.clone());
+        let sha = e.meta.sha().unwrap_or(&e.entity_id).to_string();
         let row = PrCommitRow {
             sha: sha.clone(),
-            headline: e.meta.message_headline.clone(),
+            headline: e.meta.message_headline().map(String::from),
             author: e.actor.display().to_string(),
-            authored_at: e.meta.author_date,
+            authored_at: e.meta.author_date(),
             committed_at: e.occurred_at,
             is_merge_commit: e.meta.is_merge_commit == Some(true),
             url: e.url.clone(),
@@ -355,7 +355,7 @@ pub fn comment_rows(ds: &Dataset, opts: &Options) -> Vec<CommentRow> {
                 .as_deref()
                 .and_then(|id| ds.pull_requests.get(id))
                 .map(|p| p.number),
-            edited: e.meta.edited_at.is_some(),
+            edited: e.meta.edited_at().is_some(),
             url: e.url.clone(),
         })
         .collect()
@@ -396,13 +396,13 @@ pub fn commit_rows(ds: &Dataset, opts: &Options) -> Vec<CommitRow> {
             let committed_at = event_time(e, opts.commit_basis);
             CommitRow {
                 event_id: e.event_id.0.clone(),
-                sha: e.meta.sha.clone(),
+                sha: e.meta.sha().map(String::from),
                 committed_at,
                 date: opts.zone.local_date(committed_at),
                 repository: ds.repo_name(&e.repository_id),
                 is_merge_commit: e.meta.is_merge_commit == Some(true),
                 url: e.url.clone(),
-                message_headline: e.meta.message_headline.clone(),
+                message_headline: e.meta.message_headline().map(String::from),
             }
         })
         .collect();

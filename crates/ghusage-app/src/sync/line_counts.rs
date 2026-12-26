@@ -22,7 +22,7 @@ pub async fn fetch_line_counts(
             || !e.actor.is(subject)
             || e.meta.is_merge_commit == Some(true)
             || !(period.contains(e.occurred_at)
-                || e.meta.author_date.is_some_and(|d| period.contains(d)))
+                || e.meta.author_date().is_some_and(|d| period.contains(d)))
             || !seen.insert(e.event_id.as_str())
         {
             continue;
@@ -43,7 +43,7 @@ pub async fn fetch_line_counts(
             report.already_known += 1;
             continue;
         }
-        let Some(sha) = e.meta.sha.clone() else {
+        let Some(sha) = e.meta.sha().map(String::from) else {
             report.unavailable += 1;
             continue;
         };

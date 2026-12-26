@@ -156,11 +156,11 @@ async fn single_commit_is_normalized() {
     assert_eq!(e.actor.kind, ActorKind::User);
     // Committer date (converted to UTC) is the event time; author date is kept.
     assert_eq!(e.occurred_at, ts("2024-01-01T03:30:00Z"));
-    assert_eq!(e.meta.author_date, Some(ts("2023-12-31T23:00:00Z")));
-    assert_eq!(e.meta.sha.as_deref(), Some(sha(1).as_str()));
+    assert_eq!(e.meta.author_date(), Some(ts("2023-12-31T23:00:00Z")));
+    assert_eq!(e.meta.sha(), Some(sha(1).as_str()));
     assert_eq!(e.meta.is_merge_commit, Some(false));
     assert_eq!(
-        e.meta.committer.as_ref().and_then(|c| c.login.as_deref()),
+        e.meta.committer().as_ref().and_then(|c| c.login.as_deref()),
         Some("web-flow")
     );
     assert_eq!(e.source, Source::Search);

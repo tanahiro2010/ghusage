@@ -13,12 +13,12 @@ fn every_commit_once_oldest_first_with_removed_ones_marked() {
         vec![
             with_meta(
                 pr_commit("R1", "P1", "bbb", me(), "2026-03-01T11:00:00Z"),
-                |m| m.message_headline = Some("second".into()),
+                |m| m.set_message_headline(Some("second".into())),
             ),
             with_meta(
                 pr_commit("R1", "P1", "aaa", user("bob"), "2026-03-01T10:00:00Z"),
                 |m| {
-                    m.message_headline = Some("first".into());
+                    m.set_message_headline(Some("first".into()));
                     m.is_merge_commit = Some(true);
                 },
             ),

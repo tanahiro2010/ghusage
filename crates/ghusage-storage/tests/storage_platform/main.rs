@@ -2,6 +2,7 @@
 //! binary.
 
 mod commit_details;
+mod event_metadata;
 mod http_responses;
 mod properties;
 mod store;

@@ -556,7 +556,7 @@ pub fn redact_owned(mut out: Dataset) -> Dataset {
     for e in &mut out.events {
         if private.contains(&e.repository_id) {
             e.url = None;
-            e.meta.previous_title = None;
+            e.meta.set_previous_title(None);
             if matches!(
                 e.event_type,
                 EventType::Renamed
@@ -565,10 +565,10 @@ pub fn redact_owned(mut out: Dataset) -> Dataset {
                     | EventType::Milestoned
                     | EventType::Demilestoned
             ) {
-                e.meta.target = None;
+                e.meta.set_target(None);
             }
-            e.meta.check_name = None;
-            e.meta.message_headline = None;
+            e.meta.set_check_name(None);
+            e.meta.set_message_headline(None);
         }
     }
     out
@@ -741,16 +741,16 @@ fn event_detail(e: &ghusage_core::model::ActivityEvent) -> Option<String> {
     if let Some(s) = m.review_state {
         parts.push(s.as_str().to_ascii_lowercase());
     }
-    if let Some(sha) = &m.sha {
+    if let Some(sha) = m.sha() {
         parts.push(sha.chars().take(7).collect());
     }
-    if let Some(t) = &m.target {
-        parts.push(t.clone());
+    if let Some(t) = m.target() {
+        parts.push(t.to_string());
     }
-    if let Some(p) = &m.previous_title {
+    if let Some(p) = m.previous_title() {
         parts.push(format!("was: {p}"));
     }
-    if let (Some(n), Some(o)) = (&m.check_name, m.check_outcome) {
+    if let (Some(n), Some(o)) = (m.check_name(), m.check_outcome) {
         parts.push(format!("{n}: {}", o.as_str()));
     } else if let Some(o) = m.check_outcome {
         parts.push(o.as_str().to_string());
@@ -758,7 +758,7 @@ fn event_detail(e: &ghusage_core::model::ActivityEvent) -> Option<String> {
     if m.thread_reply_only == Some(true) {
         parts.push("thread reply only, not counted as a review".into());
     }
-    if m.edited_at.is_some() {
+    if m.edited_at().is_some() {
         parts.push("edited".into());
     }
     if m.via_merge == Some(true) {

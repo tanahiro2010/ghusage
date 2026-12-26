@@ -689,7 +689,11 @@ fn inline_comment(b: &mut Builder, c: &CommentNode, thread_id: &str) -> CommentO
     let (Some(id), Some(at)) = (c.id.clone(), time(&c.created_at)) else {
         return CommentOutcome::Bad;
     };
-    let review_id = c.pull_request_review.as_ref().and_then(|r| r.id.clone());
+    let mut meta = EventMeta::default();
+    meta.set_review_id(c.pull_request_review.as_ref().and_then(|r| r.id.clone()));
+    meta.set_thread_id(Some(thread_id.to_string()));
+    meta.set_reply_to(c.reply_to.as_ref().and_then(|r| r.id.clone()));
+    meta.set_edited_at(time(&c.last_edited_at));
     b.push(
         EventType::InlineComment,
         EventId::comment(&id),
@@ -697,13 +701,7 @@ fn inline_comment(b: &mut Builder, c: &CommentNode, thread_id: &str) -> CommentO
         id,
         at,
         c.url.clone(),
-        EventMeta {
-            thread_id: Some(thread_id.to_string()),
-            review_id,
-            reply_to: c.reply_to.as_ref().and_then(|r| r.id.clone()),
-            edited_at: time(&c.last_edited_at),
-            ..EventMeta::default()
-        },
+        meta,
         Source::Graphql,
     );
     CommentOutcome::Added

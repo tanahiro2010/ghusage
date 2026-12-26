@@ -151,7 +151,7 @@ pub(crate) fn commit(repository_id: &str, sha: &str, actor: Actor, at: &str) -> 
             None,
             utc(at),
         ),
-        |m| m.sha = Some(sha.to_ascii_lowercase()),
+        |m| m.set_sha(Some(sha.to_ascii_lowercase())),
     )
 }
 
@@ -172,8 +172,8 @@ pub(crate) fn pr_commit(
             utc(at),
         ),
         |m| {
-            m.sha = Some(sha.to_ascii_lowercase());
-            m.time_basis = Some("commit_date".into());
+            m.set_sha(Some(sha.to_ascii_lowercase()));
+            m.set_time_basis(Some("commit_date".into()));
         },
     )
 }

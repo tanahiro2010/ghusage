@@ -199,8 +199,8 @@ fn build_event(i: usize, r: &RawEvent) -> ActivityEvent {
     }
     let m = &mut e.meta;
     if matches!(ty, CommitAuthored | PrCommit) {
-        m.sha = Some(sha);
-        m.author_date = Some(at - SignedDuration::from_secs(r.author_shift));
+        m.set_sha(Some(sha));
+        m.set_author_date(Some(at - SignedDuration::from_secs(r.author_shift)));
         m.is_merge_commit = Some(f & 1 == 1);
     }
     if ty == ReviewSubmitted {
@@ -215,9 +215,9 @@ fn build_event(i: usize, r: &RawEvent) -> ActivityEvent {
         );
     }
     if ty == InlineComment {
-        m.thread_id = Some(format!("T{}", (f >> 3) % 8));
+        m.set_thread_id(Some(format!("T{}", (f >> 3) % 8)));
         if f & 4 == 4 {
-            m.reply_to = Some("parent".into());
+            m.set_reply_to(Some("parent".into()));
         }
     }
     if matches!(ty, CheckRun | CommitStatus) {
@@ -427,7 +427,7 @@ fn countable(e: &ActivityEvent) -> bool {
 fn time_of(e: &ActivityEvent, basis: CommitDateBasis) -> Timestamp {
     match (e.event_type, basis) {
         (EventType::CommitAuthored | EventType::PrCommit, CommitDateBasis::Author) => {
-            e.meta.author_date.unwrap_or(e.occurred_at)
+            e.meta.author_date().unwrap_or(e.occurred_at)
         }
         _ => e.occurred_at,
     }
@@ -620,7 +620,7 @@ proptest! {
         let commits: HashSet<(&str, &str)> = in_scope
             .iter()
             .filter(|e| e.event_type == EventType::CommitAuthored && is_me(&e.actor))
-            .map(|e| (e.repository_id.as_str(), e.meta.sha.as_deref().unwrap()))
+            .map(|e| (e.repository_id.as_str(), e.meta.sha().unwrap()))
             .collect();
         prop_assert_eq!(s.commits, commits.len() as u64);
         prop_assert_eq!(s.prs_created, mine(EventType::PrOpened));
@@ -763,7 +763,7 @@ proptest! {
             .enumerate()
         {
             let (pr_id, _, _) = PRS[target.get(k).copied().unwrap_or(0)];
-            let sha = e.meta.sha.clone().unwrap();
+            let sha = e.meta.sha().map(String::from).unwrap();
             let mut c = e.clone();
             c.event_id = EventId::pr_commit(pr_id, &sha);
             c.event_type = EventType::PrCommit;

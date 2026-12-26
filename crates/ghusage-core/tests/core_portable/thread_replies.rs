@@ -30,28 +30,26 @@ fn ev(id: EventId, ty: EventType, meta: EventMeta, t: &str) -> ActivityEvent {
     }
 }
 fn review(id: &str, state: ReviewState) -> ActivityEvent {
+    let mut meta = EventMeta::default();
+    meta.review_state = Some(state);
+    meta.set_review_id(Some(id.into()));
     let mut e = ev(
         EventId::review(id),
         EventType::ReviewSubmitted,
-        EventMeta {
-            review_state: Some(state),
-            review_id: Some(id.into()),
-            ..Default::default()
-        },
+        meta,
         "2026-11-20T10:00:00Z",
     );
     e.entity_id = id.into();
     e
 }
 fn inline(id: &str, review: &str, reply_to: Option<&str>) -> ActivityEvent {
+    let mut meta = EventMeta::default();
+    meta.set_review_id(Some(review.into()));
+    meta.set_reply_to(reply_to.map(Into::into));
     ev(
         EventId::comment(id),
         EventType::InlineComment,
-        EventMeta {
-            review_id: Some(review.into()),
-            reply_to: reply_to.map(Into::into),
-            ..Default::default()
-        },
+        meta,
         "2026-11-20T10:00:00Z",
     )
 }
@@ -103,13 +101,12 @@ fn review_with_new_inline_comment_counts() {
 
 #[test]
 fn review_with_summary_or_decision_counts() {
+    let mut meta = EventMeta::default();
+    meta.set_review_id(Some("RV1".into()));
     let mut summary = ev(
         EventId::review_summary("RV1"),
         EventType::ReviewSummary,
-        EventMeta {
-            review_id: Some("RV1".into()),
-            ..Default::default()
-        },
+        meta,
         "2026-11-20T10:00:00Z",
     );
     summary.entity_id = "RV1".into();
