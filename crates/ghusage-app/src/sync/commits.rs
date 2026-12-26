@@ -467,7 +467,7 @@ async fn sync_listed_commits(
 async fn sync_commit_range(
     sh: &Shared<'_, '_, '_>,
     range: Period,
-    fetched: ghusage_github::Fetched<Vec<CommitRecord>>,
+    fetched: Fetched<Vec<CommitRecord>>,
     mut listed: Listings,
     pushed: &[PushedRepository],
     pr_repo_ids: &HashSet<String>,
@@ -673,7 +673,7 @@ async fn list_default_branches(
 }
 
 /// Result of listing the commits on one default branch.
-type BranchListing = std::result::Result<ghusage_github::Fetched<Vec<CommitRecord>>, ApiError>;
+type BranchListing = std::result::Result<Fetched<Vec<CommitRecord>>, ApiError>;
 
 /// One listing to start early: its range, the repository as cached, and
 /// where its result goes.

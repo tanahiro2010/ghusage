@@ -100,8 +100,12 @@ pub enum CoverageGeneration {
     LegacyUnusable,
     /// Commit data fetched using the listing and search strategy.
     CommitsListingSearchV1,
-    /// Pull request data fetched using the current sync strategy.
+    /// Pull request data found only through `involves:` and `reviewed-by:`
+    /// searches, before merged pull requests in the subject's own
+    /// repositories were searched as well. No longer covers a period.
     PullRequestsV1,
+    /// Pull request data fetched using the current sync strategy.
+    PullRequestsV2,
     /// Issue data fetched using the current sync strategy.
     IssuesV1,
 }
@@ -131,6 +135,10 @@ impl CoverageScope {
             (CoverageVisibility::All, CoverageGeneration::PullRequestsV1) => "pull_requests_v1",
             (CoverageVisibility::PublicOnly, CoverageGeneration::PullRequestsV1) => {
                 "pull_requests_v1_public_only"
+            }
+            (CoverageVisibility::All, CoverageGeneration::PullRequestsV2) => "pull_requests_v2",
+            (CoverageVisibility::PublicOnly, CoverageGeneration::PullRequestsV2) => {
+                "pull_requests_v2_public_only"
             }
             (CoverageVisibility::All, CoverageGeneration::IssuesV1) => "issues_v1",
             (CoverageVisibility::PublicOnly, CoverageGeneration::IssuesV1) => {

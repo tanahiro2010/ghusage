@@ -328,6 +328,17 @@ async fn mount_bob(server: &MockServer) {
         .with_priority(1)
         .mount(server)
         .await;
+    // bob owns no repository with merged pull requests.
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .and(query_param_contains(
+            "q",
+            "user:bob -involves:bob merged:>=",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(search_page(vec![])))
+        .with_priority(1)
+        .mount(server)
+        .await;
     let i = issue_2();
     Mock::given(method("GET"))
         .and(path("/search/issues"))

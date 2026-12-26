@@ -279,6 +279,20 @@ pub(crate) fn issue_timeline_page() -> String {
     )
 }
 
+/// Who merged each pull request of `$ids` (GraphQL node ids), without any
+/// of the pull request's contents.
+pub(crate) fn pull_request_mergers() -> String {
+    doc(
+        format!(
+            "query PullRequestMergers($ids: [ID!]!) {{
+  {COST}
+  nodes(ids: $ids) {{ ... on PullRequest {{ id mergedBy {{ ...ActorFields }} }} }}
+}}"
+        ),
+        &[ACTOR],
+    )
+}
+
 pub(crate) fn repository() -> String {
     doc(
         format!(
@@ -310,6 +324,7 @@ mod tests {
             ("issue", issue()),
             ("issue_timeline", issue_timeline_page()),
             ("repository", repository()),
+            ("pull_request_mergers", pull_request_mergers()),
         ];
         for c in [
             PrConnection::Commits,
@@ -347,6 +362,7 @@ mod tests {
             issue(),
             issue_timeline_page(),
             repository(),
+            pull_request_mergers(),
         ];
         for c in [
             PrConnection::Commits,

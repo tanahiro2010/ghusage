@@ -79,36 +79,57 @@ async fn search_prs(
         (sh.progress)(SyncProgress::Searching(DataKind::PullRequests));
         let mut statuses = Vec::new();
         let mut reasons = Vec::new();
-        for q in [
-            format!("involves:{}", subject.login),
-            format!("reviewed-by:{}", subject.login),
-        ] {
-            (sh.progress)(SyncProgress::Detail(format!(
-                "searching pull requests: {q} updated since {}",
-                range.start.strftime("%Y-%m-%d")
-            )));
-            let found = client
-                .search_issues(
-                    &q,
-                    IssueKind::PullRequest,
-                    range.start,
-                    opts.public_only,
-                )
-                .await?;
-            statuses.push(found.status);
-            reasons.extend(found.reason);
-            let mut keys = Vec::new();
-            for r in found.items {
-                if !unchanged(&r) && seen.insert(r.node_id.clone()) {
-                    keys.push(key(&r));
+        // Merged pull requests in owned repositories are searched at the
+        // same time; which of them are new is only known once the other
+        // searches are done.
+        let owned_search = search_merged_in_owned_repos(sh, *range);
+        let involvement = async {
+            for q in [
+                format!("involves:{}", subject.login),
+                format!("reviewed-by:{}", subject.login),
+            ] {
+                (sh.progress)(SyncProgress::Detail(format!(
+                    "searching pull requests: {q} updated since {}",
+                    range.start.strftime("%Y-%m-%d")
+                )));
+                let found = client
+                    .search_issues(
+                        &q,
+                        IssueKind::PullRequest,
+                        range.start,
+                        opts.public_only,
+                    )
+                    .await?;
+                statuses.push(found.status);
+                reasons.extend(found.reason);
+                let mut keys = Vec::new();
+                for r in found.items {
+                    if !unchanged(&r) && seen.insert(r.node_id.clone()) {
+                        keys.push(key(&r));
+                    }
+                    refs.insert(r.node_id.clone(), r);
                 }
-                refs.insert(r.node_id.clone(), r);
+                // Kept up to date, so that it is right even if a later search
+                // fails.
+                sh.report.borrow_mut().pull_requests_found = refs.len() as u64;
+                send(keys);
             }
-            // Kept up to date, so that it is right even if a later search
-            // fails.
-            sh.report.borrow_mut().pull_requests_found = refs.len() as u64;
-            send(keys);
+            Ok::<_, AppError>(())
+        };
+        let (involvement, owned) = futures::join!(involvement, owned_search);
+        involvement?;
+        let merged = merged_by_subject(sh, owned?, &refs, &unchanged).await?;
+        statuses.push(merged.status);
+        reasons.extend(merged.reason);
+        let mut keys = Vec::new();
+        for r in merged.items {
+            if !unchanged(&r) && seen.insert(r.node_id.clone()) {
+                keys.push(key(&r));
+            }
+            refs.insert(r.node_id.clone(), r);
         }
+        sh.report.borrow_mut().pull_requests_found = refs.len() as u64;
+        send(keys);
         let reason = (!reasons.is_empty()).then(|| reasons.join("; "));
         search_status.push((*range, CoverageStatus::combine(statuses), reason));
     }
@@ -140,6 +161,81 @@ async fn search_prs(
     }
     send(keys);
     Ok(search_status)
+}
+
+/// Pull requests merged since the start of `range` in repositories the
+/// subject owns. `involves:` does not cover the merger, so a pull request
+/// the subject only merged (such as a bot's dependency update) is found
+/// this way; [`merged_by_subject`] keeps the ones the subject merged.
+/// Pull requests the subject is involved in are left out: the `involves:`
+/// search over the same update range already finds them.
+async fn search_merged_in_owned_repos(
+    sh: &Shared<'_, '_, '_>,
+    range: Period,
+) -> Result<Fetched<Vec<IssueRef>>> {
+    let (client, subject, opts) = (sh.client, sh.subject, sh.opts);
+    let q = format!(
+        "user:{0} -involves:{0} merged:>={1}",
+        subject.login,
+        range.start.strftime("%Y-%m-%dT%H:%M:%S%:z")
+    );
+    (sh.progress)(SyncProgress::Detail(format!(
+        "searching pull requests: {q} updated since {}",
+        range.start.strftime("%Y-%m-%d")
+    )));
+    Ok(client
+        .search_issues(&q, IssueKind::PullRequest, range.start, opts.public_only)
+        .await?)
+}
+
+/// The pull requests of `found` that the other searches did not find
+/// (`known`) and that the subject merged. The search cannot tell who
+/// merged, so for pull requests not already known to be unchanged, one
+/// small query per 100 asks GitHub; the others are never fetched in full.
+async fn merged_by_subject(
+    sh: &Shared<'_, '_, '_>,
+    found: Fetched<Vec<IssueRef>>,
+    known: &BTreeMap<String, IssueRef>,
+    unchanged: &dyn Fn(&IssueRef) -> bool,
+) -> Result<Fetched<Vec<IssueRef>>> {
+    let mut statuses = vec![found.status];
+    let mut reasons: Vec<String> = found.reason.into_iter().collect();
+    let mut items = Vec::new();
+    let mut to_check = Vec::new();
+    for r in found.items {
+        if known.contains_key(&r.node_id) {
+            continue;
+        }
+        // Only a pull request kept earlier for this account can be
+        // unchanged, and it was kept because the subject took part in it.
+        if unchanged(&r) {
+            items.push(r);
+        } else {
+            to_check.push(r);
+        }
+    }
+    if !to_check.is_empty() {
+        let ids: Vec<String> = to_check.iter().map(|r| r.node_id.clone()).collect();
+        let mergers = sh.client.pull_request_mergers(&ids).await?;
+        statuses.push(mergers.status);
+        reasons.extend(mergers.reason);
+        let merged_by_subject: HashSet<String> = mergers
+            .items
+            .into_iter()
+            .filter(|(_, merger)| merger.is(sh.subject))
+            .map(|(id, _)| id)
+            .collect();
+        items.extend(
+            to_check
+                .into_iter()
+                .filter(|r| merged_by_subject.contains(&r.node_id)),
+        );
+    }
+    Ok(Fetched {
+        items,
+        status: CoverageStatus::combine(statuses),
+        reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
+    })
 }
 
 /// Fetches the pull requests queued by [`search_prs`] until it is done, and

@@ -1244,6 +1244,22 @@ impl World {
     /// The pull and issue searches of this world's account.
     async fn mount_issue_searches(&self, server: &MockServer) {
         let login = self.account.login.as_str();
+        let involved = |p: &PrFixture| -> bool {
+            let authored = p.gql["author"]["login"].as_str() == Some(login);
+            let participated = ["reviews", "comments"]
+                .iter()
+                .filter_map(|key| p.gql[*key]["nodes"].as_array())
+                .flatten()
+                .any(|node| node["author"]["login"].as_str() == Some(login));
+            let requested = p.gql["timelineItems"]["nodes"]
+                .as_array()
+                .is_some_and(|nodes| {
+                    nodes
+                        .iter()
+                        .any(|node| node["requestedReviewer"]["login"].as_str() == Some(login))
+                });
+            p.reviewed_by_me || authored || participated || requested
+        };
         let pr_items = |only_reviewed: bool| -> Vec<Value> {
             self.prs
                 .iter()
@@ -1251,21 +1267,7 @@ impl World {
                     if only_reviewed {
                         p.reviewed_by_me
                     } else {
-                        let authored = p.gql["author"]["login"].as_str() == Some(login);
-                        let participated = ["reviews", "comments"]
-                            .iter()
-                            .filter_map(|key| p.gql[*key]["nodes"].as_array())
-                            .flatten()
-                            .any(|node| node["author"]["login"].as_str() == Some(login));
-                        let requested =
-                            p.gql["timelineItems"]["nodes"]
-                                .as_array()
-                                .is_some_and(|nodes| {
-                                    nodes.iter().any(|node| {
-                                        node["requestedReviewer"]["login"].as_str() == Some(login)
-                                    })
-                                });
-                        p.reviewed_by_me || authored || participated || requested
+                        involved(p)
                     }
                 })
                 .map(|p| search_issue(&p.owner, &p.name, p.number, &p.node_id, true, &p.updated_at))
@@ -1284,6 +1286,50 @@ impl World {
                 format!("reviewed-by:{login} is:pr"),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(search_page(pr_items(true))))
+            .mount(server)
+            .await;
+        // Merged pull requests the account is not involved in, in
+        // repositories it owns, and who merged them.
+        let owned_merged: Vec<&PrFixture> = self
+            .prs
+            .iter()
+            .filter(|p| p.owner == login && !p.gql["mergedAt"].is_null() && !involved(p))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .and(query_param_contains(
+                "q",
+                format!("user:{login} -involves:{login} merged:>="),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(search_page(
+                    owned_merged
+                        .iter()
+                        .map(|p| {
+                            search_issue(
+                                &p.owner,
+                                &p.name,
+                                p.number,
+                                &p.node_id,
+                                true,
+                                &p.updated_at,
+                            )
+                        })
+                        .collect(),
+                )),
+            )
+            .mount(server)
+            .await;
+        let nodes: Vec<Value> = owned_merged
+            .iter()
+            .map(|p| json!({ "id": p.gql["id"], "mergedBy": p.gql["mergedBy"] }))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("query PullRequestMergers"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "data": { "nodes": nodes } })),
+            )
             .mount(server)
             .await;
         let issue_items: Vec<Value> = self

@@ -3415,3 +3415,110 @@ async fn a_graphql_limit_too_far_away_leaves_the_repository_lookups_partial() {
     assert!(reasons.contains("someone/patched"), "{reasons}");
     assert!(reasons.contains("rate limit"), "{reasons}");
 }
+
+/// A merged pull request in my repository me/dotfiles, opened by a bot and
+/// touched by nobody else, created 03-07 08:00 and merged by `merged_by`
+/// at 03-07 09:00.
+fn bot_pr_merged_by(number: u64, node_id: &str, merged_by: Value) -> PrFixture {
+    let head = sha(70 + number);
+    PrFixture {
+        owner: ME.into(),
+        name: "dotfiles".into(),
+        number,
+        node_id: node_id.into(),
+        updated_at: "2024-03-07T09:00:00Z".into(),
+        reviewed_by_me: false,
+        check_runs: vec![],
+        gql: json!({
+            "id": node_id,
+            "number": number,
+            "title": "Bump a dependency",
+            "url": format!("https://github.com/me/dotfiles/pull/{number}"),
+            "state": "MERGED",
+            "isDraft": false,
+            "createdAt": "2024-03-07T08:00:00Z",
+            "updatedAt": "2024-03-07T09:00:00Z",
+            "closedAt": "2024-03-07T09:00:00Z",
+            "mergedAt": "2024-03-07T09:00:00Z",
+            "headRefOid": head,
+            "author": bot("dependabot"),
+            "mergedBy": merged_by,
+            "headCommit": { "nodes": [ { "commit": { "oid": head, "statusCheckRollup": null } } ] },
+            "commits": connection(vec![pr_commit(
+                "me/dotfiles",
+                number,
+                &head,
+                Some(("dependabot[bot]", "BOT_dependabot")),
+                "2024-03-07T07:50:00Z",
+            )]),
+            "reviews": connection(vec![]),
+            "reviewThreads": connection(vec![]),
+            "comments": connection(vec![]),
+            "timelineItems": connection(vec![
+                tl("MergedEvent", &format!("ME_{node_id}"), "2024-03-07T09:00:00Z", merged_by.clone(), json!({ "url": format!("https://github.com/me/dotfiles/pull/{number}#event-1") })),
+                tl("ClosedEvent", &format!("CE_{node_id}"), "2024-03-07T09:00:00Z", merged_by, json!({ "url": format!("https://github.com/me/dotfiles/pull/{number}#event-2") })),
+            ])
+        }),
+    }
+}
+
+fn mergers_requests(reqs: &[wiremock::Request]) -> usize {
+    reqs.iter()
+        .filter(|r| r.url.path() == "/graphql" && body_str(r).contains("query PullRequestMergers"))
+        .count()
+}
+
+/// `involves:` does not match the person who merged a pull request, so a
+/// pull request I only merged is found by searching merged pull requests in
+/// my own repositories. Only the ones I merged are fetched, and syncing
+/// again never counts them twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_requests_i_only_merged_in_my_repositories_are_counted_once() {
+    let base = serve(&World::base()).await;
+    let before = Env::new(&base);
+    before.sync(&[]).await.expect_code(0).assert_clean();
+    let base_metrics = before.offline_json(&["overview"]).await.json()["metrics"].clone();
+
+    let mut world = World::base();
+    world.prs.push(bot_pr_merged_by(4, "PR_BOT_ME", user(ME)));
+    world
+        .prs
+        .push(bot_pr_merged_by(5, "PR_BOT_OTHER", bot("github-actions")));
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    let s = r.json();
+    assert_eq!(s["status"], "complete", "{s}");
+    // The three of the base world plus the one I merged.
+    assert_eq!(s["pull_requests_found"], 4, "{s}");
+    assert_eq!(s["pull_requests_fetched"], 4, "{s}");
+    let reqs = requests(&server).await;
+    assert_eq!(pr_detail_requests(&reqs, 4), 1);
+    // The one merged by someone else is checked, never fetched.
+    assert_eq!(pr_detail_requests(&reqs, 5), 0);
+    assert_eq!(mergers_requests(&reqs), 1);
+
+    let m = env.offline_json(&["overview"]).await.json()["metrics"].clone();
+    assert_eq!(
+        m["merges_performed"],
+        base_metrics["merges_performed"].as_u64().unwrap() + 1
+    );
+    // The bot's pull request is not mine.
+    assert_eq!(m["prs_merged"], base_metrics["prs_merged"]);
+    assert_eq!(m["prs_created"], base_metrics["prs_created"]);
+
+    // Syncing the same period again finds it unchanged and counts nothing
+    // twice; a full resync does not either.
+    reserve(&server, &world).await;
+    let again = env.sync(&[]).await;
+    again.expect_code(0).assert_clean();
+    let reqs = requests(&server).await;
+    assert_eq!(pr_detail_requests(&reqs, 4), 0);
+    assert_eq!(pr_detail_requests(&reqs, 5), 0);
+    let full = env.sync(&["--full"]).await;
+    full.expect_code(0).assert_clean();
+    assert_eq!(full.json()["pull_requests_found"], 4);
+    let m2 = env.offline_json(&["overview"]).await.json()["metrics"].clone();
+    assert_eq!(m, m2);
+}
