@@ -11,6 +11,9 @@ use std::fmt;
 
 use crate::coverage::CoverageStatus;
 
+mod meta;
+pub use meta::EventMeta;
+
 /// Stable unique identifier of an event. Identical events fetched from
 /// different APIs map to the same id.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -638,71 +641,6 @@ impl CheckOutcome {
             _ => Self::Unknown,
         }
     }
-}
-
-/// Type-specific event information. All fields are optional; absent means
-/// "not applicable or not observed", never zero.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EventMeta {
-    /// Commit SHA associated with the event, when applicable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha: Option<String>,
-    /// Commit author date (the event's `occurred_at` is the committer date).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub author_date: Option<Timestamp>,
-    /// Whether the commit has multiple parents.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_merge_commit: Option<bool>,
-    /// Committer identity, when reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub committer: Option<Actor>,
-    /// For PR commits: `occurred_at` is the commit time, not when it was added.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub time_basis: Option<String>,
-    /// Review state for review submission events.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_state: Option<ReviewState>,
-    /// GitHub node ID of the review.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_id: Option<String>,
-    /// GitHub node ID of the review thread.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<String>,
-    /// For inline comments: the comment this replies to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<String>,
-    /// Name of a CI check.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_name: Option<String>,
-    /// Result of a CI check or commit status.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_outcome: Option<CheckOutcome>,
-    /// GitHub node ID of the check suite.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_suite_id: Option<String>,
-    /// For a PR closed event: whether the close happened as part of a merge.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via_merge: Option<bool>,
-    /// Target of coordination events (requested reviewer, assignee, label...).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    /// Pull request title before a rename event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_title: Option<String>,
-    /// Time the source object was last edited, when reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edited_at: Option<Timestamp>,
-    /// Set on a `ReviewSubmitted` event when the review only carries replies
-    /// to existing review threads (GitHub records every thread reply as a
-    /// review with no body). Such reviews are not counted as submissions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_reply_only: Option<bool>,
-    /// Set when a resync observed that the source object no longer exists.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub removed_observed_at: Option<Timestamp>,
-    /// First line of a commit's message (commits only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_headline: Option<String>,
 }
 
 /// A normalized activity event.

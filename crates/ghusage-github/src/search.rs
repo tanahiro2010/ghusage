@@ -439,30 +439,31 @@ pub(crate) fn commit_record(
         .as_ref()
         .map(RestUser::actor)
         .filter(|a| !a.is_unknown());
+    let mut meta = EventMeta::default();
+    meta.is_merge_commit = item.parents.as_ref().map(|p| p.len() > 1);
+    meta.set_sha(Some(sha.clone()));
+    meta.set_author_date(author_date);
+    meta.set_committer(committer);
+    meta.set_message_headline(
+        detail
+            .message
+            .as_deref()
+            .map(ghusage_core::commit::headline)
+            .filter(|h| !h.is_empty())
+            .map(|h| crate::http::truncate(h, 300)),
+    );
     let event = ActivityEvent {
         event_id: EventId::commit(&repository.id, &sha),
         event_type: EventType::CommitAuthored,
         actor,
         repository_id: repository.id.clone(),
-        entity_id: sha.clone(),
+        entity_id: sha,
         parent_pr_id: None,
         occurred_at: committed_at,
         observed_at: now,
         source,
         url: item.html_url.clone(),
-        meta: EventMeta {
-            sha: Some(sha),
-            author_date,
-            is_merge_commit: item.parents.as_ref().map(|p| p.len() > 1),
-            committer,
-            message_headline: detail
-                .message
-                .as_deref()
-                .map(ghusage_core::commit::headline)
-                .filter(|h| !h.is_empty())
-                .map(|h| crate::http::truncate(h, 300)),
-            ..EventMeta::default()
-        },
+        meta,
         coverage: CoverageStatus::Complete,
     };
     Some(CommitRecord { repository, event })

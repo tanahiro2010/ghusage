@@ -328,7 +328,7 @@ fn summarize_event<'a>(
         EventType::PrCommit if by_subject => {
             if let (Some(pr), Some(sha)) = (
                 event.parent_pr_id.as_deref(),
-                event.meta.sha.as_deref(),
+                event.meta.sha(),
             ) {
                 acc.pr_commits.insert((pr, sha));
             }
@@ -372,7 +372,7 @@ fn summarize_event<'a>(
                 acc.summary.comments_written.add(event_type);
                 if event_type == EventType::InlineComment
                     && on_subject_pr
-                    && event.meta.reply_to.is_some()
+                    && event.meta.reply_to().is_some()
                     && thread_started_by_other(ds, event)
                 {
                     acc.summary.review_responses += 1;
@@ -404,8 +404,7 @@ fn summarize_event<'a>(
 
 fn thread_started_by_other(ds: &Dataset, e: &ActivityEvent) -> bool {
     e.meta
-        .thread_id
-        .as_deref()
+        .thread_id()
         .and_then(|id| ds.threads.get(id))
         .and_then(|t| t.first_comment_author.as_ref())
         .is_some_and(|a| !a.is(&ds.subject) && !a.is_unknown())

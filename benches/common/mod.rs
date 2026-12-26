@@ -88,7 +88,7 @@ pub(crate) fn data() -> (Vec<Repository>, Vec<PullRequest>, Vec<ActivityEvent>) 
                 );
             let mut meta = EventMeta::default();
             if matches!(t, EventType::CommitAuthored | EventType::PrCommit) {
-                meta.sha = Some(format!("{i:040x}"));
+                meta.set_sha(Some(format!("{i:040x}")));
             }
             if t == EventType::ReviewSubmitted {
                 meta.review_state = Some(ReviewState::Approved);

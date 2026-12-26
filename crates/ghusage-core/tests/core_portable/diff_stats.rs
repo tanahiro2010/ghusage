@@ -24,6 +24,9 @@ fn other() -> Actor {
 }
 
 fn commit(repo: &str, sha: &str, t: &str, actor: Actor, merge: bool) -> ActivityEvent {
+    let mut meta = EventMeta::default();
+    meta.set_sha(Some(sha.into()));
+    meta.is_merge_commit = Some(merge);
     ActivityEvent {
         event_id: EventId::commit(repo, sha),
         event_type: EventType::CommitAuthored,
@@ -35,11 +38,7 @@ fn commit(repo: &str, sha: &str, t: &str, actor: Actor, merge: bool) -> Activity
         observed_at: at(t),
         source: Source::Search,
         url: None,
-        meta: EventMeta {
-            sha: Some(sha.into()),
-            is_merge_commit: Some(merge),
-            ..Default::default()
-        },
+        meta,
         coverage: CoverageStatus::Complete,
     }
 }

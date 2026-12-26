@@ -179,7 +179,8 @@ fn build(f: &Fetch, index: usize, merged_before: bool) -> Built {
             at(3 + u32::try_from(k).expect("fixture index fits u32"), 10),
         );
         if bit(f.edited, k) {
-            e.meta.edited_at = Some(observed_at - SignedDuration::from_secs(60 * 60));
+            e.meta
+                .set_edited_at(Some(observed_at - SignedDuration::from_secs(60 * 60)));
         }
         events.push(e);
     }
@@ -192,7 +193,7 @@ fn build(f: &Fetch, index: usize, merged_before: bool) -> Built {
             user(author),
             at(10 + u32::try_from(k).expect("fixture index fits u32"), 15),
         );
-        e.meta.review_id = Some(format!("RV{k}"));
+        e.meta.set_review_id(Some(format!("RV{k}")));
         // A dismissal or re-request can change what the latest fetch reports.
         e.meta.review_state = Some(if bit(f.review_states, k) {
             ReviewState::Approved
@@ -221,9 +222,9 @@ fn build(f: &Fetch, index: usize, merged_before: bool) -> Built {
             user("me"),
             at(14 + u32::try_from(k).expect("fixture index fits u32"), 8),
         );
-        e.meta.thread_id = Some(format!("TH{k}"));
-        e.meta.reply_to = Some(format!("ROOT{k}"));
-        e.meta.review_id = Some(format!("RVT{k}"));
+        e.meta.set_thread_id(Some(format!("TH{k}")));
+        e.meta.set_reply_to(Some(format!("ROOT{k}")));
+        e.meta.set_review_id(Some(format!("RVT{k}")));
         events.push(e);
     }
     let mut shas = BTreeSet::new();
@@ -236,8 +237,8 @@ fn build(f: &Fetch, index: usize, merged_before: bool) -> Built {
             at(2 + u32::try_from(k).expect("fixture index fits u32"), 11),
         );
         e.entity_id.clone_from(&s);
-        e.meta.sha = Some(s.clone());
-        e.meta.time_basis = Some("commit_date".into());
+        e.meta.set_sha(Some(s.clone()));
+        e.meta.set_time_basis(Some("commit_date".into()));
         events.push(e);
         shas.insert(s);
     }

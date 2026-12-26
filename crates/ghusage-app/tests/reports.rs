@@ -94,7 +94,7 @@ fn dataset() -> Dataset {
         None,
         t(1, 10),
     );
-    commit.meta.sha = Some("abc".into());
+    commit.meta.set_sha(Some("abc".into()));
     let mut review = ev(
         "rv1",
         EventType::ReviewSubmitted,
@@ -428,7 +428,7 @@ fn own_pull_request_commits_join_the_global_commit_set_once() {
         t(1, 10),
     );
     search_hit.event_id = EventId::commit("R_pub", "abc");
-    search_hit.meta.sha = Some("abc".into());
+    search_hit.meta.set_sha(Some("abc".into()));
     let pc = |sha: &str, who: Actor| {
         let mut e = ev(
             "y",
@@ -439,7 +439,7 @@ fn own_pull_request_commits_join_the_global_commit_set_once() {
             t(1, 11),
         );
         e.event_id = EventId::pr_commit("PR_1", sha);
-        e.meta.sha = Some(sha.into());
+        e.meta.set_sha(Some(sha.into()));
         e
     };
     let bundle = PrBundle {
@@ -515,7 +515,7 @@ fn viewing_unrelated_pr_preserves_all_reports_and_offline_detail() {
         Some("PR_VIEWED"),
         t(2, 10),
     );
-    commit.meta.sha = Some("deadbeef".into());
+    commit.meta.set_sha(Some("deadbeef".into()));
     let bundle = PrBundle {
         repository: repo("R_viewed", "other", "unrelated", Visibility::Public),
         pull_request: unrelated,
@@ -606,7 +606,7 @@ fn viewing_unrelated_pr_preserves_all_reports_and_offline_detail() {
         Some("PR_VIEWED"),
         t(3, 10),
     );
-    authored_commit.meta.sha = Some("abcdef12".into());
+    authored_commit.meta.set_sha(Some("abcdef12".into()));
     let sync_bundle = PrBundle {
         repository: repo("R_viewed", "other", "unrelated", Visibility::Public),
         pull_request: involved,
@@ -672,7 +672,7 @@ fn v4_viewed_relationship_repair_preserves_participation_reports_and_offline_det
         t(2, 11),
     );
     commit.event_id = EventId::commit("R_v4", "decafbad");
-    commit.meta.sha = Some("decafbad".into());
+    commit.meta.set_sha(Some("decafbad".into()));
     let mut pr_commit = ev(
         "PR_COMMIT_V4",
         EventType::PrCommit,
@@ -682,7 +682,7 @@ fn v4_viewed_relationship_repair_preserves_participation_reports_and_offline_det
         t(2, 11),
     );
     pr_commit.event_id = EventId::pr_commit("PR_V4", "facefeed");
-    pr_commit.meta.sha = Some("facefeed".into());
+    pr_commit.meta.set_sha(Some("facefeed".into()));
     let batch = WriteBatch {
         account: subject.login.clone(),
         repositories: vec![repository],
@@ -1131,7 +1131,7 @@ fn json_output_matches_documented_schema() {
         Some("PR_2"),
         t(2, 5),
     );
-    ic.meta.thread_id = Some("TH1".into());
+    ic.meta.set_thread_id(Some("TH1".into()));
     events.push(ic);
     let ds = Dataset::new(
         base.subject.clone(),
@@ -1560,7 +1560,8 @@ fn commit_dataset() -> Dataset {
     let mut events = base.events.clone();
     for e in &mut events {
         if e.event_id.0 == "c1" {
-            e.meta.message_headline = Some("Fix \"parser\", again\u{1b}[31m red\u{7}".into());
+            e.meta
+                .set_message_headline(Some("Fix \"parser\", again\u{1b}[31m red\u{7}".into()));
         }
     }
     let mut formula = ev(
@@ -1571,8 +1572,10 @@ fn commit_dataset() -> Dataset {
         None,
         t(3, 23),
     );
-    formula.meta.sha = Some("0123456789abcdef".into());
-    formula.meta.message_headline = Some("=HYPERLINK(\"http://evil\")".into());
+    formula.meta.set_sha(Some("0123456789abcdef".into()));
+    formula
+        .meta
+        .set_message_headline(Some("=HYPERLINK(\"http://evil\")".into()));
     let mut private = ev(
         "c3",
         EventType::CommitAuthored,
@@ -1581,8 +1584,10 @@ fn commit_dataset() -> Dataset {
         None,
         t(2, 8),
     );
-    private.meta.sha = Some("fedcba9876543210".into());
-    private.meta.message_headline = Some("Launch secret plans".into());
+    private.meta.set_sha(Some("fedcba9876543210".into()));
+    private
+        .meta
+        .set_message_headline(Some("Launch secret plans".into()));
     // The same commit seen twice (search and default branch).
     events.extend([formula, private.clone(), private]);
     Dataset::new(
