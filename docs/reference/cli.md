@@ -22,6 +22,7 @@ before or after the command (`ghusage --since 30d daily` and
 | `reviews` | Reviews you submitted and reviews you received | last 7 days |
 | `comments` | Comments you wrote and comments on your pull requests | last 7 days |
 | `issues` | Issues you opened, closed or reopened | last 7 days |
+| `commits` | Your commits with date, repository, short SHA and message headline | last 7 days |
 | `pr <URL>` | Detail and timeline of one pull request | (not period based) |
 | `commit <COMMIT>` | One commit: message, people, parents, changed files and, with `--patch`, its diff | (not period based) |
 | `tui` | Interactive terminal UI | last 30 days |
@@ -39,7 +40,7 @@ months before the current one. See [Periods and time zones](./time.md).
 ### Report commands
 
 `overview`, `daily`, `weekly`, `monthly`, `yearly`, `repos`, `prs`, `reviews`,
-`comments` and `issues` sync missing ranges of the period (unless
+`comments`, `issues` and `commits` sync missing ranges of the period (unless
 `--offline`), then print the report followed by its coverage. See the
 [metric definitions](./metrics.md) for what each number means.
 
@@ -57,6 +58,15 @@ months before the current one. See [Periods and time zones](./time.md).
   pull requests.
 - `issues`: counts, the number of open issues you authored (current state),
   and each issue you opened, closed or reopened in the period.
+- `commits`: the number of commits, then one row per commit counted in
+  `metrics.commits`: when it was committed, the repository, the short SHA and
+  the first line of the message. Rows are ordered by commit time, then
+  repository, then SHA. The period and the global filters (`--repo`,
+  `--owner`, `--visibility`, `--ownership`, `--public-only`, `--timezone`,
+  `--commit-date`) apply as in other reports.
+  A commit found both on its own and inside a pull request is listed once.
+  Only the first line of the message is cached; use
+  [`commit`](#commit) for the full message.
 
 ### `prs`
 

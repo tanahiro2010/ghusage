@@ -80,6 +80,8 @@ pub enum ReportKind {
     Comments,
     /// Issues with subject activity.
     Issues,
+    /// The subject's commits, one row per counted commit.
+    Commits,
 }
 
 /// A period report. Root fields are always present; sections specific to a
@@ -254,6 +256,7 @@ fn build_on(ds: &Dataset, opts: &metrics::Options, ctx: &QueryContext, kind: Rep
         }
         ReportKind::Comments => r.comments = Some(metrics::comment_rows(ds, opts)),
         ReportKind::Issues => r.issues = Some(metrics::issue_rows(ds, opts)),
+        ReportKind::Commits => r.commits = Some(metrics::commit_rows(ds, opts)),
         _ => {}
     }
     r

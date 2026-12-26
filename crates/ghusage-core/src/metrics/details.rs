@@ -370,6 +370,8 @@ pub struct CommitRow {
     pub sha: Option<String>,
     /// The date the commit is attributed to (see [`CommitDateBasis`]).
     pub committed_at: Timestamp,
+    /// Calendar date of `committed_at` in the report time zone.
+    pub date: Date,
     /// Repository display name.
     pub repository: String,
     /// Whether the commit has multiple parents.
@@ -377,29 +379,41 @@ pub struct CommitRow {
     /// GitHub commit URL, when available.
     pub url: Option<String>,
     /// First line of the commit message, when it was fetched.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub message_headline: Option<String>,
 }
 
-/// The subject's distinct commits in the period, oldest first. There is
-/// exactly one row per commit counted in [`Summary::commits`].
+/// The subject's distinct commits in the period, oldest first; commits at
+/// the same instant are ordered by repository, then SHA. There is exactly
+/// one row per commit counted in [`Summary::commits`].
 #[must_use]
 pub fn commit_rows(ds: &Dataset, opts: &Options) -> Vec<CommitRow> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut rows: Vec<CommitRow> = selected(ds, opts)
         .filter(|e| e.event_type == EventType::CommitAuthored && e.actor.is(&ds.subject))
         .filter(|e| seen.insert(e.event_id.as_str()))
-        .map(|e| CommitRow {
-            event_id: e.event_id.0.clone(),
-            sha: e.meta.sha.clone(),
-            committed_at: event_time(e, opts.commit_basis),
-            repository: ds.repo_name(&e.repository_id),
-            is_merge_commit: e.meta.is_merge_commit == Some(true),
-            url: e.url.clone(),
-            message_headline: e.meta.message_headline.clone(),
+        .map(|e| {
+            let committed_at = event_time(e, opts.commit_basis);
+            CommitRow {
+                event_id: e.event_id.0.clone(),
+                sha: e.meta.sha.clone(),
+                committed_at,
+                date: opts.zone.local_date(committed_at),
+                repository: ds.repo_name(&e.repository_id),
+                is_merge_commit: e.meta.is_merge_commit == Some(true),
+                url: e.url.clone(),
+                message_headline: e.meta.message_headline.clone(),
+            }
         })
         .collect();
-    rows.sort_by(|a, b| (a.committed_at, &a.event_id).cmp(&(b.committed_at, &b.event_id)));
+    rows.sort_by(|a, b| {
+        (a.committed_at, &a.repository, &a.sha, &a.event_id).cmp(&(
+            b.committed_at,
+            &b.repository,
+            &b.sha,
+            &b.event_id,
+        ))
+    });
     rows
 }
 

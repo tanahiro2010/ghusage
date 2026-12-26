@@ -166,6 +166,7 @@ const fn command_name(cmd: &Command) -> &'static str {
         Command::Reviews => "reviews",
         Command::Comments => "comments",
         Command::Issues => "issues",
+        Command::Commits => "commits",
         Command::Pr(_) => "pr",
         Command::Commit(_) => "commit",
         Command::Tui => "tui",
@@ -311,6 +312,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::Reviews => report_cmd(&g, &cmd, zone, ReportKind::Reviews, false).await,
         Command::Comments => report_cmd(&g, &cmd, zone, ReportKind::Comments, false).await,
         Command::Issues => report_cmd(&g, &cmd, zone, ReportKind::Issues, false).await,
+        Command::Commits => report_cmd(&g, &cmd, zone, ReportKind::Commits, false).await,
         Command::Prs(ref a) => {
             let kind = ReportKind::PullRequests {
                 participation: if a.all_participants {

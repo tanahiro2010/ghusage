@@ -14,9 +14,9 @@ use wiremock::matchers::{method, path, query_param, query_param_contains};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Every period report command.
-const ALL_REPORTS: [&str; 10] = [
+const ALL_REPORTS: [&str; 11] = [
     "overview", "daily", "weekly", "monthly", "yearly", "repos", "prs", "reviews", "comments",
-    "issues",
+    "issues", "commits",
 ];
 
 fn period_args<'a>(cmd: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
@@ -565,6 +565,170 @@ async fn repo_and_timezone_options_change_the_report() {
         bucket(&tokyo, "2024-03-08")["bucket"]["start"],
         "2024-03-07T15:00:00Z"
     );
+}
+
+// ---------------------------------------------------------------------------
+// commits
+// ---------------------------------------------------------------------------
+
+/// [`World::base`] with a message on sha 3 that carries terminal escape
+/// sequences and a second line.
+fn world_with_hostile_message() -> World {
+    let mut w = World::base();
+    let message = "Tidy \u{1b}]8;;https://evil.example\u{7}up\u{1b}]8;;\u{7}\u{1b}[2J, \"quoted\"\n\nBody line";
+    let sha3 = sha(3);
+    let set = |v: &mut Value| {
+        if v["sha"] == sha3.as_str() {
+            v["commit"]["message"] = json!(message);
+        }
+    };
+    w.commits.iter_mut().for_each(set);
+    w.repo_mut(ME, "dotfiles")
+        .default_branch
+        .iter_mut()
+        .for_each(set);
+    w
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_lists_each_commit_with_filters_time_zone_and_clean_messages() {
+    let server = serve(&world_with_hostile_message()).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0);
+    let api_calls = requests(&server).await.len();
+
+    // My six commits, oldest first: sha 11, 1 (03-04), 12, 2 (03-05),
+    // 21 (03-06), 3 (03-07 23:30Z). Bob's, dependabot's and the unlinked
+    // commits are not mine.
+    let j = env.offline_json(&["commits"]).await;
+    j.expect_code(0).assert_clean();
+    let j = j.json();
+    let rows = j["commits"].as_array().unwrap();
+    let listed: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|c| (c["date"].as_str().unwrap(), c["sha"].as_str().unwrap()))
+        .collect();
+    let (s1, s2, s3, s11, s12, s21) = (sha(1), sha(2), sha(3), sha(11), sha(12), sha(21));
+    assert_eq!(
+        listed,
+        vec![
+            ("2024-03-04", s11.as_str()),
+            ("2024-03-04", s1.as_str()),
+            ("2024-03-05", s12.as_str()),
+            ("2024-03-05", s2.as_str()),
+            ("2024-03-06", s21.as_str()),
+            ("2024-03-07", s3.as_str()),
+        ]
+    );
+    assert_eq!(j["metrics"]["commits"], 6);
+    assert_eq!(rows[1]["message_headline"], "Change things");
+    assert_eq!(rows[3]["is_merge_commit"], true);
+    // JSON keeps the text as GitHub sent it (escaped by JSON itself); only
+    // the first line is kept.
+    assert_eq!(
+        rows[5]["message_headline"],
+        "Tidy \u{1b}]8;;https://evil.example\u{7}up\u{1b}]8;;\u{7}\u{1b}[2J, \"quoted\""
+    );
+
+    // --repo and --timezone: in Tokyo sha 3 falls on 03-08.
+    let tokyo = env
+        .offline_json(&[
+            "commits",
+            "--repo",
+            "me/dotfiles",
+            "--timezone",
+            "Asia/Tokyo",
+        ])
+        .await
+        .json();
+    let listed: Vec<(&str, &str)> = tokyo["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["date"].as_str().unwrap(), c["sha"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            ("2024-03-05", s2.as_str()),
+            ("2024-03-06", s21.as_str()),
+            ("2024-03-08", s3.as_str()),
+        ]
+    );
+    // --since 2024-03-05 --until 2024-03-06 covers both whole days: sha 12,
+    // 2 and 21.
+    let narrow = env
+        .run(&[
+            "commits",
+            "--since",
+            "2024-03-05",
+            "--until",
+            "2024-03-06",
+            "--offline",
+            "--format",
+            "json",
+        ])
+        .await
+        .json();
+    let shas: Vec<&str> = narrow["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["sha"].as_str().unwrap())
+        .collect();
+    assert_eq!(shas, vec![s12.as_str(), s2.as_str(), s21.as_str()]);
+    // None of my commits is in a private repository.
+    let private = env
+        .offline_json(&["commits", "--visibility", "private"])
+        .await
+        .json();
+    assert_eq!(private["commits"], json!([]));
+
+    // The table: escape sequences are gone and only the first line shows.
+    let t = env.run(&period_args(&["commits"], &["--no-color"])).await;
+    t.expect_code(0).assert_clean();
+    assert!(!t.stdout.contains('\u{1b}'), "{}", t.stdout);
+    assert!(!t.stdout.contains('\u{7}'), "{}", t.stdout);
+    assert!(!t.stdout.contains("Body line"), "{}", t.stdout);
+    let body: Vec<&str> = t
+        .stdout
+        .lines()
+        .skip_while(|l| !l.starts_with("Committed"))
+        .take_while(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        body,
+        vec![
+            "Committed         Repository   SHA      Message",
+            "2024-03-04 08:30  acme/widget  0000000",
+            "2024-03-04 10:00  acme/widget  0000000  Change things",
+            "2024-03-05 09:30  acme/widget  0000000",
+            "2024-03-05 12:00  me/dotfiles  0000000  Change things",
+            "2024-03-06 07:50  me/dotfiles  0000000",
+            "2024-03-07 23:30  me/dotfiles  0000000  Tidy up, \"quoted\"",
+        ]
+    );
+    let summary: Vec<&str> = t.stdout.lines().skip(1).map(str::trim).collect();
+    assert_eq!(summary[0], "Commits  6 (1 merge)", "{}", t.stdout);
+
+    // CSV: the message is quoted, cleaned and on one line.
+    let c = env
+        .run(&period_args(&["commits"], &["--format", "csv"]))
+        .await;
+    c.expect_code(0).assert_clean();
+    let last = c.stdout.lines().last().unwrap();
+    assert_eq!(
+        last,
+        format!(
+            "2024-03-07,2024-03-07T23:30:00Z,me/dotfiles,0000000,{s3},\"Tidy up, \"\"quoted\"\"\",false,https://github.com/me/dotfiles/commit/{s3},complete"
+        )
+    );
+
+    // Markdown is not offered; nothing above contacted GitHub.
+    env.run(&period_args(&["commits"], &["--format", "markdown"]))
+        .await
+        .expect_code(2);
+    assert_eq!(requests(&server).await.len(), api_calls);
 }
 
 // ---------------------------------------------------------------------------
@@ -1220,6 +1384,18 @@ async fn csv_output_of_every_report_parses_and_matches_json() {
             ("me/dotfiles", "5", "true", "1")
         ]
     );
+
+    // commits: one row per commit counted in `metrics.commits`, in the
+    // same order as JSON.
+    let (rows, j) = &parsed["commits"];
+    assert_eq!(rows.len(), 6);
+    assert_eq!(j["metrics"]["commits"], 6);
+    for (r, c) in rows.iter().zip(j["commits"].as_array().unwrap()) {
+        assert_eq!(r["sha"], c["sha"].as_str().unwrap());
+        assert_eq!(r["short_sha"], &c["sha"].as_str().unwrap()[..7]);
+        assert_eq!(r["date"], c["date"].as_str().unwrap());
+        assert_eq!(r["repository"], c["repository"].as_str().unwrap());
+    }
 
     // pr: one row per timeline event, same as JSON.
     let url = "https://github.com/acme/widget/pull/10";
