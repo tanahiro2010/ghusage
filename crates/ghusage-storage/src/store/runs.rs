@@ -40,18 +40,6 @@ impl Store {
             .map_err(|e| classify(e.into()))
     }
 
-    /// Removes the synchronization cursors of an account whose key starts
-    /// with `prefix`, returning how many were removed.
-    pub fn remove_cursors(&mut self, account: &str, prefix: &str) -> Result<usize> {
-        self.conn
-            .execute(
-                "DELETE FROM sync_cursors WHERE substr(key, 1, length(?2)) = ?2 \
-                 AND account_id = (SELECT id FROM accounts WHERE login = ?1)",
-                params![account, prefix],
-            )
-            .map_err(|e| classify(e.into()))
-    }
-
     /// Creates a running sync record and returns its database identifier.
     pub fn begin_sync_run(
         &mut self,

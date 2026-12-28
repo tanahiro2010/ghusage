@@ -485,15 +485,19 @@ fn cursors_are_removed_by_key_prefix_for_one_account() {
         })
         .unwrap();
     }
-    assert_eq!(s.remove_cursors("ALICE", "list:a:").unwrap(), 2);
+    s.apply(&WriteBatch {
+        account: "alice".into(),
+        removed_cursor_prefixes: vec!["list:a:".into()],
+        cursors: cursors(&["list:a:R3"]),
+        ..Default::default()
+    })
+    .unwrap();
     assert_eq!(s.cursor("alice", "list:a:R1").unwrap(), None);
     assert_eq!(s.cursor("alice", "list:a:R2").unwrap(), None);
-    // Other prefixes, including one a `LIKE` pattern would match, and other
-    // accounts are kept.
+    assert!(s.cursor("alice", "list:a:R3").unwrap().is_some());
     assert!(s.cursor("alice", "list:b:R1").unwrap().is_some());
     assert!(s.cursor("alice", "list_a").unwrap().is_some());
     assert!(s.cursor("bob", "list:a:R1").unwrap().is_some());
-    assert_eq!(s.remove_cursors("carol", "list:").unwrap(), 0);
 }
 
 #[test]

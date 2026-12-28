@@ -174,6 +174,9 @@ pub struct WriteBatch {
     pub coverage: Vec<CoverageRecord>,
     /// `(key, value)` sync cursors for `account`.
     pub cursors: Vec<(String, String)>,
+    /// Key prefixes of sync cursors of `account` to remove, before `cursors`
+    /// are stored.
+    pub removed_cursor_prefixes: Vec<String>,
 }
 
 /// A commit stored for an account, as [`Store::commits_in`] lists it.

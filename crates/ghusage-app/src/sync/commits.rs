@@ -94,11 +94,11 @@ async fn persist_commit_range(
     sh.report.borrow_mut().commits_found += found.len() as u64;
     let mut batch = WriteBatch {
         account: subject.login.clone(),
+        removed_cursor_prefixes: vec![listing_prefix(opts)],
         ..Default::default()
     };
     add_commits(&mut batch, found.into_values().collect());
-    // A repository whose commits an interrupted sync listed is written as if
-    // it had been listed now.
+    // As an uninterrupted sync would, with the repository as listed now.
     for repo in resumed {
         if !batch.repositories.iter().any(|r| r.id == repo.id) {
             batch.repositories.push(repo);
@@ -168,9 +168,6 @@ async fn persist_commit_range(
     }
     sh.writable().await?;
     sh.store.borrow_mut().apply(&batch)?;
-    sh.store
-        .borrow_mut()
-        .remove_cursors(&subject.login, &listing_prefix(opts))?;
     sh.report.borrow_mut().coverage.push(rec);
     Ok(())
 }
@@ -634,8 +631,7 @@ struct Listings {
 /// `range` into `listed`, `total` being the number of listings of the range.
 /// A listing started early is used instead of listing again, and what an
 /// interrupted sync listed already is not listed again (see
-/// [`ListedBefore`]). Each listing is stored as it finishes, with the
-/// permissions of `known` repositories.
+/// [`ListedBefore`]).
 async fn list_default_branches(
     sh: &Shared<'_, '_, '_>,
     range: Period,
@@ -735,12 +731,9 @@ async fn list_default_branches(
 }
 
 /// Stores the commits of one complete default branch listing of `repo` in
-/// `range`, and that the listing finished, so that a rerun of an
-/// interrupted sync does not list it again. The repository takes the
-/// permission it is known with, as when the range is stored. Commits of a
-/// repository whose permission is not known yet are stored with the range,
-/// once it is looked up, so that the stored repository is never left
-/// without it.
+/// `range`, and that the listing finished. A repository whose permission is
+/// not known yet is left to the range, which looks it up, so that it is
+/// never stored without one.
 async fn store_listing(
     sh: &Shared<'_, '_, '_>,
     range: Period,
@@ -774,7 +767,11 @@ async fn store_listing(
             repo.accessible = true;
         }
     }
-    if batch.repositories.iter().any(|r| r.viewer_permission.is_none()) {
+    if batch
+        .repositories
+        .iter()
+        .any(|r| r.viewer_permission.is_none())
+    {
         return Ok(());
     }
     sh.writable().await?;
@@ -782,8 +779,6 @@ async fn store_listing(
     Ok(())
 }
 
-/// Start of the keys under which the default branch listings of a sync
-/// mode are kept until their range is stored.
 fn listing_prefix(opts: &SyncOptions) -> String {
     let mode = if opts.public_only { "public" } else { "all" };
     format!("commit_listing:{mode}:")
@@ -793,33 +788,25 @@ fn listing_key(opts: &SyncOptions, repository_id: &str) -> String {
     format!("{}{repository_id}", listing_prefix(opts))
 }
 
-/// How long before a listing started a push may have been and still not be
-/// in it, as far as [`ListedBefore`] can tell: the push time comes from
-/// GitHub's clock, in whole seconds, and the start of the listing from the
-/// local clock.
+/// Allowance between GitHub's clock, which gives push times, and the local
+/// one, which gives the start of a listing.
 const PUSH_TIME_MARGIN: SignedDuration = SignedDuration::from_hours(1);
 
-/// A default branch listing finished by an earlier sync whose commit range
-/// was not stored, because the sync was interrupted or failed. Its commits
-/// are stored already. Kept per account and sync mode (all or public
-/// repositories) and dropped once the range is stored.
+/// A default branch listing, already stored, of an earlier sync whose
+/// commit range was not stored. Kept per account and sync mode until the
+/// range is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ListedBefore {
-    /// Start of the period listed.
     start: Timestamp,
-    /// End of the period listed.
     end: Timestamp,
-    /// When the sync that first listed the period started: pushes before it
-    /// are in the listing.
+    /// When the sync that first listed the period started.
     listed_at: Timestamp,
-    /// Whether the listing found commits.
     had_commits: bool,
 }
 
 impl ListedBefore {
     /// The listing of `repository_id` usable for `range`: one that starts
-    /// at or before the range and reaches into it. None for a full sync,
-    /// or when the stored value cannot be read.
+    /// at or before the range and reaches into it.
     fn load(sh: &Shared<'_, '_, '_>, repository_id: &str, range: Period) -> Result<Option<Self>> {
         if sh.opts.full {
             return Ok(None);
@@ -834,18 +821,16 @@ impl ListedBefore {
     }
 
     /// What is left to list of `range` for a repository last pushed to at
-    /// `pushed_at`: nothing when the listing covers the range or nothing
-    /// was pushed since (more than [`PUSH_TIME_MARGIN`] before the listing
-    /// started); otherwise the rest of the range, from `overlap`
-    /// before the end of the listing, as when a sync continues from its
-    /// coverage.
+    /// `pushed_at`, from `overlap` before the end of the listing.
     fn left_to_list(
         &self,
         range: Period,
         pushed_at: Option<Timestamp>,
         overlap: SignedDuration,
     ) -> Option<Period> {
-        let unchanged = pushed_at.is_some_and(|t| t < self.listed_at - PUSH_TIME_MARGIN);
+        // A commit dated after the end of the listing is pushed after it.
+        let since = self.listed_at.min(self.end) - PUSH_TIME_MARGIN;
+        let unchanged = pushed_at.is_some_and(|t| t < since);
         if self.end >= range.end || unchanged {
             return None;
         }
@@ -926,9 +911,6 @@ struct EarlyListings {
 impl EarlyListings {
     /// The listings to start early for `ranges`, from the cache.
     ///
-    /// Repositories with a listing an interrupted sync finished are listed
-    /// later, if at all (see [`ListedBefore`]).
-    ///
     /// Cached commits alone do not relate a repository to the subject:
     /// commit search also finds them in repositories that are never listed,
     /// such as copies. Those of cached commits are listed early only when
@@ -967,7 +949,6 @@ impl EarlyListings {
                 of_commits.chain(of_prs).map(|r| (&r.id, r)).collect();
             let repos = repos.into_values().cloned();
             for repo in listable(repos, opts) {
-                // What an interrupted sync listed is not listed again.
                 if ListedBefore::load(sh, &repo.id, *range)?.is_some() {
                     continue;
                 }
@@ -1023,7 +1004,7 @@ mod listed_before_tests {
         ListedBefore {
             start: at("2024-03-04T00:00:00Z"),
             end: at("2024-03-11T00:00:00Z"),
-            listed_at: at("2024-03-11T12:00:00Z"),
+            listed_at: at("2024-03-10T12:00:00Z"),
             had_commits: true,
         }
     }
@@ -1075,15 +1056,13 @@ mod listed_before_tests {
             start: at("2024-03-08T00:00:00Z"),
             end: range.end,
         };
-        // Pushed after the listing, possibly after it, or not known when.
         for pushed in [
-            Some(at("2024-03-11T12:00:01Z")),
-            Some(at("2024-03-11T11:00:00Z")),
+            Some(at("2024-03-10T12:00:01Z")),
+            Some(at("2024-03-10T11:00:00Z")),
             None,
         ] {
             assert_eq!(listing().left_to_list(range, pushed, OVERLAP), Some(rest));
         }
-        // The overlap never reaches before the range.
         let short = Period {
             start: at("2024-03-09T00:00:00Z"),
             end: range.end,
@@ -1097,7 +1076,28 @@ mod listed_before_tests {
             start: at("2024-03-04T00:00:00Z"),
             end: at("2024-03-13T00:00:00Z"),
         };
-        let pushed = Some(at("2024-03-11T10:59:59Z"));
+        let pushed = Some(at("2024-03-10T10:59:59Z"));
         assert_eq!(listing().left_to_list(range, pushed, OVERLAP), None);
+    }
+
+    #[test]
+    fn a_listing_of_a_past_period_counts_pushes_since_its_end() {
+        let ended_before_it_started = ListedBefore {
+            listed_at: at("2024-03-20T12:00:00Z"),
+            ..listing()
+        };
+        let range = Period {
+            start: at("2024-03-04T00:00:00Z"),
+            end: at("2024-03-13T00:00:00Z"),
+        };
+        let rest = Period {
+            start: at("2024-03-08T00:00:00Z"),
+            end: range.end,
+        };
+        let left =
+            |pushed: &str| ended_before_it_started.left_to_list(range, Some(at(pushed)), OVERLAP);
+        assert_eq!(left("2024-03-10T22:59:59Z"), None);
+        assert_eq!(left("2024-03-10T23:00:00Z"), Some(rest));
+        assert_eq!(left("2024-03-11T09:00:00Z"), Some(rest));
     }
 }
