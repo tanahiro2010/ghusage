@@ -421,6 +421,13 @@ async fn sync_listed_commits(
     };
     let (searches, (pushed, listing_failure, listings)) =
         tokio::try_join!(searches, pushed_listings)?;
+    // The repository list gives the viewer's permission, so repositories in
+    // it need no lookup.
+    for p in &pushed {
+        known_repos
+            .entry(p.repository.id.clone())
+            .or_insert_with(|| p.repository.clone());
+    }
     let mut searches = searches.into_iter();
     let mut listings = listings.into_iter();
     // A pull request or issue search that failed sends nothing. Its phase

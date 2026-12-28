@@ -2969,6 +2969,58 @@ async fn repository_details_are_looked_up_concurrently() {
     assert_eq!(repository_names(&again), names);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn repositories_in_the_repository_list_are_not_looked_up() {
+    // Commit search finds my sha 70 in me/scratch, which has no pull
+    // request or issue of mine. My repository list already gives my
+    // permission on it.
+    let mut world = World::base();
+    let rest = rest_repo("R_scratch", ME, "User", "scratch", false);
+    world.commits.push(search_commit(
+        &rest,
+        &sha(70),
+        Some((ME, ME_ID, "User")),
+        "2024-03-07T12:00:00Z",
+        1,
+    ));
+    world.repos.push(RepoFixture {
+        owner: ME.into(),
+        name: "scratch".into(),
+        gql: gql_repo("R_scratch", user(ME), "scratch", "PUBLIC", "ADMIN"),
+        listed: listed_repo(&rest, "admin", "2024-03-07T12:00:00Z"),
+        default_branch: vec![],
+        rest,
+    });
+    let server = serve(&world).await;
+    let at = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query RepositoryDetail"))
+        .respond_with(RepositoryLookups {
+            repos: world
+                .repos
+                .iter()
+                .map(|r| (format!("{}/{}", r.owner, r.name), r.gql.clone()))
+                .collect(),
+            at: std::sync::Arc::clone(&at),
+            delay: std::time::Duration::ZERO,
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["status"], "complete");
+    let lookups: Vec<String> = at.lock().unwrap().iter().map(|(n, _)| n.clone()).collect();
+    assert!(lookups.is_empty(), "{lookups:?}");
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"]["commits"], 7);
+    assert_eq!(coverage_status(&o, "commits"), "complete");
+    assert!(repository_names(&o).contains(&"me/scratch".to_string()));
+}
+
 #[tokio::test]
 async fn a_repository_looked_up_by_name_as_another_repository_keeps_its_commits() {
     let mut world = World::base();
