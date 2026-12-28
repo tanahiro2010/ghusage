@@ -67,14 +67,31 @@ test("updates the existing bot guidance comment", async () => {
   assert.equal(calls.update[0].body, body);
 });
 
-test("does not classify a fork's dev branch as the release pull request", () => {
-  const pr = makePr({ base: "release", head: "dev", baseRepoId: 7, headRepoId: 8 });
+test("does not classify a fork's tagpr branch as the release pull request", () => {
+  const pr = makePr({ head: "tagpr-from-v1.2.3", baseRepoId: 7, headRepoId: 8 });
 
   assert.equal(isReleasePullRequest(pr), false);
 });
 
-test("classifies the same-repository dev-to-release pull request", () => {
-  const pr = makePr({ base: "release", head: "dev" });
+test("classifies the same-repository tagpr pull request into dev", () => {
+  const pr = makePr({ head: "tagpr-from-v1.2.3" });
 
   assert.equal(isReleasePullRequest(pr), true);
+});
+
+test("does not classify a pull request from dev into another branch as the release pull request", () => {
+  const pr = makePr({ base: "release", head: "dev" });
+
+  assert.equal(isReleasePullRequest(pr), false);
+});
+
+test("recommends squashing the release pull request without commit message notes", async () => {
+  const { github, context } = mockApi({
+    commits: [{ commit: { message: "[tagpr] prepare for the next release" } }],
+  });
+  context.payload.pull_request = makePr({ head: "tagpr-from-v1.2.3" });
+  const body = await runGuidance({ github, context });
+
+  assert.match(body, /release pull request maintained by tagpr; use Squash and merge/);
+  assert.doesNotMatch(body, /Commit messages/);
 });

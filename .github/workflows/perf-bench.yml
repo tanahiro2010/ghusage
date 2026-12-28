@@ -3,8 +3,8 @@ name: Benchmarks on request
 # Performance pull requests (title `perf: ...`) get a comment with a checkbox.
 # When the repository owner checks it, the benchmarks of the pull request are
 # compared with its base on one runner and posted as a comment; anyone else's
-# check is undone at once. Pull requests into `release` are benchmarked on
-# every push by bench.yml instead.
+# check is undone at once. The release pull request is benchmarked against
+# the previous release on every push by bench.yml instead.
 on:
   pull_request_target:
     types: [opened, reopened, edited]

@@ -1,9 +1,10 @@
 const COMMENT_MARKER = "<!-- ghusage-pr-guidance -->";
 
+// tagpr opens the release pull request from a `tagpr-from-vX.Y.Z` branch.
 function isReleasePullRequest(pr) {
   return (
-    pr.base.ref === "release" &&
-    pr.head.ref === "dev" &&
+    pr.base.ref === "dev" &&
+    pr.head.ref.startsWith("tagpr-from-") &&
     pr.head.repo?.id === pr.base.repo?.id
   );
 }
@@ -19,7 +20,7 @@ function buildGuidance(pr, subjects, owner, repo) {
 
   const lines = [COMMENT_MARKER, "## Pull request guidance", ""];
 
-  if (pr.base.ref !== "dev" && !releasePullRequest) {
+  if (pr.base.ref !== "dev") {
     lines.push(
       "- **Base branch:** Please target `dev`. Stacked pull requests are not used here; wait for prerequisite work to merge, then update your branch from `dev`.",
     );
@@ -33,7 +34,7 @@ function buildGuidance(pr, subjects, owner, repo) {
 
   if (releasePullRequest) {
     lines.push(
-      "- **Merge method:** This is the release pull request from `dev`; use Create a merge commit to preserve the `dev` history.",
+      "- **Merge method:** This is the release pull request maintained by tagpr; use Squash and merge. Merging it tags the release.",
     );
   } else if (subjects.length <= 2) {
     lines.push(
@@ -49,13 +50,13 @@ function buildGuidance(pr, subjects, owner, repo) {
     );
   }
 
-  if (temporaryCommits.length > 0) {
+  if (temporaryCommits.length > 0 && !releasePullRequest) {
     lines.push(
       `- **Temporary commits:** ${temporaryCommits.length} commit(s) look like work-in-progress or review-fix commits. Combine or reword them before merging.`,
     );
   }
 
-  if (nonConventional.length > 0) {
+  if (nonConventional.length > 0 && !releasePullRequest) {
     lines.push(
       `- **Commit messages:** ${nonConventional.length} commit(s) do not use the Conventional Commit format. Reword commits that will be preserved; Squash and merge is appropriate when the pull request is one cohesive change.`,
     );
