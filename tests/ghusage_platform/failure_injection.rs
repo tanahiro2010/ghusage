@@ -1472,3 +1472,252 @@ async fn a_report_warns_about_a_failed_phase_even_after_many_other_failures() {
     );
     assert_ne!(coverage_status(&r.json(), "issues"), "complete");
 }
+
+/// Repositories whose default branch commits were listed, as `owner/name`,
+/// one per request.
+fn branch_listings(reqs: &[wiremock::Request]) -> Vec<String> {
+    reqs.iter()
+        .filter_map(|r| {
+            let repo = r
+                .url
+                .path()
+                .strip_prefix("/repos/")?
+                .strip_suffix("/commits")?;
+            (repo.matches('/').count() == 1).then(|| repo.to_string())
+        })
+        .collect()
+}
+
+/// Default branch listings stored as finished while their commit range is
+/// not covered yet.
+fn finished_listings(env: &Env) -> i64 {
+    let Ok(db) = rusqlite::Connection::open_with_flags(
+        env.db_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return 0;
+    };
+    db.query_row(
+        "SELECT COUNT(*) FROM sync_cursors WHERE key LIKE 'commit\\_listing:%' ESCAPE '\\'",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap_or(0)
+}
+
+/// Starts a sync over the standard period and kills it once `ready` holds.
+async fn kill_sync_when<F, Fut>(env: &Env, ready: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let mut child = env
+        .command(&["sync", "--since", SINCE, "--until", UNTIL])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let reached = wait_until(Duration::from_secs(15), ready).await;
+    child.kill().unwrap();
+    child.wait().unwrap();
+    reached
+}
+
+/// Kills a sync whose commit search never answers once the default
+/// branches of all three repositories are listed.
+async fn kill_sync_during_commit_search(server: &wiremock::MockServer, env: &Env) {
+    Mock::given(method("GET"))
+        .and(path("/search/commits"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(search_page(vec![]))
+                .set_delay(Duration::from_secs(60)),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
+    let reached = kill_sync_when(env, || async { finished_listings(env) == 3 }).await;
+    assert!(reached, "the default branch listings were never stored");
+}
+
+/// Metrics of an uninterrupted sync of `world` over the standard period.
+async fn clean_metrics(world: &World) -> Value {
+    let server = serve(world).await;
+    let clean = Env::new(&server);
+    clean.sync(&[]).await.expect_code(0);
+    clean.offline_json(&["overview"]).await.json()["metrics"].clone()
+}
+
+/// A sync killed while commit search runs keeps the default branches it
+/// listed: the rerun does not list them again and ends with the same
+/// numbers as an uninterrupted sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_commit_search_keeps_the_listed_default_branches_for_the_rerun() {
+    let world = World::base();
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    kill_sync_during_commit_search(&server, &env).await;
+    // What was stored is not reported as complete.
+    env.run(&[
+        "overview",
+        "--since",
+        SINCE,
+        "--until",
+        UNTIL,
+        "--offline",
+        "--require-complete",
+    ])
+    .await
+    .expect_code(6);
+
+    reserve(&server, &world).await;
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["status"], "complete");
+    let reqs = requests(&server).await;
+    assert_eq!(branch_listings(&reqs), Vec::<String>::new());
+    assert!(reqs.iter().any(|r| r.url.path() == "/search/commits"));
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(coverage_status(&o, "commits"), "complete");
+    assert_eq!(o["metrics"], clean_metrics(&world).await);
+    // Once the range is covered, the listings are no longer kept.
+    assert_eq!(finished_listings(&env), 0);
+}
+
+/// A sync killed in the middle of a default branch listing lists that
+/// repository again from its first page, and only that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_sync_mid_listing_lists_only_that_repository_again() {
+    let world = World::base();
+    let server = serve(&world).await;
+    let dotfiles = &world.repos[1];
+    let listing = format!("/repos/{}/{}/commits", dotfiles.owner, dotfiles.name);
+    // The first page links to a second one, which never answers.
+    let next = format!("{}{listing}?author={ME}&page=2", server.uri());
+    Mock::given(method("GET"))
+        .and(path(listing.as_str()))
+        .and(query_param("page", "2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([]))
+                .set_delay(Duration::from_secs(60)),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(listing.as_str()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([dotfiles.default_branch[0]]))
+                .insert_header("link", format!("<{next}>; rel=\"next\"").as_str()),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    let reached = kill_sync_when(&env, || async {
+        let second_page = requests(&server)
+            .await
+            .iter()
+            .any(|r| r.url.query().is_some_and(|q| q.contains("page=2")));
+        second_page && finished_listings(&env) == 2
+    })
+    .await;
+    assert!(reached, "the sync never reached the second page");
+
+    reserve(&server, &world).await;
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(
+        branch_listings(&requests(&server).await),
+        vec![format!("{}/{}", dotfiles.owner, dotfiles.name)]
+    );
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(coverage_status(&o, "commits"), "complete");
+    assert_eq!(o["metrics"], clean_metrics(&world).await);
+}
+
+/// A rerun over a longer period lists again only the default branches
+/// pushed to since they were listed, from the sync's overlap before the end
+/// of what was listed, and finds the commits pushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn rerun_over_a_longer_period_lists_from_the_overlap_and_finds_new_commits() {
+    let mut world = World::base();
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    kill_sync_during_commit_search(&server, &env).await;
+
+    // Pushed after the interruption, and not found by commit search yet.
+    let until = "2024-03-12";
+    let widget = &mut world.repos[0];
+    let new_commit = list_commit(
+        &widget.rest,
+        &sha(7),
+        Some((ME, ME_ID, "User")),
+        "2024-03-11T09:00:00Z",
+        1,
+    );
+    widget.default_branch.insert(0, new_commit);
+    let pushed_now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    widget.listed["pushed_at"] = json!(pushed_now);
+    reserve(&server, &world).await;
+    let sync = [
+        "sync", "--since", SINCE, "--until", until, "--format", "json",
+    ];
+    let r = env.run(&sync).await;
+    r.expect_code(0).assert_clean();
+    let reqs = requests(&server).await;
+    assert_eq!(branch_listings(&reqs), vec!["acme/widget"]);
+    // Three days before the end of the earlier period, less the margin of
+    // a day every listing is asked with.
+    let listings = reqs
+        .iter()
+        .filter(|r| r.url.path().starts_with("/repos/") && r.url.path().ends_with("/commits"));
+    for r in listings {
+        let since = r.url.query_pairs().find(|(k, _)| k == "since").unwrap().1;
+        assert_eq!(since, "2024-03-07T00:00:00Z", "{}", r.url);
+    }
+
+    let report = ["overview", "--since", SINCE, "--until", until, "--offline"];
+    let resumed = env
+        .run(&[&report[..], &["--format", "json"]].concat())
+        .await;
+    let clean_server = serve(&world).await;
+    let clean = Env::new(&clean_server);
+    clean.run(&sync).await.expect_code(0);
+    let fresh = clean
+        .run(&[&report[..], &["--format", "json"]].concat())
+        .await;
+    let (resumed, fresh) = (resumed.json(), fresh.json());
+    assert_eq!(coverage_status(&resumed, "commits"), "complete");
+    assert_eq!(resumed["metrics"], fresh["metrics"]);
+    // The newest activity is the commit pushed after the interruption.
+    assert_eq!(
+        resumed["metrics"]["last_activity"], "2024-03-11T09:00:00Z",
+        "{}",
+        resumed["metrics"]
+    );
+}
+
+/// Listings finished by a sync of all repositories are not used by a
+/// public-only sync, nor by a full one.
+#[tokio::test(flavor = "multi_thread")]
+async fn listings_of_an_interrupted_sync_are_kept_per_sync_mode_and_full_ignores_them() {
+    let world = World::base();
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    kill_sync_during_commit_search(&server, &env).await;
+
+    reserve(&server, &world).await;
+    env.sync(&["--public-only"]).await.expect_code(0);
+    let mut listed = branch_listings(&requests(&server).await);
+    listed.sort();
+    assert_eq!(listed, vec!["acme/widget", "me/dotfiles"]);
+
+    reserve(&server, &world).await;
+    env.sync(&["--full"]).await.expect_code(0);
+    let mut listed = branch_listings(&requests(&server).await);
+    listed.sort();
+    assert_eq!(listed, vec!["acme/secret", "acme/widget", "me/dotfiles"]);
+}

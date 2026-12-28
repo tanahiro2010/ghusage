@@ -472,6 +472,31 @@ fn stored_data_reads_back_unchanged() {
 }
 
 #[test]
+fn cursors_are_removed_by_key_prefix_for_one_account() {
+    let mut s = Store::open_in_memory().unwrap();
+    let cursors = |keys: &[&str]| -> Vec<(String, String)> {
+        keys.iter().map(|k| ((*k).into(), "v".into())).collect()
+    };
+    for account in ["alice", "bob"] {
+        s.apply(&WriteBatch {
+            account: account.into(),
+            cursors: cursors(&["list:a:R1", "list:a:R2", "list:b:R1", "list_a"]),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    assert_eq!(s.remove_cursors("ALICE", "list:a:").unwrap(), 2);
+    assert_eq!(s.cursor("alice", "list:a:R1").unwrap(), None);
+    assert_eq!(s.cursor("alice", "list:a:R2").unwrap(), None);
+    // Other prefixes, including one a `LIKE` pattern would match, and other
+    // accounts are kept.
+    assert!(s.cursor("alice", "list:b:R1").unwrap().is_some());
+    assert!(s.cursor("alice", "list_a").unwrap().is_some());
+    assert!(s.cursor("bob", "list:a:R1").unwrap().is_some());
+    assert_eq!(s.remove_cursors("carol", "list:").unwrap(), 0);
+}
+
+#[test]
 fn sub_second_timestamps_round_trip_exactly() {
     let mut s = store_with_base();
     let precise = t(4, 1) + SignedDuration::from_nanos(123_456_789);

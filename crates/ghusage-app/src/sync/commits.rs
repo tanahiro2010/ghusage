@@ -30,6 +30,7 @@ async fn persist_commit_range(
     mut reasons: Vec<String>,
     inaccessible: Vec<RepositoryRef>,
     failed: Vec<String>,
+    resumed: Vec<Repository>,
 ) -> Result<()> {
     let (client, subject, opts, progress) = (sh.client, sh.subject, sh.opts, sh.progress);
     let known = &*known_repos;
@@ -96,6 +97,13 @@ async fn persist_commit_range(
         ..Default::default()
     };
     add_commits(&mut batch, found.into_values().collect());
+    // A repository whose commits an interrupted sync listed is written as if
+    // it had been listed now.
+    for repo in resumed {
+        if !batch.repositories.iter().any(|r| r.id == repo.id) {
+            batch.repositories.push(repo);
+        }
+    }
     // Repositories whose permission is unknown are looked up concurrently,
     // each answer used for the repository it was asked for.
     let mut pending = Vec::new();
@@ -160,6 +168,9 @@ async fn persist_commit_range(
     }
     sh.writable().await?;
     sh.store.borrow_mut().apply(&batch)?;
+    sh.store
+        .borrow_mut()
+        .remove_cursors(&subject.login, &listing_prefix(opts))?;
     sh.report.borrow_mut().coverage.push(rec);
     Ok(())
 }
@@ -371,6 +382,7 @@ async fn sync_listed_commits(
     // listing of the default branches of the repositories in it, which
     // depend on no search. A search that waits for a rate limit (this one or
     // that of pull requests or issues) does not hold them up.
+    let known = &*known_repos;
     let searches = async {
         futures::future::try_join_all(
             ranges
@@ -395,7 +407,17 @@ async fn sync_listed_commits(
             };
             let to_list = listable(candidates.into_values(), opts);
             let total = to_list.len();
-            list_default_branches(sh, *range, to_list, total, &mut listed, early).await?;
+            list_default_branches(
+                sh,
+                *range,
+                to_list,
+                total,
+                &mut listed,
+                early,
+                known,
+                &pushed,
+            )
+            .await?;
             listings.push(listed);
         }
         Ok((pushed, listing_failure, listings))
@@ -522,7 +544,17 @@ async fn sync_commit_range(
         candidates.retain(|id, _| !listed.repository_ids.contains(id));
         let to_list = listable(candidates.into_values(), opts);
         let total = listed.done + to_list.len();
-        list_default_branches(sh, range, to_list, total, &mut listed, early).await?;
+        list_default_branches(
+            sh,
+            range,
+            to_list,
+            total,
+            &mut listed,
+            early,
+            known_repos,
+            pushed,
+        )
+        .await?;
 
         let mut found: BTreeMap<EventId, CommitRecord> = BTreeMap::new();
         for c in items {
@@ -546,6 +578,7 @@ async fn sync_commit_range(
             reasons,
             listed.inaccessible,
             listed.failed,
+            listed.resumed,
         )
     .await?;
     Ok(())
@@ -593,11 +626,16 @@ struct Listings {
     reasons: Vec<String>,
     inaccessible: Vec<RepositoryRef>,
     failed: Vec<String>,
+    /// Repositories with commits listed by an interrupted sync.
+    resumed: Vec<Repository>,
 }
 
 /// Lists the subject's commits on the default branches of `repos` in
 /// `range` into `listed`, `total` being the number of listings of the range.
-/// A listing started early is used instead of listing again.
+/// A listing started early is used instead of listing again, and what an
+/// interrupted sync listed already is not listed again (see
+/// [`ListedBefore`]). Each listing is stored as it finishes, with the
+/// permissions of `known` repositories.
 async fn list_default_branches(
     sh: &Shared<'_, '_, '_>,
     range: Period,
@@ -605,14 +643,35 @@ async fn list_default_branches(
     total: usize,
     listed: &mut Listings,
     early: &EarlyListings,
+    known: &HashMap<String, Repository>,
+    pushed: &[PushedRepository],
 ) -> Result<()> {
     let (client, subject, opts, progress) = (sh.client, sh.subject, sh.opts, sh.progress);
+    let mut jobs = Vec::new();
+    for repo in repos {
+        let before = ListedBefore::load(sh, &repo.id, range)?;
+        if before.as_ref().is_some_and(|b| b.had_commits) {
+            listed.resumed.push(repo.clone());
+        }
+        let pushed_at = pushed
+            .iter()
+            .find(|p| p.repository.id == repo.id)
+            .and_then(|p| p.pushed_at);
+        let to_list = match &before {
+            Some(before) => before.left_to_list(range, pushed_at, opts.overlap),
+            None => Some(range),
+        };
+        match to_list {
+            Some(period) => jobs.push((repo, period, before)),
+            None => listed.done += 1,
+        }
+    }
     progress(SyncProgress::Fetching {
         kind: DataKind::Commits,
         done: listed.done,
         total,
     });
-    let mut stream = futures::stream::iter(repos.into_iter().map(|repo| {
+    let mut stream = futures::stream::iter(jobs.into_iter().map(|(repo, period, before)| {
         let started = early.take(range, &repo);
         async move {
             let res = match started {
@@ -629,15 +688,15 @@ async fn list_default_branches(
                 }),
                 None => {
                     client
-                        .default_branch_commits(&repo, &subject.login, range)
+                        .default_branch_commits(&repo, &subject.login, period)
                         .await
                 }
             };
-            (repo, res)
+            (repo, before, res)
         }
     }))
     .buffer_unordered(opts.concurrency.clamp(1, 16));
-    while let Some((repo, res)) = stream.next().await {
+    while let Some((repo, before, res)) = stream.next().await {
         listed.done += 1;
         progress(SyncProgress::Fetching {
             kind: DataKind::Commits,
@@ -656,6 +715,9 @@ async fn list_default_branches(
         )));
         match res {
             Ok(found) => {
+                if found.status.is_complete() {
+                    store_listing(sh, range, &repo, before, &found.items, known).await?;
+                }
                 listed.statuses.push(found.status);
                 listed.reasons.extend(found.reason);
                 listed.found.extend(found.items);
@@ -670,6 +732,171 @@ async fn list_default_branches(
         }
     }
     Ok(())
+}
+
+/// Stores the commits of one complete default branch listing of `repo` in
+/// `range`, and that the listing finished, so that a rerun of an
+/// interrupted sync does not list it again. The repository takes the
+/// permission it is known with, as when the range is stored. Commits of a
+/// repository whose permission is not known yet are stored with the range,
+/// once it is looked up, so that the stored repository is never left
+/// without it.
+async fn store_listing(
+    sh: &Shared<'_, '_, '_>,
+    range: Period,
+    repo: &Repository,
+    before: Option<ListedBefore>,
+    commits: &[CommitRecord],
+    known: &HashMap<String, Repository>,
+) -> Result<()> {
+    let listing = match before {
+        Some(before) => ListedBefore {
+            end: range.end,
+            had_commits: before.had_commits || !commits.is_empty(),
+            ..before
+        },
+        None => ListedBefore {
+            start: range.start,
+            end: range.end,
+            listed_at: sh.opts.now,
+            had_commits: !commits.is_empty(),
+        },
+    };
+    let mut batch = WriteBatch {
+        account: sh.subject.login.clone(),
+        cursors: vec![(listing_key(sh.opts, &repo.id), listing.to_string())],
+        ..Default::default()
+    };
+    add_commits(&mut batch, commits.to_vec());
+    for repo in &mut batch.repositories {
+        if let Some(permission) = known_permission(known, repo) {
+            repo.viewer_permission = Some(permission);
+            repo.accessible = true;
+        }
+    }
+    if batch.repositories.iter().any(|r| r.viewer_permission.is_none()) {
+        return Ok(());
+    }
+    sh.writable().await?;
+    sh.store.borrow_mut().apply(&batch)?;
+    Ok(())
+}
+
+/// Start of the keys under which the default branch listings of a sync
+/// mode are kept until their range is stored.
+fn listing_prefix(opts: &SyncOptions) -> String {
+    let mode = if opts.public_only { "public" } else { "all" };
+    format!("commit_listing:{mode}:")
+}
+
+fn listing_key(opts: &SyncOptions, repository_id: &str) -> String {
+    format!("{}{repository_id}", listing_prefix(opts))
+}
+
+/// How long before a listing started a push may have been and still not be
+/// in it, as far as [`ListedBefore`] can tell: the push time comes from
+/// GitHub's clock, in whole seconds, and the start of the listing from the
+/// local clock.
+const PUSH_TIME_MARGIN: SignedDuration = SignedDuration::from_hours(1);
+
+/// A default branch listing finished by an earlier sync whose commit range
+/// was not stored, because the sync was interrupted or failed. Its commits
+/// are stored already. Kept per account and sync mode (all or public
+/// repositories) and dropped once the range is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListedBefore {
+    /// Start of the period listed.
+    start: Timestamp,
+    /// End of the period listed.
+    end: Timestamp,
+    /// When the sync that first listed the period started: pushes before it
+    /// are in the listing.
+    listed_at: Timestamp,
+    /// Whether the listing found commits.
+    had_commits: bool,
+}
+
+impl ListedBefore {
+    /// The listing of `repository_id` usable for `range`: one that starts
+    /// at or before the range and reaches into it. None for a full sync,
+    /// or when the stored value cannot be read.
+    fn load(sh: &Shared<'_, '_, '_>, repository_id: &str, range: Period) -> Result<Option<Self>> {
+        if sh.opts.full {
+            return Ok(None);
+        }
+        let stored = sh
+            .store
+            .borrow()
+            .cursor(&sh.subject.login, &listing_key(sh.opts, repository_id))?;
+        Ok(stored
+            .and_then(|value| value.parse::<Self>().ok())
+            .filter(|b| (b.start..b.end).contains(&range.start)))
+    }
+
+    /// What is left to list of `range` for a repository last pushed to at
+    /// `pushed_at`: nothing when the listing covers the range or nothing
+    /// was pushed since (more than [`PUSH_TIME_MARGIN`] before the listing
+    /// started); otherwise the rest of the range, from `overlap`
+    /// before the end of the listing, as when a sync continues from its
+    /// coverage.
+    fn left_to_list(
+        &self,
+        range: Period,
+        pushed_at: Option<Timestamp>,
+        overlap: SignedDuration,
+    ) -> Option<Period> {
+        let unchanged = pushed_at.is_some_and(|t| t < self.listed_at - PUSH_TIME_MARGIN);
+        if self.end >= range.end || unchanged {
+            return None;
+        }
+        let start = (self.end - overlap).max(range.start);
+        Some(Period {
+            start,
+            end: range.end,
+        })
+    }
+}
+
+impl std::fmt::Display for ListedBefore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {} {} {}",
+            self.start,
+            self.end,
+            self.listed_at,
+            u8::from(self.had_commits)
+        )
+    }
+}
+
+impl std::str::FromStr for ListedBefore {
+    type Err = ();
+
+    fn from_str(s: &str) -> std::result::Result<Self, ()> {
+        let mut parts = s.split(' ');
+        let mut time = || {
+            parts
+                .next()
+                .and_then(|p| p.parse::<Timestamp>().ok())
+                .ok_or(())
+        };
+        let (start, end, listed_at) = (time()?, time()?, time()?);
+        let had_commits = match parts.next() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => return Err(()),
+        };
+        if parts.next().is_some() || start >= end {
+            return Err(());
+        }
+        Ok(Self {
+            start,
+            end,
+            listed_at,
+            had_commits,
+        })
+    }
 }
 
 /// Result of listing the commits on one default branch.
@@ -698,6 +925,9 @@ struct EarlyListings {
 
 impl EarlyListings {
     /// The listings to start early for `ranges`, from the cache.
+    ///
+    /// Repositories with a listing an interrupted sync finished are listed
+    /// later, if at all (see [`ListedBefore`]).
     ///
     /// Cached commits alone do not relate a repository to the subject:
     /// commit search also finds them in repositories that are never listed,
@@ -737,6 +967,10 @@ impl EarlyListings {
                 of_commits.chain(of_prs).map(|r| (&r.id, r)).collect();
             let repos = repos.into_values().cloned();
             for repo in listable(repos, opts) {
+                // What an interrupted sync listed is not listed again.
+                if ListedBefore::load(sh, &repo.id, *range)?.is_some() {
+                    continue;
+                }
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 early
                     .started
@@ -775,4 +1009,95 @@ async fn list_early(sh: &Shared<'_, '_, '_>, jobs: Vec<EarlyJob>) {
     .buffer_unordered(sh.opts.concurrency.clamp(1, 16))
     .collect::<()>()
     .await;
+}
+
+#[cfg(test)]
+mod listed_before_tests {
+    use super::*;
+
+    fn at(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    fn listing() -> ListedBefore {
+        ListedBefore {
+            start: at("2024-03-04T00:00:00Z"),
+            end: at("2024-03-11T00:00:00Z"),
+            listed_at: at("2024-03-11T12:00:00Z"),
+            had_commits: true,
+        }
+    }
+
+    const OVERLAP: SignedDuration = SignedDuration::from_hours(72);
+
+    #[test]
+    fn reads_back_what_it_stores() {
+        let l = listing();
+        assert_eq!(l.to_string().parse::<ListedBefore>(), Ok(l));
+        let none = ListedBefore {
+            had_commits: false,
+            ..l
+        };
+        assert_eq!(none.to_string().parse::<ListedBefore>(), Ok(none));
+    }
+
+    #[test]
+    fn unreadable_values_are_not_used() {
+        for value in [
+            "",
+            "2024-03-04T00:00:00Z 2024-03-11T00:00:00Z 2024-03-11T12:00:00Z",
+            "2024-03-04T00:00:00Z 2024-03-11T00:00:00Z 2024-03-11T12:00:00Z 2",
+            "2024-03-04T00:00:00Z 2024-03-11T00:00:00Z 2024-03-11T12:00:00Z 1 x",
+            "2024-03-11T00:00:00Z 2024-03-04T00:00:00Z 2024-03-11T12:00:00Z 1",
+            "page 3 of 7 1",
+        ] {
+            assert!(value.parse::<ListedBefore>().is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_when_the_listing_covers_the_range() {
+        let range = Period {
+            start: at("2024-03-05T00:00:00Z"),
+            end: at("2024-03-11T00:00:00Z"),
+        };
+        let pushed = Some(at("2024-03-12T00:00:00Z"));
+        assert_eq!(listing().left_to_list(range, pushed, OVERLAP), None);
+    }
+
+    #[test]
+    fn the_rest_of_a_longer_range_is_listed_from_the_overlap() {
+        let range = Period {
+            start: at("2024-03-04T00:00:00Z"),
+            end: at("2024-03-13T00:00:00Z"),
+        };
+        let rest = Period {
+            start: at("2024-03-08T00:00:00Z"),
+            end: range.end,
+        };
+        // Pushed after the listing, possibly after it, or not known when.
+        for pushed in [
+            Some(at("2024-03-11T12:00:01Z")),
+            Some(at("2024-03-11T11:00:00Z")),
+            None,
+        ] {
+            assert_eq!(listing().left_to_list(range, pushed, OVERLAP), Some(rest));
+        }
+        // The overlap never reaches before the range.
+        let short = Period {
+            start: at("2024-03-09T00:00:00Z"),
+            end: range.end,
+        };
+        assert_eq!(listing().left_to_list(short, None, OVERLAP), Some(short));
+    }
+
+    #[test]
+    fn a_repository_not_pushed_to_since_the_listing_is_not_listed_again() {
+        let range = Period {
+            start: at("2024-03-04T00:00:00Z"),
+            end: at("2024-03-13T00:00:00Z"),
+        };
+        let pushed = Some(at("2024-03-11T10:59:59Z"));
+        assert_eq!(listing().left_to_list(range, pushed, OVERLAP), None);
+    }
 }
