@@ -131,7 +131,7 @@ async fn batched_issues_match_single_fetches() {
         batches[0]["variables"],
         json!({ "o0": "acme", "n0": "widget", "k0": 7, "o1": "acme", "n1": "widget", "k1": 8 })
     );
-    assert!(requests(&server, "IssueDetail").await.is_empty());
+    assert_eq!(requests(&server, "IssueDetail").await.len(), 0);
 }
 
 /// A missing issue and an error inside another issue only affect their own
@@ -190,7 +190,7 @@ async fn errors_in_an_issue_batch_stay_with_their_issue() {
     assert_eq!(partial.issue.id, "I_9");
     assert!(matches!(gone, ApiError::NotFound(_)), "{gone:?}");
     assert!(gone.to_string().contains("acme/gone"), "{gone}");
-    assert!(requests(&server, "IssueDetail").await.is_empty());
+    assert_eq!(requests(&server, "IssueDetail").await.len(), 0);
 }
 
 /// Responses that cannot be attributed to single issues: every issue of
@@ -312,47 +312,74 @@ async fn batched_repositories_keep_missing_ones_apart() {
         batches[0]["variables"],
         json!({ "o0": "acme", "n0": "widget", "o1": "acme", "n1": "gone", "o2": "acme", "n2": "gadget" })
     );
-    assert!(requests(&server, "RepositoryDetail").await.is_empty());
+    assert_eq!(requests(&server, "RepositoryDetail").await.len(), 0);
+}
+
+/// Responses that cannot be attributed to single repositories: every
+/// repository of the batch is fetched again on its own.
+#[tokio::test]
+async fn unattributable_repository_batch_results_are_fetched_again_one_by_one() {
+    let cases: Vec<(&str, ResponseTemplate)> = vec![
+        (
+            "error outside the batch",
+            ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "r0": repo("widget") },
+                "errors": [{ "type": "SOMETHING_WENT_WRONG", "path": ["r9"], "message": "?" }]
+            })),
+        ),
+        ("server error", ResponseTemplate::new(502)),
+    ];
+    let alone = vec![
+        repository_alone("widget").await,
+        repository_alone("gadget").await,
+    ];
+    for (what, resp) in cases {
+        let server = MockServer::start().await;
+        mount_query(&server, "RepositoryBatch", resp).await;
+        for name in ["widget", "gadget"] {
+            Mock::given(method("POST"))
+                .and(path("/graphql"))
+                .and(body_string_contains("query RepositoryDetail"))
+                .and(body_partial_json(json!({ "variables": { "name": name } })))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(gql_data(json!({ "repository": repo(name) }))),
+                )
+                .mount(&server)
+                .await;
+        }
+        let out: Vec<Repository> = client(&server)
+            .repositories(&[("acme", "widget"), ("acme", "gadget")])
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(out, alone, "{what}");
+        assert_eq!(
+            requests(&server, "RepositoryDetail").await.len(),
+            2,
+            "{what}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn unattributable_repository_batch_results_are_fetched_again_one_by_one() {
+async fn rejected_credentials_fail_the_whole_repository_batch_without_retrying() {
     let server = MockServer::start().await;
-    mount_query(
-        &server,
-        "RepositoryBatch",
-        ResponseTemplate::new(200).set_body_json(json!({
-            "data": { "r0": repo("widget") },
-            "errors": [{ "type": "SOMETHING_WENT_WRONG", "path": ["r9"], "message": "?" }]
-        })),
-    )
-    .await;
-    for name in ["widget", "gadget"] {
-        Mock::given(method("POST"))
-            .and(path("/graphql"))
-            .and(body_string_contains("query RepositoryDetail"))
-            .and(body_partial_json(json!({ "variables": { "name": name } })))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(gql_data(json!({ "repository": repo(name) }))),
-            )
-            .mount(&server)
-            .await;
-    }
-    let out: Vec<Repository> = client(&server)
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "message": "Bad credentials",
+            "documentation_url": "https://docs.github.com/graphql"
+        })))
+        .mount(&server)
+        .await;
+    let out = client(&server)
         .repositories(&[("acme", "widget"), ("acme", "gadget")])
-        .await
-        .into_iter()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(
-        out,
-        vec![
-            repository_alone("widget").await,
-            repository_alone("gadget").await
-        ]
-    );
-    assert_eq!(requests(&server, "RepositoryDetail").await.len(), 2);
+        .await;
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|r| r.as_ref().unwrap_err().is_auth()));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -381,4 +408,52 @@ async fn repository_left_out_of_a_batch_is_fetched_again_alone() {
     let singles = requests(&server, "RepositoryDetail").await;
     assert_eq!(singles.len(), 1);
     assert_eq!(singles[0]["variables"]["name"], json!("gadget"));
+}
+
+/// Further timeline pages of a batched issue are fetched for that issue.
+#[tokio::test]
+async fn timeline_of_a_batched_issue_continues_on_its_own() {
+    let server = MockServer::start().await;
+    let mut long = issue(8);
+    long["timelineItems"] = connection(
+        vec![tl(
+            "ClosedEvent",
+            "CE_8",
+            "2024-02-02T10:00:00Z",
+            user("carol"),
+            json!({}),
+        )],
+        true,
+        Some("c8"),
+    );
+    mount_query(
+        &server,
+        "IssueBatch",
+        ResponseTemplate::new(200).set_body_json(gql_data(json!({
+            "r0": repo_with_issue(issue(7)),
+            "r1": repo_with_issue(long),
+        }))),
+    )
+    .await;
+    mount_query(
+        &server,
+        "IssueTimelinePage",
+        ResponseTemplate::new(200).set_body_json(gql_data(
+            json!({ "node": { "timelineItems": connection(vec![
+            tl("ReopenedEvent", "RE_8", "2024-02-03T10:00:00Z", user("carol"), json!({}))
+        ], false, Some("c9")) } }),
+        )),
+    )
+    .await;
+    let out: Vec<IssueBundle> = client(&server)
+        .fetch_issues(&keys(&[7, 8]))
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(out[1].status, CoverageStatus::Complete);
+    assert_eq!(out[1].events.len(), out[0].events.len() + 1);
+    let pages = requests(&server, "IssueTimelinePage").await;
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0]["variables"], json!({ "id": "I_8", "after": "c8" }));
 }
