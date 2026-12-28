@@ -26,6 +26,7 @@ async fn persist_commit_range(
     cached: &[ghusage_storage::StoredCommit],
     related: &Related<'_>,
     known_repos: &mut HashMap<String, Repository>,
+    pushed: &[PushedRepository],
     mut statuses: Vec<CoverageStatus>,
     mut reasons: Vec<String>,
     inaccessible: Vec<RepositoryRef>,
@@ -108,6 +109,11 @@ async fn persist_commit_range(
     // each answer used for the repository it was asked for.
     let mut pending = Vec::new();
     for (i, repo) in batch.repositories.iter_mut().enumerate() {
+        // Commit search tells private and internal repositories apart only
+        // as private; the repository list has the visibility.
+        if let Some(p) = pushed.iter().find(|p| p.repository.id == repo.id) {
+            *repo = p.repository.clone();
+        }
         if let Some(permission) = known_permission(known_repos, repo) {
             repo.viewer_permission = Some(permission);
             repo.accessible = true;
@@ -583,6 +589,7 @@ async fn sync_commit_range(
             &cached,
             related,
             known_repos,
+            pushed,
             statuses,
             reasons,
             listed.inaccessible,

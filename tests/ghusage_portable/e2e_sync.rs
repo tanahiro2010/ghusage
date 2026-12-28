@@ -3021,6 +3021,59 @@ async fn repositories_in_the_repository_list_are_not_looked_up() {
     assert!(repository_names(&o).contains(&"me/scratch".to_string()));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_internal_repository_found_by_commit_search_stays_internal() {
+    // Commit search finds my sha 71 in acme/handbook, an internal
+    // repository. Search results only say `private: true`; my repository
+    // list says `internal`.
+    let mut world = World::base();
+    let rest = rest_repo("R_handbook", "acme", "Organization", "handbook", true);
+    world.commits.push(search_commit(
+        &rest,
+        &sha(71),
+        Some((ME, ME_ID, "User")),
+        "2024-03-07T12:00:00Z",
+        1,
+    ));
+    let mut listed = listed_repo(&rest, "push", "2024-03-07T12:00:00Z");
+    listed["visibility"] = json!("internal");
+    world.repos.push(RepoFixture {
+        owner: "acme".into(),
+        name: "handbook".into(),
+        gql: gql_repo(
+            "R_handbook",
+            gql_actor("Organization", "acme", "O_acme"),
+            "handbook",
+            "INTERNAL",
+            "WRITE",
+        ),
+        listed,
+        default_branch: vec![],
+        rest,
+    });
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+
+    let visibility = |o: &Value| {
+        o["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["repository_id"] == "R_handbook")
+            .unwrap_or_else(|| panic!("R_handbook missing: {}", o["repositories"]))["visibility"]
+            .clone()
+    };
+    env.sync(&[]).await.expect_code(0).assert_clean();
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"]["commits"], 7);
+    assert_eq!(visibility(&o), "internal");
+    // Syncing the same data again changes nothing.
+    env.sync(&["--full"]).await.expect_code(0).assert_clean();
+    let again = env.offline_json(&["overview"]).await.json();
+    assert_eq!(again["metrics"], o["metrics"]);
+    assert_eq!(visibility(&again), "internal");
+}
+
 #[tokio::test]
 async fn a_repository_looked_up_by_name_as_another_repository_keeps_its_commits() {
     let mut world = World::base();
