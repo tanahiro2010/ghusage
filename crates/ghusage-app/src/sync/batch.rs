@@ -263,12 +263,10 @@ async fn run_inner(
     // Pull requests, commits and issues are fetched at the same time; the
     // client limits the number of requests in flight. All phases run on
     // this task, so the store is only borrowed between awaits.
-    let store = RefCell::new(store);
-    let report = RefCell::new(SyncReport::default());
     let shared = Shared {
         client,
-        store: &store,
-        report: &report,
+        store: RefCell::new(store),
+        report: RefCell::new(SyncReport::default()),
         subject,
         opts,
         progress,
@@ -345,7 +343,7 @@ async fn run_inner(
     };
     tokio::try_join!(prs, commits, issues)?;
 
-    let mut report = report.into_inner();
+    let mut report = shared.report.into_inner();
     report.api = client.stats();
     report.status = if report.is_complete() {
         "complete".into()
@@ -383,7 +381,7 @@ const fn phase_name(kind: DataKind) -> &'static str {
 /// the period not already covered completely by an earlier sync (that data
 /// is still in the cache, so it stays complete).
 async fn phase_failed(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     existing: &[CoverageRecord],
     kind: DataKind,
     error: &ApiError,
