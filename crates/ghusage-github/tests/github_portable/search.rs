@@ -806,6 +806,104 @@ async fn unreadable_items_make_the_result_partial() {
 }
 
 #[tokio::test]
+async fn a_result_of_the_wrong_shape_makes_the_commit_search_partial() {
+    let server = MockServer::start().await;
+    let ok = search_commit(
+        &widget(),
+        &sha(1),
+        Some(LOGIN),
+        "2024-01-01T01:00:00Z",
+        "2024-01-01T01:00:00Z",
+        1,
+    );
+    let mut wrong_type = ok.clone();
+    wrong_type["sha"] = json!(42);
+    first_page(
+        &server,
+        "commits",
+        &commit_q(JAN1, JAN1_END),
+        search_page(2, false, vec![ok, wrong_type]),
+        None,
+    )
+    .await;
+    let r = client(&server)
+        .search_commits(LOGIN, jan1(), false)
+        .await
+        .unwrap();
+    assert_eq!(r.items.len(), 1);
+    assert_eq!(r.status, CoverageStatus::Partial);
+    let reason = r.reason.unwrap();
+    assert!(
+        reason.contains("1 commit search result(s) could not be read"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn a_result_without_a_committer_date_does_not_stop_the_search_from_continuing() {
+    // The 501st result has no committer date, so it has no place in the
+    // order. The search still goes on from the last result that has one,
+    // and the unreadable result makes the outcome partial.
+    let server = MockServer::start().await;
+    let mut all = commits_on_jan1(&widget(), 0, 1450);
+    all[500]["commit"]["committer"] = Value::Null;
+    mount_search(
+        &server,
+        &commit_q(JAN1, JAN1_END),
+        "first",
+        1450,
+        &all[0..1000],
+        None,
+    )
+    .await;
+    mount_search(
+        &server,
+        &commit_q("2024-01-01T00:16:39+00:00", JAN1_END),
+        "rest",
+        451,
+        &all[999..1450],
+        None,
+    )
+    .await;
+    let r = client(&server)
+        .search_commits(LOGIN, jan1(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        queries(&server).await,
+        vec![
+            commit_q(JAN1, JAN1_END),
+            commit_q("2024-01-01T00:16:39+00:00", JAN1_END)
+        ]
+    );
+    assert_eq!(r.items.len(), 1449);
+    assert_eq!(r.status, CoverageStatus::Partial);
+    let reason = r.reason.unwrap();
+    assert!(
+        reason.contains("1 commit search result(s) could not be read"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn search_items_that_are_not_an_array_are_an_error() {
+    let server = MockServer::start().await;
+    first_page(
+        &server,
+        "commits",
+        &commit_q(JAN1, JAN1_END),
+        json!({ "total_count": 1, "incomplete_results": false, "items": {} }),
+        None,
+    )
+    .await;
+    let err = client(&server)
+        .search_commits(LOGIN, jan1(), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApiError::InvalidResponse(_)), "{err:?}");
+}
+
+#[tokio::test]
 async fn commit_without_linked_user_has_unknown_actor() {
     let server = MockServer::start().await;
     let item = search_commit(
@@ -947,6 +1045,42 @@ async fn issue_search_never_returns_pull_requests() {
         ("acme", "widget", 1)
     );
     assert_eq!(i.updated_at, ts("2024-01-01T05:00:00Z"));
+}
+
+#[tokio::test]
+async fn a_result_of_the_wrong_shape_makes_the_issue_search_partial() {
+    let server = MockServer::start().await;
+    let mut wrong_type = search_issue("acme", "widget", 3, "PR_3", true, "2024-01-01T07:00:00Z");
+    wrong_type["number"] = json!("three");
+    let items = vec![
+        search_issue("acme", "widget", 2, "PR_2", true, "2024-01-01T06:00:00Z"),
+        wrong_type,
+    ];
+    first_page(
+        &server,
+        "issues",
+        &issue_q("is:pr"),
+        search_page(2, false, items),
+        None,
+    )
+    .await;
+    let r = client(&server)
+        .search_issues(
+            &format!("involves:{LOGIN}"),
+            IssueKind::PullRequest,
+            jan1().start,
+            false,
+        )
+        .await
+        .unwrap();
+    let ids: Vec<_> = r.items.iter().map(|i| i.node_id.as_str()).collect();
+    assert_eq!(ids, vec!["PR_2"]);
+    assert_eq!(r.status, CoverageStatus::Partial);
+    let reason = r.reason.unwrap();
+    assert!(
+        reason.contains("1 issue search result(s) could not be read"),
+        "{reason}"
+    );
 }
 
 #[tokio::test]

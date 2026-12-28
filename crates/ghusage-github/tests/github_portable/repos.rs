@@ -316,6 +316,53 @@ async fn unreadable_commits_make_the_listing_partial() {
 }
 
 #[tokio::test]
+async fn a_commit_of_the_wrong_shape_makes_the_listing_partial() {
+    let server = MockServer::start().await;
+    let w = widget();
+    let ok = list_commit(
+        &w,
+        &sha(4),
+        Some(LOGIN),
+        "2024-01-12T00:00:00Z",
+        "2024-01-12T00:00:00Z",
+        1,
+    );
+    let mut wrong_type = ok.clone();
+    wrong_type["sha"] = json!(42);
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widget/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([ok, wrong_type])))
+        .mount(&server)
+        .await;
+    let r = client(&server)
+        .default_branch_commits(&widget_repo(), LOGIN, jan())
+        .await
+        .unwrap();
+    assert_eq!(r.items.len(), 1);
+    assert_eq!(r.status, CoverageStatus::Partial);
+    let reason = r.reason.unwrap();
+    assert!(
+        reason.contains("1 commit(s) of acme/widget could not be read"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn a_commit_page_that_is_not_an_array_is_an_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widget/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "sha": sha(4) })))
+        .mount(&server)
+        .await;
+    let err = client(&server)
+        .default_branch_commits(&widget_repo(), LOGIN, jan())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApiError::InvalidResponse(_)), "{err:?}");
+}
+
+#[tokio::test]
 async fn empty_repository_has_no_commits() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
