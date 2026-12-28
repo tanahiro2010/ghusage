@@ -1,0 +1,47 @@
+name: Release labels
+
+# Labels a pull request `tagpr:minor` or `tagpr:major` from its Conventional
+# Commits title and body. tagpr reads these labels on merged pull requests to
+# choose the next version (`.tagpr`).
+
+on:
+  pull_request_target:
+    types: [opened, reopened, edited]
+
+# This workflow uses its trusted default-branch script and the GitHub API. Never
+# check out or execute pull request content in this privileged event.
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: release-labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  label:
+    name: Label the version bump
+    runs-on: ubuntu-latest
+    steps:
+      # Cargo.toml comes from the default branch too, for the current version.
+      - name: Checkout trusted labelling script
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.event.pull_request.base.repo.full_name }}
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/release-labels.cjs
+            .github/scripts/pr-guidance.cjs
+            Cargo.toml
+          sparse-checkout-cone-mode: false
+      - name: Update release labels
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require("node:fs");
+            const root = process.env.GITHUB_WORKSPACE;
+            const { runReleaseLabels } = require(`${root}/.github/scripts/release-labels.cjs`);
+            const cargoToml = fs.readFileSync(`${root}/Cargo.toml`, "utf8");
+            const result = await runReleaseLabels({ github, context, cargoToml });
+            core.info(`added: ${result.add.join(", ") || "none"}; removed: ${result.remove.join(", ") || "none"}`);
