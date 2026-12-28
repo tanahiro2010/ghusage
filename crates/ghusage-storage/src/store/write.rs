@@ -411,13 +411,17 @@ fn apply_batch(tx: &Transaction<'_>, b: &WriteBatch) -> Result<()> {
     Ok(())
 }
 
+/// Upserts a repository by id. A copy whose permission is unknown (such as
+/// a commit search result whose repository could not be looked up) keeps
+/// the permission already stored.
 fn upsert_repository(tx: &Transaction<'_>, r: &Repository, preserve_existing: bool) -> Result<()> {
     let conflict = if preserve_existing {
         "ON CONFLICT(id) DO NOTHING"
     } else {
         "ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, name = excluded.name, \
          owner_kind = excluded.owner_kind, visibility = excluded.visibility, \
-         is_fork = excluded.is_fork, viewer_permission = excluded.viewer_permission, \
+         is_fork = excluded.is_fork, \
+         viewer_permission = coalesce(excluded.viewer_permission, repositories.viewer_permission), \
          accessible = excluded.accessible, url = excluded.url"
     };
     tx.execute(
@@ -616,7 +620,10 @@ fn set_owner(tx: &Transaction<'_>, event_id: &str, pr_id: &str) -> Result<()> {
 
 /// Upserts an event by id. A removal observation already stored is kept
 /// (the earliest one wins); only a complete resync clears it. A commit
-/// author date already stored is kept when the new copy has none.
+/// author date already stored is kept when the new copy has none. A commit
+/// found on a branch (search or listing) is not replaced by the copy made
+/// from a pull request's commits, whose headline GitHub may shorten, so the
+/// stored commit does not depend on which was fetched last.
 fn upsert_event(
     tx: &Transaction<'_>,
     e: &ActivityEvent,
@@ -653,7 +660,9 @@ fn upsert_event(
              WHEN excluded.removed_observed_at IS NULL THEN activity_events.removed_observed_at_ns \
              WHEN (excluded.removed_observed_at, excluded.removed_observed_at_ns) \
                   < (activity_events.removed_observed_at, activity_events.removed_observed_at_ns) \
-             THEN excluded.removed_observed_at_ns ELSE activity_events.removed_observed_at_ns END"
+             THEN excluded.removed_observed_at_ns ELSE activity_events.removed_observed_at_ns END \
+         WHERE NOT (excluded.event_type = 'commit_authored' AND excluded.source = 'graphql' \
+             AND activity_events.source IN ('search', 'rest'))"
     };
     let changed = tx.execute(
         &format!(

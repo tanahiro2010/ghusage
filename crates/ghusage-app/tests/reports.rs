@@ -475,6 +475,54 @@ fn own_pull_request_commits_join_the_global_commit_set_once() {
 }
 
 #[test]
+fn commit_in_two_pull_requests_is_the_same_commit_from_either() {
+    use ghusage_github::PrBundle;
+    let subject = Subject {
+        id: Some("U_me".into()),
+        login: "me".into(),
+    };
+    let own_commit = |pr_id: &str, number: u64| {
+        let mut e = ev(
+            "y",
+            EventType::PrCommit,
+            me(),
+            "R_pub",
+            Some(pr_id),
+            t(1, 11),
+        );
+        e.event_id = EventId::pr_commit(pr_id, "abc");
+        e.meta.set_sha(Some("abc".into()));
+        e.url = Some(format!(
+            "https://github.com/me/public-tool/pull/{number}/commits/abc"
+        ));
+        let bundle = PrBundle {
+            repository: repo("R_pub", "me", "public-tool", Visibility::Public),
+            pull_request: pr(pr_id, "R_pub", "Public change"),
+            events: vec![e],
+            threads: vec![],
+            current_commit_shas: vec!["abc".into()],
+            commit_stats: vec![],
+            diff: None,
+            merge_commit_parents: None,
+            complete_collections: Collection::ALL.to_vec(),
+            status: CoverageStatus::Complete,
+            notes: vec![],
+        };
+        ghusage_app::sync::pr_batch(&subject, bundle)
+            .events
+            .into_iter()
+            .find(|e| e.event_id == EventId::commit("R_pub", "abc"))
+            .expect("the subject's commit")
+    };
+    let first = own_commit("PR_1", 1);
+    assert_eq!(first, own_commit("PR_2", 2));
+    assert_eq!(
+        first.url.as_deref(),
+        Some("https://github.com/me/public-tool/commit/abc")
+    );
+}
+
+#[test]
 fn viewing_unrelated_pr_preserves_all_reports_and_offline_detail() {
     let data_dir = tempfile::tempdir().unwrap();
     let path = data_dir.path().join("ghusage.db");
