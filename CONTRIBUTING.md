@@ -60,6 +60,11 @@ the `Cargo.toml` files and `Cargo.lock` (`scripts/set-version.sh`) and adds
 the generated notes to `CHANGELOG.md`. It runs every test on every OS, the
 release builds and the benchmarks against the previous release.
 
+tagpr creates and updates the pull request with the workflow's
+`GITHUB_TOKEN`, so its workflow runs wait for a maintainer to approve them
+(**Approve and run** on the pull request). Approve them again after every
+update.
+
 To release:
 
 1. Choose the version. tagpr proposes a patch release. For a minor or major
@@ -68,17 +73,18 @@ To release:
    the `tagpr` workflow on `dev` (Actions > tagpr > Run workflow) so the
    version files are rewritten. Do not edit the version by hand; the internal
    dependency versions and `Cargo.lock` must change with it.
-2. Merge the release pull request with **Squash and merge** once its checks
-   pass. tagpr tags the merge commit `vX.Y.Z`, creates a **draft** GitHub
+2. Approve the workflow runs on the release pull request and merge it with
+   **Squash and merge** once the `required checks` check passes. tagpr tags the merge commit `vX.Y.Z`, creates a **draft** GitHub
    Release with the generated notes, and builds and verifies the release
    artifacts from the tag in the same run.
 3. Edit the draft release. Every release has a hand-written Performance
    section with measured numbers (before and after, how they were measured).
    The benchmark comment on the release pull request is a starting point.
 4. Publish the release. This builds the tag again, publishes the npm packages
-   (after approval of the `npm` environment) and deploys the documentation
+   through the `npm` environment and deploys the documentation
    site. Nothing is published before this step.
 
 To retry a failed npm publish, run the Release workflow manually on the tag
-with **Publish to npm** checked. To redeploy the documentation, run the Docs
+with **Publish to npm** checked. To approve every publish before it starts,
+add required reviewers to the `npm` environment. To redeploy the documentation, run the Docs
 workflow manually on the latest release tag.
