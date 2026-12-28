@@ -26,13 +26,15 @@ period that now starts earlier lists every default branch again. Commit
 search is repeated, and the commits are reported as covered only once the
 whole period is.
 
-Pull requests are fetched up to five per GraphQL query, as long as enough
-queries remain to run `--jobs` of them at once. Further pages of a pull
-request's commits, reviews, comments and timeline, and its head commit's
-checks when they come from REST, are fetched per pull request. If GitHub's
-answer to such a query cannot be attributed to single pull requests (for
-example the request fails), those pull requests are fetched again one by
-one.
+Pull requests are fetched up to five per GraphQL query, issues up to ten,
+and repositories whose details are not known yet (such as your permission
+on them) up to twenty, as long as enough queries remain to run `--jobs` of
+them at once. Further pages of a pull request's commits, reviews, comments
+and timeline, and its head commit's checks when they come from REST, are
+fetched per pull request, and further pages of an issue's timeline per
+issue. If GitHub's answer to such a query cannot be
+attributed to single pull requests, issues or repositories (for example
+the request fails), those are fetched again one by one.
 
 ### How commits are found
 
@@ -181,9 +183,9 @@ how many requests run in parallel (out of `--jobs`), how many have
 finished, and the state of pull requests, commits and issues. Below it are
 the requests in flight with how long each has been running (up to four, the
 rest counted), and the latest step (the repository or pull request just
-fetched). A query for several pull requests shows the first one and how many
-more, for example `octo/app#16 +4`. All of it is erased when the sync ends,
-so the report output stays clean.
+fetched). A query for several pull requests, issues or repositories shows
+the first one and how many more, for example `octo/app#16 +4`. All of it is
+erased when the sync ends, so the report output stays clean.
 
 ```text
 ⠹ Syncing with GitHub 0:04 · 6/8 in parallel · 31 requests done · pull requests 1/2 · commits 9/22
