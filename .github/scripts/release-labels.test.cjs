@@ -53,48 +53,26 @@ test("reads the major version of the workspace package", () => {
   assert.throws(() => workspaceMajorVersion('[package]\nversion = "1.0.0"\n'));
 });
 
-test("adds the new label and removes only the one the old title implied", () => {
-  assert.deepEqual(labelChanges([], null, "tagpr:minor"), { add: ["tagpr:minor"], remove: [] });
-  assert.deepEqual(labelChanges(["tagpr:minor"], "tagpr:minor", "tagpr:minor"), {
-    add: [],
-    remove: [],
-  });
-  assert.deepEqual(labelChanges(["bug", "tagpr:minor"], "tagpr:minor", null), {
+test("adds the label the title implies and removes the other one", () => {
+  assert.deepEqual(labelChanges([], "tagpr:minor"), { add: ["tagpr:minor"], remove: [] });
+  assert.deepEqual(labelChanges(["tagpr:minor"], "tagpr:minor"), { add: [], remove: [] });
+  assert.deepEqual(labelChanges(["bug", "tagpr:minor"], null), {
     add: [],
     remove: ["tagpr:minor"],
   });
-  assert.deepEqual(labelChanges(["tagpr:minor"], "tagpr:minor", "tagpr:major"), {
-    add: ["tagpr:major"],
+  assert.deepEqual(labelChanges(["tagpr:minor", "tagpr:major"], "tagpr:major"), {
+    add: [],
     remove: ["tagpr:minor"],
   });
-  // A label added by hand to a fix stays when the title is edited.
-  assert.deepEqual(labelChanges(["tagpr:minor"], null, null), { add: [], remove: [] });
-  // A label removed by hand is not removed again.
-  assert.deepEqual(labelChanges([], "tagpr:minor", null), { add: [], remove: [] });
+  assert.deepEqual(labelChanges(["bug"], null), { add: [], remove: [] });
 });
 
 const CARGO = '[workspace.package]\nversion = "0.3.0"\n';
 
-function mockApi(pr, changes) {
-  const calls = { add: [], remove: [] };
-  const github = {
-    rest: {
-      issues: {
-        addLabels: async (args) => calls.add.push(args),
-        removeLabel: async (args) => calls.remove.push(args),
-      },
-    },
-  };
-  const context = {
-    repo: { owner: "octo", repo: "ghusage" },
-    payload: { pull_request: pr, changes },
-  };
-  return { calls, github, context };
-}
-
-function makePr({ title, body = "", labels = [], head = "feature", headRepoId = 7 }) {
+function makePr({ title, body = "", labels = [], head = "feature", headRepoId = 7, state = "open" }) {
   return {
     number: 42,
+    state,
     title,
     body,
     labels: labels.map((name) => ({ name })),
@@ -103,9 +81,37 @@ function makePr({ title, body = "", labels = [], head = "feature", headRepoId = 
   };
 }
 
+// `latest` is what the API returns; `payload` is the possibly stale event.
+function mockApi(latest, { payload = latest, removeStatus } = {}) {
+  const calls = { add: [], remove: [], get: [] };
+  const github = {
+    rest: {
+      pulls: {
+        get: async (args) => {
+          calls.get.push(args);
+          return { data: latest };
+        },
+      },
+      issues: {
+        addLabels: async (args) => calls.add.push(args),
+        removeLabel: async (args) => {
+          calls.remove.push(args);
+          if (removeStatus) throw Object.assign(new Error("failed"), { status: removeStatus });
+        },
+      },
+    },
+  };
+  const context = {
+    repo: { owner: "octo", repo: "ghusage" },
+    payload: { pull_request: payload },
+  };
+  return { calls, github, context };
+}
+
 test("labels a new feature pull request", async () => {
   const { calls, github, context } = mockApi(makePr({ title: "feat: add a report" }));
   await runReleaseLabels({ github, context, cargoToml: CARGO });
+  assert.deepEqual(calls.get, [{ owner: "octo", repo: "ghusage", pull_number: 42 }]);
   assert.deepEqual(calls.add, [
     { owner: "octo", repo: "ghusage", issue_number: 42, labels: ["tagpr:minor"] },
   ]);
@@ -115,7 +121,6 @@ test("labels a new feature pull request", async () => {
 test("removes the label when the title stops being a feature", async () => {
   const { calls, github, context } = mockApi(
     makePr({ title: "fix: correct a count", labels: ["tagpr:minor", "documentation"] }),
-    { title: { from: "feat: correct a count" } },
   );
   await runReleaseLabels({ github, context, cargoToml: CARGO });
   assert.equal(calls.add.length, 0);
@@ -124,13 +129,57 @@ test("removes the label when the title stops being a feature", async () => {
   ]);
 });
 
+test("uses the latest pull request, not the stale event payload", async () => {
+  // Opened as `feat: x`, retitled to `fix: x` before the first run added the label.
+  const { calls, github, context } = mockApi(
+    makePr({ title: "fix: x", labels: ["tagpr:minor"] }),
+    { payload: makePr({ title: "fix: x", labels: [] }) },
+  );
+  await runReleaseLabels({ github, context, cargoToml: CARGO });
+  assert.equal(calls.add.length, 0);
+  assert.equal(calls.remove.length, 1);
+  assert.equal(calls.remove[0].name, "tagpr:minor");
+});
+
+test("uses the latest title when the payload still has the old one", async () => {
+  const { calls, github, context } = mockApi(makePr({ title: "feat: x" }), {
+    payload: makePr({ title: "fix: x" }),
+  });
+  await runReleaseLabels({ github, context, cargoToml: CARGO });
+  assert.equal(calls.add[0].labels[0], "tagpr:minor");
+});
+
+test("treats a label that is already gone as removed", async () => {
+  const { calls, github, context } = mockApi(
+    makePr({ title: "fix: x", labels: ["tagpr:minor"] }),
+    { removeStatus: 404 },
+  );
+  const result = await runReleaseLabels({ github, context, cargoToml: CARGO });
+  assert.deepEqual(result, { add: [], remove: ["tagpr:minor"] });
+  assert.equal(calls.remove.length, 1);
+});
+
+test("reports other failures to remove a label", async () => {
+  const { github, context } = mockApi(makePr({ title: "fix: x", labels: ["tagpr:minor"] }), {
+    removeStatus: 403,
+  });
+  await assert.rejects(runReleaseLabels({ github, context, cargoToml: CARGO }), /failed/);
+});
+
+test("leaves labels on closed pull requests alone", async () => {
+  const { calls, github, context } = mockApi(
+    makePr({ title: "fix: x", labels: ["tagpr:minor"], state: "closed" }),
+  );
+  await runReleaseLabels({ github, context, cargoToml: CARGO });
+  assert.equal(calls.add.length + calls.remove.length, 0);
+});
+
 test("never labels the tagpr release pull request", async () => {
   const { calls, github, context } = mockApi(
     makePr({ title: "feat!: release", head: "tagpr-from-v0.3.0" }),
   );
   await runReleaseLabels({ github, context, cargoToml: CARGO });
-  assert.equal(calls.add.length, 0);
-  assert.equal(calls.remove.length, 0);
+  assert.equal(calls.add.length + calls.remove.length, 0);
 });
 
 test("labels a fork branch named like the release branch", async () => {

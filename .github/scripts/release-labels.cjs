@@ -17,14 +17,11 @@ function releaseLabel(title, body, majorVersion) {
   return null;
 }
 
-// Only removes a label the previous title or body implied, so a label added by
-// hand stays until the change it describes is edited away.
-function labelChanges(current, previousLabel, nextLabel) {
+// The automation owns both labels while a pull request is open: they always
+// follow the latest title and body, whatever order the runs finish in.
+function labelChanges(current, nextLabel) {
   const add = nextLabel && !current.includes(nextLabel) ? [nextLabel] : [];
-  const remove =
-    previousLabel && previousLabel !== nextLabel && current.includes(previousLabel)
-      ? [previousLabel]
-      : [];
+  const remove = [MINOR, MAJOR].filter((name) => name !== nextLabel && current.includes(name));
   return { add, remove };
 }
 
@@ -36,23 +33,26 @@ function workspaceMajorVersion(cargoToml) {
 }
 
 async function runReleaseLabels({ github, context, cargoToml }) {
-  const pr = context.payload.pull_request;
-  if (isReleasePullRequest(pr)) return { add: [], remove: [] };
-
   const { owner, repo } = context.repo;
-  const majorVersion = workspaceMajorVersion(cargoToml);
-  const changes = context.payload.changes ?? {};
-  const previousLabel = releaseLabel(
-    changes.title?.from ?? pr.title,
-    changes.body?.from ?? pr.body,
-    majorVersion,
-  );
-  const nextLabel = releaseLabel(pr.title, pr.body, majorVersion);
+  // The event payload can be stale when the title is edited again quickly.
+  const { data: pr } = await github.rest.pulls.get({
+    owner,
+    repo,
+    pull_number: context.payload.pull_request.number,
+  });
+  // Labels on merged pull requests stay as maintainers adjust them.
+  if (pr.state !== "open" || isReleasePullRequest(pr)) return { add: [], remove: [] };
+
+  const nextLabel = releaseLabel(pr.title, pr.body, workspaceMajorVersion(cargoToml));
   const current = pr.labels.map((label) => label.name);
-  const { add, remove } = labelChanges(current, previousLabel, nextLabel);
+  const { add, remove } = labelChanges(current, nextLabel);
 
   for (const name of remove) {
-    await github.rest.issues.removeLabel({ owner, repo, issue_number: pr.number, name });
+    try {
+      await github.rest.issues.removeLabel({ owner, repo, issue_number: pr.number, name });
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
   }
   if (add.length > 0) {
     await github.rest.issues.addLabels({ owner, repo, issue_number: pr.number, labels: add });
