@@ -1575,6 +1575,51 @@ mod tests {
     }
 
     #[test]
+    fn resets_less_than_two_seconds_apart_are_the_same_window() {
+        let now = Instant::now();
+        let less = quota(now, Duration::from_secs(600), 30, 5000);
+        // A second later and more left: an older report of the same window.
+        let more = quota(now, Duration::from_secs(601), 40, 5000);
+        assert!(!more.newer_than(&less));
+        assert!(less.newer_than(&more));
+        // Two seconds later is the next window, whatever is left in it.
+        let next = quota(now, Duration::from_secs(602), 40, 5000);
+        assert!(next.newer_than(&less));
+        assert!(!less.newer_than(&next));
+    }
+
+    /// Rate-limit headers reporting `remaining` of 5000 core requests left
+    /// until `reset_in_secs` from now.
+    fn quota_headers(remaining: u64, reset_in_secs: i64) -> HeaderMap {
+        let reset = Timestamp::now().as_second() + reset_in_secs;
+        let mut h = HeaderMap::new();
+        h.insert("x-ratelimit-limit", HeaderValue::from_static("5000"));
+        h.insert("x-ratelimit-remaining", HeaderValue::from(remaining));
+        h.insert("x-ratelimit-reset", HeaderValue::from(reset));
+        h
+    }
+
+    fn remaining_after(reports: &[(u64, i64)]) -> Option<u64> {
+        let gate = RateLimitGate::default();
+        for &(remaining, reset_in_secs) in reports {
+            gate.observe(Resource::Core, &quota_headers(remaining, reset_in_secs), 8);
+        }
+        gate.state().quota.map(|q| q.remaining)
+    }
+
+    #[test]
+    fn the_gate_keeps_the_newest_report_of_the_quota() {
+        // Less left in the same window, then a later window.
+        assert_eq!(remaining_after(&[(40, 600)]), Some(40));
+        assert_eq!(remaining_after(&[(40, 600), (30, 600)]), Some(30));
+        assert_eq!(remaining_after(&[(40, 600), (4900, 3600)]), Some(4900));
+        // Responses that arrive late do not replace a newer report: more
+        // left in the same window, or an earlier window.
+        assert_eq!(remaining_after(&[(30, 600), (40, 600)]), Some(30));
+        assert_eq!(remaining_after(&[(4900, 3600), (40, 600)]), Some(4900));
+    }
+
+    #[test]
     fn the_reserve_is_two_rounds_of_requests_or_a_hundredth_but_at_most_a_tenth() {
         assert_eq!(Quota::reserve(5000, 8), 50);
         assert_eq!(Quota::reserve(5000, 16), 50);
