@@ -48,6 +48,10 @@ jobs:
           REQUIRE_TAG: ${{ inputs.require-tag }}
         run: |
           v=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' Cargo.toml)
+          if ! printf '%s\n' "$v" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "::error::Cargo.toml has no valid workspace version (found '$v')." >&2
+            exit 1
+          fi
           if [ -z "$TAG" ]; then
             if [ "$REQUIRE_TAG" = true ]; then
               echo "::error::Publishing needs a release tag; run the workflow on a tag vX.Y.Z." >&2

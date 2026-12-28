@@ -27,7 +27,9 @@ env:
 jobs:
   bench:
     name: compare with base
-    if: startsWith(github.head_ref, 'tagpr-from-')
+    if: >-
+      startsWith(github.head_ref, 'tagpr-from-')
+      && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

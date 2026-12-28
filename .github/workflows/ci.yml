@@ -76,7 +76,8 @@ jobs:
       FULL_OS: ubuntu-latest
       ALL_TESTS: >-
         ${{ github.event_name == 'schedule'
-        || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'tagpr-from-')) }}
+        || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'tagpr-from-')
+            && github.event.pull_request.head.repo.full_name == github.repository) }}
       # The default MSVC linker is slow to link the many test binaries.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
       # Test builds keep line tables, so panics and backtraces still name
@@ -174,7 +175,9 @@ jobs:
   build:
     name: release build (${{ matrix.os }})
     needs: inputs
-    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'tagpr-from-')
+    if: >-
+      github.event_name == 'pull_request' && startsWith(github.head_ref, 'tagpr-from-')
+      && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -332,6 +335,18 @@ jobs:
       - name: Audit npm launcher dependencies
         working-directory: npm/ghusage
         run: npm audit --audit-level=high --package-lock=false
+
+  # One stable check to require on `dev`. Skipped matrix jobs report a single
+  # unexpanded name, so the per-OS names cannot be required directly.
+  required:
+    name: required checks
+    needs: [inputs, test, build, npm-launcher, audit]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when a required job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
 
   msrv:
     name: MSRV check
