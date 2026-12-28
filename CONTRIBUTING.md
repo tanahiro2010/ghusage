@@ -72,9 +72,10 @@ To release:
    label. These labels are applied automatically from the pull request title
    and body: `feat` gives `tagpr:minor`, and a breaking change (`type!:` or a
    `BREAKING CHANGE:` footer) gives `tagpr:major`, or `tagpr:minor` while the
-   version is 0.x. Release 1.0.0 by adding `tagpr:major` by hand. Labels can
-   be adjusted by hand on the merged pull requests or on the release pull
-   request; then run the `tagpr` workflow on `dev` (Actions > tagpr > Run
+   version is 0.x. Release 1.0.0 by adding `tagpr:major` by hand. While a
+   pull request is open, its labels are reset to match the title whenever the
+   title or body is edited. Adjust them by hand on the merged pull requests or
+   on the release pull request; then run the `tagpr` workflow on `dev` (Actions > tagpr > Run
    workflow) so the version files are rewritten. Do not edit the version by
    hand; the internal dependency versions and `Cargo.lock` must change with
    it.
