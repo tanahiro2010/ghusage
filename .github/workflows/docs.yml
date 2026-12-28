@@ -1,12 +1,11 @@
 name: Docs
 
+# The site documents the released version: it deploys when a release is
+# published, from its tag. Run it manually on the latest release tag to
+# redeploy.
 on:
-  push:
-    # The site documents the released version.
-    branches: [release]
-    paths:
-      - "docs/**"
-      - ".github/workflows/docs.yml"
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:

@@ -11,7 +11,7 @@
 //   node scripts/bench-report.mjs --criterion target/criterion \
 //     --base-name base --head-name head \
 //     [--latency-base base.txt --latency-head head.txt] \
-//     [--base-sha SHA --head-sha SHA --base-ref release] \
+//     [--base-sha SHA --head-sha SHA --base-ref v1.2.3] \
 //     [--threshold 10] [--marker '<!-- ghusage-bench -->'] [--out report.md]
 
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";

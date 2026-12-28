@@ -1,11 +1,12 @@
 name: Benchmarks
 
-# Compares the benchmarks of a pull request into `release` with its base,
-# measured back to back on the same runner, and reports the result as a
-# single pull request comment that is updated on every push.
+# Compares the benchmarks of the release pull request (tagpr's
+# `tagpr-from-vX.Y.Z` branch) with the previous release `vX.Y.Z`, measured
+# back to back on the same runner, and reports the result as a single pull
+# request comment that is updated on every push.
 on:
   pull_request:
-    branches: [release]
+    branches: [dev]
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -26,9 +27,15 @@ env:
 jobs:
   bench:
     name: compare with base
+    if: startsWith(github.head_ref, 'tagpr-from-')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - id: base
+        name: Find the previous release
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: echo "tag=${HEAD_REF#tagpr-from-}" >> "$GITHUB_OUTPUT"
       - name: Check out the pull request
         uses: actions/checkout@v7
         with:
@@ -39,7 +46,7 @@ jobs:
       - name: Check out the base
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ steps.base.outputs.tag }}
           path: .bench-base
           submodules: false
           persist-credentials: false
@@ -80,10 +87,10 @@ jobs:
 
       - name: Build the report
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_REF: ${{ steps.base.outputs.tag }}
         run: |
+          BASE_SHA=$(git -C .bench-base rev-parse HEAD)
           node scripts/bench-report.mjs \
             --criterion "$CRITERION_HOME" \
             --base-name base --head-name head \

@@ -19,8 +19,8 @@ jobs:
     name: Recommend pull request workflow
     runs-on: ubuntu-latest
     steps:
-      # The release branch may predate this script. Always use the trusted
-      # repository default branch; never fetch or execute PR code.
+      # Always use the trusted repository default branch; never fetch or
+      # execute PR code.
       - name: Checkout trusted guidance script
         uses: actions/checkout@v7
         with:

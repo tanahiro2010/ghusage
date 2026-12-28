@@ -2,7 +2,7 @@
 Use a Conventional Commits title, for example:
   feat(github): collect pull request reviews
   fix(metrics): deduplicate pull request events
-Open pull requests against `dev`. `release` only receives merges from `dev`.
+Open pull requests against `dev`.
 Do not paste tokens or private repository names, titles or URLs.
 -->
 

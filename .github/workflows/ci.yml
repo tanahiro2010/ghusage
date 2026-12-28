@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [dev, release]
+    branches: [dev]
   pull_request:
   schedule:
     - cron: "17 3 * * 1"
@@ -22,10 +22,11 @@ jobs:
   # Content hashes of what each job verifies. A job whose inputs were
   # already verified successfully on the same OS skips its work and still
   # reports success, so required checks stay satisfied: documentation-only
-  # changes finish in seconds. A pull request into `release` skips the tests
-  # only where every test already passed with the same inputs: on FULL_OS
-  # after `dev`, and on the other runners only after a weekly run, because
-  # `dev` runs just the platform-dependent tests there.
+  # changes finish in seconds. The release pull request (tagpr's
+  # `tagpr-from-*` branch) skips the tests only where every test already
+  # passed with the same inputs: on FULL_OS after `dev`, and on the other
+  # runners only after a weekly run, because `dev` runs just the
+  # platform-dependent tests there.
   inputs:
     name: inputs
     runs-on: ubuntu-latest
@@ -55,11 +56,11 @@ jobs:
   # Tests and the release build of each OS run as separate jobs, so the
   # slowest runners (Windows, macOS Intel) do them at the same time.
   #
-  # FULL_OS runs every test. On pushes to `dev` and pull requests that do
-  # not target `release`, the other runners skip the test targets listed in
+  # FULL_OS runs every test. On pushes to `dev` and other pull requests, the
+  # other runners skip the test targets listed in
   # .github/platform-independent-tests.txt, apart from the tests named there.
-  # Pull requests into `release`, pushes to `release` and the weekly run
-  # still run every test on every OS.
+  # The release pull request and the weekly run still run every test on
+  # every OS.
   test:
     name: fmt / clippy / test (${{ matrix.os }})
     needs: inputs
@@ -75,8 +76,7 @@ jobs:
       FULL_OS: ubuntu-latest
       ALL_TESTS: >-
         ${{ github.event_name == 'schedule'
-        || github.ref == 'refs/heads/release'
-        || (github.event_name == 'pull_request' && github.base_ref == 'release') }}
+        || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'tagpr-from-')) }}
       # The default MSVC linker is slow to link the many test binaries.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
       # Test builds keep line tables, so panics and backtraces still name
@@ -168,16 +168,13 @@ jobs:
           path: .ci-verified
           key: ${{ steps.scope.outputs.key }}
 
-  # The release build of every platform is checked where it matters: pull
-  # requests into `release` (required checks there) and pushes to it. Pushes
-  # to `dev` run the tests only; the release workflow builds every target
-  # again from the tag.
+  # The release build of every platform is checked on the release pull
+  # request. Other pull requests and pushes to `dev` run the tests only; the
+  # release workflow builds every target again from the tag.
   build:
     name: release build (${{ matrix.os }})
     needs: inputs
-    if: >-
-      (github.event_name == 'pull_request' && github.base_ref == 'release')
-      || github.ref == 'refs/heads/release'
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'tagpr-from-')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

@@ -1,0 +1,10 @@
+# Configuration for tagpr (https://github.com/Songmu/tagpr), which keeps the
+# release pull request open against `dev`. See CONTRIBUTING.md.
+[tagpr]
+	releaseBranch = dev
+	vPrefix = true
+	versionFile = Cargo.toml
+	postVersionCommand = scripts/set-version.sh
+	template = .github/tagpr-pull-request.md
+	changelog = true
+	release = draft

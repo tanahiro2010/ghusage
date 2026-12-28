@@ -1,0 +1,202 @@
+name: Release build
+
+# Builds the release binaries for every supported platform from one commit,
+# assembles the npm packages and installs them on each platform. tagpr.yml
+# runs it for a new tag; release.yml runs it before publishing to npm.
+#
+# A tag must point to a commit on `dev` and match the version in Cargo.toml.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to build; empty builds the commit of the run
+        type: string
+        default: ""
+      require-tag:
+        description: Fail unless a release tag is given
+        type: boolean
+        default: false
+    outputs:
+      version:
+        description: Version in Cargo.toml
+        value: ${{ jobs.source.outputs.version }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  source:
+    name: check the release source
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          submodules: false
+          fetch-depth: 0
+      - id: source
+        name: Releases come only from tags on dev
+        env:
+          TAG: ${{ inputs.tag }}
+          REQUIRE_TAG: ${{ inputs.require-tag }}
+        run: |
+          v=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' Cargo.toml)
+          if [ -z "$TAG" ]; then
+            if [ "$REQUIRE_TAG" = true ]; then
+              echo "::error::Publishing needs a release tag; run the workflow on a tag vX.Y.Z." >&2
+              exit 1
+            fi
+            sha=$(git rev-parse HEAD)
+          else
+            sha=$(git rev-parse "refs/tags/$TAG^{commit}")
+            if [ "$TAG" != "v$v" ]; then
+              echo "::error::Tag $TAG does not match the Cargo.toml version $v." >&2
+              exit 1
+            fi
+            git fetch --no-tags origin dev
+            if ! git merge-base --is-ancestor "$sha" origin/dev; then
+              echo "::error::$TAG ($sha) is not on the dev branch." >&2
+              exit 1
+            fi
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: source
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, target: aarch64-apple-darwin, bin: ghusage }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, bin: ghusage }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, bin: ghusage }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, bin: ghusage }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, bin: ghusage.exe }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, bin: ghusage.exe }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          submodules: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke test the binary on this platform
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          "$bin" --version
+          "$bin" --help > /dev/null
+          data="$(mktemp -d)"
+          GHUSAGE_DATA_DIR="$data" "$bin" cache status
+          set +e
+          "$bin" --format xml > /dev/null 2>&1
+          code=$?
+          set -e
+          test "$code" = 2
+      - name: Show binary details
+        if: runner.os == 'Linux'
+        run: file "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/${{ matrix.bin }}
+          if-no-files-found: error
+
+  package:
+    name: assemble npm packages
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          submodules: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bin-*
+          path: artifacts
+      - name: Arrange binaries by target
+        run: |
+          mkdir -p binaries
+          for d in artifacts/bin-*; do
+            t="${d#artifacts/bin-}"
+            mkdir -p "binaries/$t"
+            cp "$d"/* "binaries/$t/"
+          done
+          ls -R binaries
+      - name: Build packages
+        run: |
+          node npm/scripts/build-packages.mjs --version "${{ needs.source.outputs.version }}" \
+            --binaries binaries --out dist \
+            --only @ghusage/ghusage-darwin-arm64 --only @ghusage/ghusage-darwin-x64 \
+            --only @ghusage/ghusage-linux-arm64 --only @ghusage/ghusage-linux-x64 \
+            --only @ghusage/ghusage-win32-arm64 --only @ghusage/ghusage-win32-x64
+      - name: Pack
+        run: |
+          mkdir -p tgz
+          for d in dist/*/; do (cd "$d" && npm pack --pack-destination ../../tgz); done
+          ls -l tgz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-packages
+          path: tgz/*.tgz
+          if-no-files-found: error
+
+  verify:
+    name: npm install (${{ matrix.os }})
+    needs: [source, package]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # npm pack names @ghusage/ghusage-<platform> as ghusage-ghusage-<platform>-<version>.tgz
+          - { os: macos-15, pkg: ghusage-ghusage-darwin-arm64 }
+          - { os: macos-15-intel, pkg: ghusage-ghusage-darwin-x64 }
+          - { os: ubuntu-latest, pkg: ghusage-ghusage-linux-x64 }
+          - { os: ubuntu-24.04-arm, pkg: ghusage-ghusage-linux-arm64 }
+          - { os: windows-latest, pkg: ghusage-ghusage-win32-x64 }
+          - { os: windows-11-arm, pkg: ghusage-ghusage-win32-arm64 }
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
+          path: tgz
+      - name: Install from the packed tarballs and run
+        shell: bash
+        run: |
+          v="${{ needs.source.outputs.version }}"
+          tgz="$(pwd)/tgz"
+          mkdir proj && cd proj
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "$tgz/${{ matrix.pkg }}-$v.tgz" "$tgz/ghusage-$v.tgz"
+          npx --no-install ghusage --version
+          npx --no-install ghusage --help > /dev/null
+          data="$(mktemp -d)"
+          GHUSAGE_DATA_DIR="$data" npx --no-install ghusage cache status
+          set +e
+          npx --no-install ghusage --format xml > /dev/null 2>&1
+          code=$?
+          set -e
+          test "$code" = 2

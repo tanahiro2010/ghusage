@@ -1,0 +1,51 @@
+name: tagpr
+
+# Keeps the release pull request against `dev` up to date. Merging it tags
+# the merge commit `vX.Y.Z` and creates a draft GitHub Release. A tag pushed
+# with GITHUB_TOKEN starts no other workflow, so the release artifacts are
+# built and verified from the new tag in this run. Publishing the draft
+# release later publishes to npm (release.yml) and deploys the documentation
+# (docs.yml).
+#
+# Run it manually on `dev` to rewrite the release pull request after changing
+# its `tagpr:minor` or `tagpr:major` label.
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tagpr
+  cancel-in-progress: false
+
+jobs:
+  tagpr:
+    name: release pull request and tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    outputs:
+      tag: ${{ steps.tagpr.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+          persist-credentials: false
+      - id: tagpr
+        uses: Songmu/tagpr@v1.22.1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build:
+    name: build
+    needs: tagpr
+    if: needs.tagpr.outputs.tag != ''
+    uses: ./.github/workflows/release-build.yml
+    with:
+      tag: ${{ needs.tagpr.outputs.tag }}
