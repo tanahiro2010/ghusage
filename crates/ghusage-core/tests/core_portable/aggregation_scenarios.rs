@@ -32,7 +32,7 @@ fn review(
         ),
         |m| {
             m.review_state = Some(state);
-            m.review_id = Some(review_id.into());
+            m.set_review_id(Some(review_id.into()));
         },
     )
 }
@@ -72,8 +72,8 @@ fn inline_reply(
             at,
         ),
         |m| {
-            m.thread_id = Some(thread_id.into());
-            m.reply_to = reply_to.map(str::to_string);
+            m.set_thread_id(Some(thread_id.into()));
+            m.set_reply_to(reply_to.map(str::to_string));
         },
     )
 }
@@ -319,7 +319,7 @@ fn merge_commit_is_identified_separately() {
 fn author_date_basis_moves_commit_to_author_day() {
     // Authored 11-18, committed (rebased) 11-20.
     let c = with_meta(commit("R_tool", "abc", me(), "2026-11-20T10:00:00Z"), |m| {
-        m.author_date = Some(utc("2026-11-18T09:00:00Z"));
+        m.set_author_date(Some(utc("2026-11-18T09:00:00Z")));
     });
     let ds = dataset(vec![tool()], vec![], vec![], vec![c]);
     let mut opts = local_days("2026-11-17", "2026-11-21", zone("UTC"));
@@ -342,7 +342,7 @@ fn pr_row_last_activity_follows_the_commit_date_basis() {
     // The only PR event is a commit authored 11-18 and committed 11-20.
     let c = with_meta(
         pr_commit("R_tool", "P1", "abc", me(), "2026-11-20T10:00:00Z"),
-        |m| m.author_date = Some(utc("2026-11-18T09:00:00Z")),
+        |m| m.set_author_date(Some(utc("2026-11-18T09:00:00Z"))),
     );
     let ds = dataset(
         vec![tool()],
@@ -712,7 +712,7 @@ fn squash_merge_counts_the_squashed_commit_and_keeps_branch_commits_as_pr_commit
         // committed by the web flow, a single-parent (non-merge) commit
         with_meta(commit("R_tool", "sq1", me(), "2026-11-11T10:00:00Z"), |m| {
             m.is_merge_commit = Some(false);
-            m.committer = Some(user("web-flow"));
+            m.set_committer(Some(user("web-flow")));
         }),
     ];
     let ds = dataset(vec![tool()], vec![pr], vec![], events);
@@ -1226,7 +1226,7 @@ fn force_pushed_away_commit_is_excluded_from_counts_but_shown_as_removed() {
     let shown_removed: Vec<&ActivityEvent> =
         detail.timeline.iter().filter(|e| e.is_removed()).collect();
     assert_eq!(shown_removed.len(), 1);
-    assert_eq!(shown_removed[0].meta.sha.as_deref(), Some("c2"));
+    assert_eq!(shown_removed[0].meta.sha(), Some("c2"));
 
     let row = &pr_rows(&ds, &opts, Participation::Subject, None, PrSort::Activity)[0];
     assert_eq!(row.commits, 2);
@@ -1524,7 +1524,7 @@ fn same_event_from_several_sources_counts_once() {
             me(),
             "2026-11-05T09:00:00Z",
         ),
-        |m| m.target = Some("bug".into()),
+        |m| m.set_target(Some("bug".into())),
     );
     let mut labeled_search = labeled.clone();
     labeled_search.source = Source::Search;
@@ -2254,7 +2254,7 @@ fn pr_timing_uses_observed_events_only() {
                 user("dave"),
                 "2026-11-03T09:45:00Z",
             ),
-            |m| m.review_id = Some("rv-dave".into()),
+            |m| m.set_review_id(Some("rv-dave".into())),
         ),
         // 10:00 alice's review: the first real review by someone else
         review(
@@ -2353,14 +2353,14 @@ fn author_and_committer_both_the_user_count_once() {
     let events = vec![
         // authored and committed by the user
         with_meta(commit("R_tool", "aaa", me(), "2026-11-10T10:00:00Z"), |m| {
-            m.committer = Some(me());
+            m.set_committer(Some(me()));
         }),
         // the same commit inside a pull request (sync stores both)
         pr_commit("R_tool", "P1", "aaa", me(), "2026-11-10T10:00:00Z"),
         // authored by alice and only committed by the user: not the user's commit
         with_meta(
             commit("R_tool", "bbb", user("alice"), "2026-11-10T11:00:00Z"),
-            |m| m.committer = Some(me()),
+            |m| m.set_committer(Some(me())),
         ),
     ];
     let ds = dataset(
@@ -2614,7 +2614,7 @@ fn others_coordination_is_shown_but_not_counted() {
                 user("alice"),
                 "2026-11-10T09:05:00Z",
             ),
-            |m| m.target = Some("bob".into()),
+            |m| m.set_target(Some("bob".into())),
         ),
         with_meta(
             lifecycle(
@@ -2625,7 +2625,7 @@ fn others_coordination_is_shown_but_not_counted() {
                 user("alice"),
                 "2026-11-10T09:06:00Z",
             ),
-            |m| m.target = Some("me".into()),
+            |m| m.set_target(Some("me".into())),
         ),
         lifecycle(
             EventId::timeline("as-2"),

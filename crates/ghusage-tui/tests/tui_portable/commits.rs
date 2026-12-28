@@ -23,6 +23,13 @@ const SHA_B: &str = "b1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
 /// The shared world plus two more commits in alice's pull request #1: one
 /// with a headline, and one with a hostile headline that a force push
 /// removed from the pull request.
+fn commit_meta(sha: &str, headline: String) -> EventMeta {
+    let mut meta = EventMeta::default();
+    meta.set_sha(Some(sha.into()));
+    meta.set_message_headline(Some(headline));
+    meta
+}
+
 fn world() -> Dataset {
     let mut ds = dataset();
     let mut a = event(
@@ -32,11 +39,7 @@ fn world() -> Dataset {
         "R1",
         Some("P1"),
         utc("2026-11-10T04:00:00Z"),
-        EventMeta {
-            sha: Some(SHA_A.into()),
-            message_headline: Some("fix: パーサーの修正".into()),
-            ..EventMeta::default()
-        },
+        commit_meta(SHA_A, "fix: パーサーの修正".into()),
     );
     a.url = Some(format!(
         "https://github.com/alice/parser/pull/1/commits/{SHA_A}"
@@ -48,13 +51,9 @@ fn world() -> Dataset {
         "R1",
         Some("P1"),
         utc("2026-11-10T05:00:00Z"),
-        EventMeta {
-            sha: Some(SHA_B.into()),
-            message_headline: Some(format!("wip {MALICIOUS_TITLE}")),
-            removed_observed_at: Some(utc("2026-11-11T00:00:00Z")),
-            ..EventMeta::default()
-        },
+        commit_meta(SHA_B, format!("wip {MALICIOUS_TITLE}")),
     );
+    b.meta.removed_observed_at = Some(utc("2026-11-11T00:00:00Z"));
     b.url = None;
     ds.events.push(a);
     ds.events.push(b);

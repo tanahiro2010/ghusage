@@ -129,7 +129,7 @@ impl Dataset {
             if e.event_type != EventType::PrCommit {
                 continue;
             }
-            let (Some(pr_id), Some(sha)) = (e.parent_pr_id.as_deref(), e.meta.sha.as_deref())
+            let (Some(pr_id), Some(sha)) = (e.parent_pr_id.as_deref(), e.meta.sha())
             else {
                 continue;
             };
@@ -175,7 +175,7 @@ impl Dataset {
 }
 
 fn review_key(e: &ActivityEvent) -> &str {
-    e.meta.review_id.as_deref().unwrap_or(&e.entity_id)
+    e.meta.review_id().unwrap_or(&e.entity_id)
 }
 
 /// Marks reviews that only contain replies to existing threads: commented,
@@ -190,10 +190,10 @@ fn mark_thread_reply_reviews(events: &mut [ActivityEvent]) {
                 with_summary.insert(review_key(e).to_string());
             }
             EventType::InlineComment => {
-                if let Some(rid) = e.meta.review_id.as_deref() {
+                if let Some(rid) = e.meta.review_id() {
                     let entry = inline.entry(rid.to_string()).or_insert((false, true));
                     entry.0 = true;
-                    entry.1 &= e.meta.reply_to.is_some();
+                    entry.1 &= e.meta.reply_to().is_some();
                 }
             }
             _ => {}

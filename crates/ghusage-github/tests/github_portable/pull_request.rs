@@ -296,17 +296,17 @@ async fn commit_message_headlines_are_kept_with_pull_request_commits() {
     let commits = of_type(&b, EventType::PrCommit);
     let first = commits
         .iter()
-        .find(|e| e.meta.sha.as_deref() == Some(oid(1).as_str()))
+        .find(|e| e.meta.sha() == Some(oid(1).as_str()))
         .unwrap();
     assert_eq!(
-        first.meta.message_headline.as_deref(),
+        first.meta.message_headline(),
         Some("fix: parse empty input")
     );
     let second = commits
         .iter()
-        .find(|e| e.meta.sha.as_deref() == Some(oid(3).as_str()))
+        .find(|e| e.meta.sha() == Some(oid(3).as_str()))
         .unwrap();
-    assert_eq!(second.meta.message_headline, None);
+    assert_eq!(second.meta.message_headline(), None);
 }
 
 #[tokio::test]
@@ -478,7 +478,7 @@ async fn multiple_reviews_including_pending_and_dismissed() {
     assert_eq!(r1.actor.login.as_deref(), Some("bob"));
     let dismissed = find(&b, &EventId::timeline("RDE_1"));
     assert_eq!(dismissed.event_type, EventType::ReviewDismissed);
-    assert_eq!(dismissed.meta.review_id.as_deref(), Some("PRR_2"));
+    assert_eq!(dismissed.meta.review_id(), Some("PRR_2"));
     assert_eq!(dismissed.actor.login.as_deref(), Some("alice"));
     assert!(b.notes.iter().any(|n| n.contains("pending")));
 }
@@ -499,17 +499,17 @@ async fn inline_conversation_and_summary_comments_are_kept_apart() {
     ids.sort_unstable();
     assert_eq!(ids, vec!["PRRC_1", "PRRC_2", "PRRC_3"]);
     let reply = find(&b, &EventId::comment("PRRC_2"));
-    assert_eq!(reply.meta.thread_id.as_deref(), Some("PRRT_1"));
-    assert_eq!(reply.meta.review_id.as_deref(), Some("PRR_5"));
-    assert_eq!(reply.meta.reply_to.as_deref(), Some("PRRC_1"));
+    assert_eq!(reply.meta.thread_id(), Some("PRRT_1"));
+    assert_eq!(reply.meta.review_id(), Some("PRR_5"));
+    assert_eq!(reply.meta.reply_to(), Some("PRRC_1"));
     let edited = find(&b, &EventId::comment("PRRC_3"));
-    assert_eq!(edited.meta.edited_at, Some(ts("2024-03-02T12:30:00Z")));
+    assert_eq!(edited.meta.edited_at(), Some(ts("2024-03-02T12:30:00Z")));
     assert_eq!(edited.occurred_at, ts("2024-03-02T11:59:00Z"));
 
     let conv = of_type(&b, EventType::ConversationComment);
     assert_eq!(conv.len(), 3);
     let c3 = find(&b, &EventId::comment("IC_3"));
-    assert_eq!(c3.meta.edited_at, Some(ts("2024-03-01T11:00:00Z")));
+    assert_eq!(c3.meta.edited_at(), Some(ts("2024-03-01T11:00:00Z")));
 }
 
 #[tokio::test]
@@ -555,7 +555,10 @@ async fn force_push_and_current_commit_set() {
     assert_eq!(b.current_commit_shas, vec![oid(1), oid(3)]);
     let pushed = find(&b, &EventId::timeline("HRFPE_1"));
     assert_eq!(pushed.event_type, EventType::PrHeadForcePushed);
-    assert_eq!(pushed.meta.target, Some(format!("{}->{}", oid(2), oid(3))));
+    assert_eq!(
+        pushed.meta.target(),
+        Some(format!("{}->{}", oid(2), oid(3)).as_str())
+    );
     let commits = of_type(&b, EventType::PrCommit);
     assert_eq!(commits.len(), 2);
     // The replaced commit is not invented.
@@ -563,8 +566,8 @@ async fn force_push_and_current_commit_set() {
     let c3 = find(&b, &EventId::pr_commit(PR_ID, &oid(3)));
     // Commit time, not a guessed push time.
     assert_eq!(c3.occurred_at, ts("2024-03-02T09:59:00Z"));
-    assert_eq!(c3.meta.author_date, Some(ts("2024-03-02T09:00:00Z")));
-    assert_eq!(c3.meta.time_basis.as_deref(), Some("commit_date"));
+    assert_eq!(c3.meta.author_date(), Some(ts("2024-03-02T09:00:00Z")));
+    assert_eq!(c3.meta.time_basis(), Some("commit_date"));
     assert_eq!(c3.meta.is_merge_commit, Some(false));
     assert_eq!(c3.actor.login.as_deref(), Some("alice"));
     assert_eq!(
@@ -576,7 +579,12 @@ async fn force_push_and_current_commit_set() {
 #[tokio::test]
 async fn coordination_and_metadata_events() {
     let b = fetch_rich().await;
-    let target = |id: &str| find(&b, &EventId::timeline(id)).meta.target.clone();
+    let target = |id: &str| {
+        find(&b, &EventId::timeline(id))
+            .meta
+            .target()
+            .map(String::from)
+    };
     assert_eq!(target("RRE_1").as_deref(), Some("bob"));
     assert_eq!(target("RRE_2").as_deref(), Some("core"));
     assert_eq!(target("RRRE_1"), None);
@@ -585,8 +593,8 @@ async fn coordination_and_metadata_events() {
     assert_eq!(target("MIE_1").as_deref(), Some("v1.0"));
     let renamed = find(&b, &EventId::timeline("RTE_1"));
     assert_eq!(renamed.event_type, EventType::Renamed);
-    assert_eq!(renamed.meta.previous_title.as_deref(), Some("WIP: widget"));
-    assert_eq!(renamed.meta.target.as_deref(), Some("Add widget"));
+    assert_eq!(renamed.meta.previous_title(), Some("WIP: widget"));
+    assert_eq!(renamed.meta.target(), Some("Add widget"));
     let ty = |id: &str| find(&b, &EventId::timeline(id)).event_type;
     assert_eq!(ty("RRRE_1"), EventType::ReviewRequestRemoved);
     assert_eq!(ty("ULE_1"), EventType::Unlabeled);
@@ -604,17 +612,17 @@ async fn checks_and_statuses_of_the_head_commit() {
     assert_eq!(runs.len(), 2);
     let ok = find(&b, &EventId::check_run("CR_2"));
     assert_eq!(ok.meta.check_outcome, Some(CheckOutcome::Success));
-    assert_eq!(ok.meta.check_name.as_deref(), Some("build"));
-    assert_eq!(ok.meta.check_suite_id.as_deref(), Some("902"));
+    assert_eq!(ok.meta.check_name(), Some("build"));
+    assert_eq!(ok.meta.check_suite_id(), Some("902"));
     assert_eq!(ok.occurred_at, ts("2024-03-02T10:05:00Z"));
     assert_eq!(ok.source, Source::Graphql);
     assert!(ok.actor.is_bot());
     let failed = find(&b, &EventId::check_run("CR_1"));
     assert_eq!(failed.meta.check_outcome, Some(CheckOutcome::Failure));
-    assert_eq!(failed.meta.check_suite_id.as_deref(), Some("901"));
+    assert_eq!(failed.meta.check_suite_id(), Some("901"));
     let status = find(&b, &EventId::commit_status("SC_11"));
     assert_eq!(status.event_type, EventType::CommitStatus);
-    assert_eq!(status.meta.check_name.as_deref(), Some("ci/legacy"));
+    assert_eq!(status.meta.check_name(), Some("ci/legacy"));
     assert_eq!(status.meta.check_outcome, Some(CheckOutcome::Success));
     assert_eq!(
         b.events
@@ -679,7 +687,7 @@ async fn head_commit_check_runs_come_from_the_pull_request_query() {
         ok.url.as_deref(),
         Some("https://github.com/acme/widget/actions/runs/2/job/2")
     );
-    assert_eq!(ok.meta.sha.as_deref(), Some(oid(3).as_str()));
+    assert_eq!(ok.meta.sha(), Some(oid(3).as_str()));
     let status = find(&b, &EventId::commit_status("SC_11"));
     assert_eq!(status.source, Source::Rest);
 }
@@ -789,10 +797,7 @@ async fn incomplete_check_data_in_the_query_falls_back_to_rest() {
         assert_eq!(runs.len(), 2, "{what}");
         assert!(runs.iter().all(|r| r.source == Source::Rest), "{what}");
         assert_eq!(
-            find(&b, &EventId::check_run("CR_2"))
-                .meta
-                .check_suite_id
-                .as_deref(),
+            find(&b, &EventId::check_run("CR_2")).meta.check_suite_id(),
             Some("902"),
             "{what}"
         );
@@ -2680,8 +2685,8 @@ async fn comments_listed_under_reviews_do_not_change_the_events() {
     assert_eq!(of_type(&without, EventType::InlineComment).len(), 3);
     // Each inline comment keeps its thread and its review.
     let c = find(&without, &EventId::comment("PRRC_2"));
-    assert_eq!(c.meta.thread_id.as_deref(), Some("PRRT_1"));
-    assert_eq!(c.meta.review_id.as_deref(), Some("PRR_5"));
+    assert_eq!(c.meta.thread_id(), Some("PRRT_1"));
+    assert_eq!(c.meta.review_id(), Some("PRR_5"));
 }
 
 /// A head commit with 40 check suites: when the query reports more, the

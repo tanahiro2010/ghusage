@@ -541,22 +541,21 @@ fn append_commits(
                 },
             ));
         }
-        let meta = EventMeta {
-            sha: Some(oid.clone()),
-            author_date: time(&c.authored_date),
-            is_merge_commit: c
-                .parents
-                .as_ref()
-                .and_then(|p| p.total_count)
-                .map(|n| n > 1),
-            committer: GitActor::user_actor(&c.committer),
-            time_basis: Some("commit_date".into()),
-            message_headline: c
-                .message_headline
+        let mut meta = EventMeta::default();
+        meta.is_merge_commit = c
+            .parents
+            .as_ref()
+            .and_then(|p| p.total_count)
+            .map(|n| n > 1);
+        meta.set_sha(Some(oid.clone()));
+        meta.set_author_date(time(&c.authored_date));
+        meta.set_committer(GitActor::user_actor(&c.committer));
+        meta.set_time_basis(Some("commit_date".into()));
+        meta.set_message_headline(
+            c.message_headline
                 .clone()
                 .map(|h| crate::http::truncate(&h, 300)),
-            ..EventMeta::default()
-        };
+        );
         b.push(
             EventType::PrCommit,
             EventId::pr_commit(pr_id, &oid),
@@ -629,48 +628,48 @@ fn append_timeline(
                         .and_then(|o| o.oid.clone())
                         .unwrap_or_else(|| "unknown".into())
                 };
-                meta.target = Some(format!(
+                meta.set_target(Some(format!(
                     "{}->{}",
                     oid(&item.before_commit),
                     oid(&item.after_commit)
-                ));
+                )));
                 EventType::PrHeadForcePushed
             }
             "ReviewRequestedEvent" => {
-                meta.target = Named::label(&item.requested_reviewer);
+                meta.set_target(Named::label(&item.requested_reviewer));
                 EventType::ReviewRequested
             }
             "ReviewRequestRemovedEvent" => {
-                meta.target = Named::label(&item.requested_reviewer);
+                meta.set_target(Named::label(&item.requested_reviewer));
                 EventType::ReviewRequestRemoved
             }
             "AssignedEvent" => {
-                meta.target = Named::label(&item.assignee);
+                meta.set_target(Named::label(&item.assignee));
                 EventType::Assigned
             }
             "UnassignedEvent" => {
-                meta.target = Named::label(&item.assignee);
+                meta.set_target(Named::label(&item.assignee));
                 EventType::Unassigned
             }
             "LabeledEvent" => {
-                meta.target = Named::label(&item.label);
+                meta.set_target(Named::label(&item.label));
                 EventType::Labeled
             }
             "UnlabeledEvent" => {
-                meta.target = Named::label(&item.label);
+                meta.set_target(Named::label(&item.label));
                 EventType::Unlabeled
             }
             "MilestonedEvent" => {
-                meta.target.clone_from(&item.milestone_title);
+                meta.set_target(item.milestone_title.clone());
                 EventType::Milestoned
             }
             "DemilestonedEvent" => {
-                meta.target.clone_from(&item.milestone_title);
+                meta.set_target(item.milestone_title.clone());
                 EventType::Demilestoned
             }
             "RenamedTitleEvent" => {
-                meta.previous_title.clone_from(&item.previous_title);
-                meta.target.clone_from(&item.current_title);
+                meta.set_previous_title(item.previous_title.clone());
+                meta.set_target(item.current_title.clone());
                 EventType::Renamed
             }
             "ReviewDismissedEvent" => {
@@ -678,7 +677,7 @@ fn append_timeline(
                 if let (Some(rid), Some(prev)) = (&review_id, &item.previous_review_state) {
                     dismissed_previous.insert(rid.clone(), prev.clone());
                 }
-                meta.review_id = review_id;
+                meta.set_review_id(review_id);
                 meta.review_state = item
                     .previous_review_state
                     .as_deref()
@@ -782,6 +781,9 @@ fn append_reviews(
             state = Some(prev);
         }
         let actor = actor_of(&r.author);
+        let mut meta = EventMeta::default();
+        meta.review_state = state;
+        meta.set_review_id(Some(id.clone()));
         b.push(
             EventType::ReviewSubmitted,
             EventId::review(&id),
@@ -789,11 +791,7 @@ fn append_reviews(
             id.clone(),
             at,
             r.url.clone(),
-            EventMeta {
-                review_state: state,
-                review_id: Some(id.clone()),
-                ..EventMeta::default()
-            },
+            meta.clone(),
             Source::Graphql,
         );
         if r.body.as_deref().is_some_and(|s| !s.trim().is_empty()) {
@@ -804,11 +802,7 @@ fn append_reviews(
                 id.clone(),
                 at,
                 r.url,
-                EventMeta {
-                    review_state: state,
-                    review_id: Some(id.clone()),
-                    ..EventMeta::default()
-                },
+                meta,
                 Source::Graphql,
             );
         }
@@ -881,6 +875,8 @@ fn append_comments(comments: Vec<Value>, b: &mut Builder, tracker: &mut Tracker)
             bad += 1;
             continue;
         };
+        let mut meta = EventMeta::default();
+        meta.set_edited_at(time(&c.last_edited_at));
         b.push(
             EventType::ConversationComment,
             EventId::comment(&id),
@@ -888,10 +884,7 @@ fn append_comments(comments: Vec<Value>, b: &mut Builder, tracker: &mut Tracker)
             id,
             at,
             c.url.clone(),
-            EventMeta {
-                edited_at: time(&c.last_edited_at),
-                ..EventMeta::default()
-            },
+            meta,
             Source::Graphql,
         );
     }
@@ -921,6 +914,14 @@ fn append_checks(
         let actor = r.app.map_or_else(Actor::unknown, |(id, slug)| {
             Actor::new(id, slug, Some("Bot"))
         });
+        let mut meta = EventMeta::default();
+        meta.check_outcome = Some(CheckOutcome::from_github(
+            r.status.as_deref(),
+            r.conclusion.as_deref(),
+        ));
+        meta.set_sha(head_sha.clone());
+        meta.set_check_name(r.name);
+        meta.set_check_suite_id(r.suite_id.map(|id| id.to_string()));
         b.push(
             EventType::CheckRun,
             EventId::check_run(&node_id),
@@ -928,16 +929,7 @@ fn append_checks(
             node_id,
             at,
             r.url,
-            EventMeta {
-                sha: head_sha.clone(),
-                check_name: r.name,
-                check_outcome: Some(CheckOutcome::from_github(
-                    r.status.as_deref(),
-                    r.conclusion.as_deref(),
-                )),
-                check_suite_id: r.suite_id.map(|id| id.to_string()),
-                ..EventMeta::default()
-            },
+            meta,
             r.source,
         );
     }
@@ -951,6 +943,10 @@ fn append_checks(
             bad += 1;
             continue;
         };
+        let mut meta = EventMeta::default();
+        meta.check_outcome = Some(CheckOutcome::from_github(None, s.state.as_deref()));
+        meta.set_sha(head_sha.clone());
+        meta.set_check_name(s.context.clone());
         b.push(
             EventType::CommitStatus,
             EventId::commit_status(&node_id),
@@ -960,12 +956,7 @@ fn append_checks(
             node_id,
             at,
             None,
-            EventMeta {
-                sha: head_sha.clone(),
-                check_name: s.context.clone(),
-                check_outcome: Some(CheckOutcome::from_github(None, s.state.as_deref())),
-                ..EventMeta::default()
-            },
+            meta,
             Source::Rest,
         );
     }

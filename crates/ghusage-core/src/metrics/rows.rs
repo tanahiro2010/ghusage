@@ -406,13 +406,13 @@ fn pr_row(
             discussion.insert(key);
         }
         if e.event_type == EventType::InlineComment
-            && let Some(t) = e.meta.thread_id.as_deref()
+            && let Some(t) = e.meta.thread_id()
         {
             threads.insert(t);
         }
         match e.event_type {
             EventType::PrCommit => {
-                if let Some(sha) = e.meta.sha.as_deref() {
+                if let Some(sha) = e.meta.sha() {
                     commits.insert(sha);
                 }
             }

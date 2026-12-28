@@ -80,10 +80,8 @@ fn big_dataset(events: usize) -> Dataset {
             + SignedDuration::from_secs(
                 (i64::try_from(i).expect("fixture index fits i64") * 7919) % span,
             );
-        let meta = EventMeta {
-            sha: Some(format!("{i:040x}")),
-            ..EventMeta::default()
-        };
+        let mut meta = EventMeta::default();
+        meta.set_sha(Some(format!("{i:040x}")));
         event(
             &format!("e{i}"),
             t,

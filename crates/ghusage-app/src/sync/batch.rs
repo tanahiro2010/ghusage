@@ -477,8 +477,7 @@ pub fn involves(subject: &Subject, bundle: &PrBundle) -> bool {
                     EventType::ReviewRequested | EventType::Assigned
                 ) && e
                     .meta
-                    .target
-                    .as_deref()
+                    .target()
                     .is_some_and(|t| t.eq_ignore_ascii_case(&subject.login)))
         })
 }
@@ -515,12 +514,12 @@ pub fn pr_batch(subject: &Subject, bundle: PrBundle) -> WriteBatch {
         .iter()
         .filter(|e| e.event_type == EventType::PrCommit && e.actor.is(subject))
         .filter_map(|e| {
-            let sha = e.meta.sha.as_deref()?;
+            let sha = e.meta.sha()?;
             let mut c = e.clone();
             c.event_id = EventId::commit(&e.repository_id, sha);
             c.event_type = EventType::CommitAuthored;
             c.parent_pr_id = None;
-            c.meta.time_basis = None;
+            c.meta.set_time_basis(None);
             c.source = Source::Graphql;
             Some(c)
         })

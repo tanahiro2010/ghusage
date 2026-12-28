@@ -617,7 +617,8 @@ fn upsert_event(
     preserve_existing: bool,
 ) -> Result<bool> {
     let mut meta = e.meta.clone();
-    let author_date = meta.author_date.take();
+    let author_date = meta.author_date();
+    meta.set_author_date(None);
     let removed = meta.removed_observed_at.take();
     let conflict = if preserve_existing {
         "ON CONFLICT(event_id) DO NOTHING"
@@ -688,7 +689,7 @@ fn project_event(tx: &Transaction<'_>, e: &ActivityEvent) -> Result<()> {
     let id = e.event_id.as_str();
     match e.event_type {
         CommitAuthored | PrCommit => {
-            let sha = e.meta.sha.as_deref().unwrap_or(&e.entity_id);
+            let sha = e.meta.sha().unwrap_or(&e.entity_id);
             let author = (e.event_type == CommitAuthored)
                 .then(|| e.actor.login.clone())
                 .flatten();
@@ -704,7 +705,7 @@ fn project_event(tx: &Transaction<'_>, e: &ActivityEvent) -> Result<()> {
                     e.repository_id,
                     sha.to_ascii_lowercase(),
                     author,
-                    opt_secs(e.meta.author_date),
+                    opt_secs(e.meta.author_date()),
                     secs(e.occurred_at),
                     e.meta.is_merge_commit,
                 ],
@@ -719,7 +720,7 @@ fn project_event(tx: &Transaction<'_>, e: &ActivityEvent) -> Result<()> {
                  state = excluded.state, submitted_at = excluded.submitted_at",
                 params![
                     id,
-                    e.meta.review_id.as_deref().unwrap_or(&e.entity_id),
+                    e.meta.review_id().unwrap_or(&e.entity_id),
                     e.parent_pr_id,
                     e.actor.login,
                     e.meta
@@ -743,10 +744,10 @@ fn project_event(tx: &Transaction<'_>, e: &ActivityEvent) -> Result<()> {
                     e.entity_id,
                     e.parent_pr_id,
                     e.event_type.as_str(),
-                    e.meta.thread_id,
+                    e.meta.thread_id(),
                     e.actor.login,
                     secs(e.occurred_at),
-                    opt_secs(e.meta.edited_at),
+                    opt_secs(e.meta.edited_at()),
                 ],
             )?;
         }
@@ -762,7 +763,7 @@ fn project_event(tx: &Transaction<'_>, e: &ActivityEvent) -> Result<()> {
                     e.entity_id,
                     e.parent_pr_id,
                     e.event_type.as_str(),
-                    e.meta.check_name,
+                    e.meta.check_name(),
                     e.meta.check_outcome.map(CheckOutcome::as_str),
                     secs(e.occurred_at),
                 ],

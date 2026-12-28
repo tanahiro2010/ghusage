@@ -275,7 +275,7 @@ impl EventCols {
         let ty = text(r, self.event_type)?;
         let source = text(r, self.source)?;
         let mut meta: EventMeta = from_json("event metadata", text(r, self.meta)?)?;
-        meta.author_date = opt_time(r.get(self.author_date)?, r.get(self.author_date_ns)?)?;
+        meta.set_author_date(opt_time(r.get(self.author_date)?, r.get(self.author_date_ns)?)?);
         meta.removed_observed_at = opt_time(
             r.get(self.removed_observed_at)?,
             r.get(self.removed_observed_at_ns)?,

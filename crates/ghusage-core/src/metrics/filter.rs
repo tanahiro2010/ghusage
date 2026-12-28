@@ -118,7 +118,7 @@ pub struct Options {
 pub fn event_time(e: &ActivityEvent, basis: CommitDateBasis) -> Timestamp {
     match (e.event_type, basis) {
         (EventType::CommitAuthored | EventType::PrCommit, CommitDateBasis::Author) => {
-            e.meta.author_date.unwrap_or(e.occurred_at)
+            e.meta.author_date().unwrap_or(e.occurred_at)
         }
         _ => e.occurred_at,
     }

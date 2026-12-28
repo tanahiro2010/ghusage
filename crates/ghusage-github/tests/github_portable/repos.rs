@@ -258,7 +258,7 @@ async fn default_branch_commits_are_paged_filtered_and_normalized() {
     let shas: Vec<String> = r
         .items
         .iter()
-        .map(|c| c.event.meta.sha.clone().unwrap())
+        .map(|c| c.event.meta.sha().map(String::from).unwrap())
         .collect();
     assert_eq!(shas, vec![sha(1), sha(2)]);
     let rec = &r.items[1];
@@ -270,7 +270,7 @@ async fn default_branch_commits_are_paged_filtered_and_normalized() {
     assert_eq!(e.actor.login.as_deref(), Some(LOGIN));
     assert_eq!(e.actor.id.as_deref(), Some("U_alice"));
     assert_eq!(e.occurred_at, ts("2024-01-15T03:00:00Z"));
-    assert_eq!(e.meta.author_date, Some(ts("2024-01-01T08:00:00Z")));
+    assert_eq!(e.meta.author_date(), Some(ts("2024-01-01T08:00:00Z")));
     assert_eq!(e.meta.is_merge_commit, Some(true));
     assert_eq!(e.source, Source::Rest);
     assert_eq!(e.repository_id, "R_widget");
@@ -437,7 +437,7 @@ async fn commit_pages_up_to_the_last_link_are_all_fetched_in_order() {
     let shas: Vec<String> = r
         .items
         .iter()
-        .map(|c| c.event.meta.sha.clone().unwrap())
+        .map(|c| c.event.meta.sha().map(String::from).unwrap())
         .collect();
     assert_eq!(shas, (1..=4).map(sha).collect::<Vec<_>>());
 }
@@ -481,7 +481,7 @@ async fn commit_listing_asks_whole_days_and_keeps_the_exact_period() {
     let shas: Vec<String> = r
         .items
         .iter()
-        .map(|c| c.event.meta.sha.clone().unwrap())
+        .map(|c| c.event.meta.sha().map(String::from).unwrap())
         .collect();
     assert_eq!(shas, vec![sha(4), sha(3), sha(2)]);
 }

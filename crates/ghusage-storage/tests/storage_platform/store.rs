@@ -96,7 +96,7 @@ fn commit_event(repo_id: &str, sha: &str, at: Timestamp) -> ActivityEvent {
         at,
     );
     e.entity_id = sha.into();
-    e.meta.sha = Some(sha.into());
+    e.meta.set_sha(Some(sha.into()));
     e.source = Source::Search;
     e
 }
@@ -110,8 +110,8 @@ fn pr_commit_event(pr_id: &str, repo_id: &str, sha: &str, at: Timestamp) -> Acti
         at,
     );
     e.entity_id = sha.into();
-    e.meta.sha = Some(sha.into());
-    e.meta.time_basis = Some("commit_date".into());
+    e.meta.set_sha(Some(sha.into()));
+    e.meta.set_time_basis(Some("commit_date".into()));
     e
 }
 
@@ -476,7 +476,8 @@ fn sub_second_timestamps_round_trip_exactly() {
     let mut s = store_with_base();
     let precise = t(4, 1) + SignedDuration::from_nanos(123_456_789);
     let mut e = commit_event("R1", "bbb222", precise);
-    e.meta.author_date = Some(precise - SignedDuration::from_millis(1500));
+    e.meta
+        .set_author_date(Some(precise - SignedDuration::from_millis(1500)));
     e.observed_at = precise;
     let mut b = WriteBatch {
         account: "alice".into(),
@@ -555,7 +556,7 @@ fn same_sha_in_two_repositories_is_two_commits() {
     let n = ds
         .events
         .iter()
-        .filter(|e| e.meta.sha.as_deref() == Some("ccc333"))
+        .filter(|e| e.meta.sha() == Some("ccc333"))
         .count();
     assert_eq!(n, 2);
 }
@@ -828,8 +829,8 @@ fn check_run_event(node: &str, sha: &str, outcome: CheckOutcome, at: Timestamp) 
         Some("github-actions".into()),
         Some("Bot"),
     );
-    e.meta.sha = Some(sha.into());
-    e.meta.check_name = Some("build".into());
+    e.meta.set_sha(Some(sha.into()));
+    e.meta.set_check_name(Some("build".into()));
     e.meta.check_outcome = Some(outcome);
     e
 }
@@ -1230,7 +1231,7 @@ fn hostile_looking_text_is_stored_verbatim() {
     let mut e = comment_event("PR2", evil, t(3, 0));
     e.actor = Actor::new(None, Some(evil.into()), None);
     e.url = Some(format!("https://example.com/?q={evil}"));
-    e.meta.target = Some("\" OR 1=1 --".into());
+    e.meta.set_target(Some("\" OR 1=1 --".into()));
     let b = WriteBatch {
         account: evil.into(),
         repositories: vec![repo("R9", evil, "x\"y")],
@@ -1260,7 +1261,7 @@ fn range_selects_by_event_time_or_commit_author_date() {
     let mut s = store_with_base();
     // Committed on the 20th, authored on the 5th.
     let mut rebased = commit_event("R1", "fff666", t(20, 0));
-    rebased.meta.author_date = Some(t(5, 0));
+    rebased.meta.set_author_date(Some(t(5, 0)));
     let b = WriteBatch {
         account: "alice".into(),
         events: vec![rebased.clone(), commit_event("R1", "ggg777", t(25, 0))],

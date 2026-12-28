@@ -122,17 +122,15 @@ pub(crate) fn event(
 }
 
 pub(crate) fn sha(s: &str) -> EventMeta {
-    EventMeta {
-        sha: Some(s.into()),
-        ..EventMeta::default()
-    }
+    let mut meta = EventMeta::default();
+    meta.set_sha(Some(s.into()));
+    meta
 }
 
 pub(crate) fn review(state: ReviewState) -> EventMeta {
-    EventMeta {
-        review_state: Some(state),
-        ..EventMeta::default()
-    }
+    let mut meta = EventMeta::default();
+    meta.review_state = Some(state);
+    meta
 }
 
 pub(crate) fn coverage(start: Timestamp, end: Timestamp) -> Vec<CoverageRecord> {
