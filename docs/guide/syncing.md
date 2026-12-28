@@ -17,9 +17,12 @@ For the requested period, a sync fetches three kinds of data:
 Each pull request and issue is written in its own transaction, so an
 interrupted sync keeps everything written so far and the next run continues
 with what is missing. The same goes for the commit list of each default
-branch: the next run does not list a default branch again unless the
-period now reaches further and the repository was pushed to since (then
-it lists only from three days before the end of what was listed). Commit
+branch: the next run lists a default branch again only when the period now
+reaches further, and then only from three days before the end of what was
+listed. A repository from your repository list is skipped even then if it
+was not pushed to since the earlier run started or since the end of its
+period, whichever came first; any other repository is listed again. A
+period that now starts earlier lists every default branch again. Commit
 search is repeated, and the commits are reported as covered only once the
 whole period is.
 
