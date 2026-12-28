@@ -8,9 +8,9 @@ ghusage is a Rust CLI/TUI that collects, stores, analyzes, and visualizes a deve
 
 ## Branches
 
-- `dev` is the default branch. Day-to-day work lands here; CI runs on every push.
-- `release` must always be releasable. Changes reach it only by merging `dev` (or a fix) after CI passes on `dev`. The documentation site deploys from `release`.
-- Releases are tags `vX.Y.Z` on a commit of `release`, with the version in `Cargo.toml` raised first. The release workflow refuses tags that are not on `release`.
+- `dev` is the default and only long-lived branch. Day-to-day work lands here; CI runs on every push.
+- Releases are cut with [tagpr](https://github.com/Songmu/tagpr) (`.tagpr`, `.github/workflows/tagpr.yml`). It keeps a release pull request (`tagpr-from-vX.Y.Z` → `dev`) open; that pull request runs the full CI and the release benchmarks. Merging it raises the versions in the `Cargo.toml` files and `Cargo.lock` (`scripts/set-version.sh`), updates `CHANGELOG.md`, tags `vX.Y.Z` on `dev` and creates a draft GitHub Release.
+- Publishing the draft release publishes to npm and deploys the documentation site. The release workflow refuses tags that are not on `dev` or do not match the version in `Cargo.toml`. See CONTRIBUTING.md for the steps.
 
 ## Commands
 

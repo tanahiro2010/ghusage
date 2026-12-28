@@ -4,8 +4,7 @@
 
 ## Pull requests
 
-- Open pull requests against `dev`. The only exception is a release pull
-  request from `dev` to `release`.
+- Open pull requests against `dev`, the only long-lived branch.
 - Stacked pull requests are not used in this repository. Do not set a pull
   request's base to another unmerged feature branch. If work depends on an
   open pull request, wait for it to merge into `dev`, then update your branch
@@ -26,8 +25,7 @@ commit to be preserved must:
 - use a [Conventional Commit](https://www.conventionalcommits.org/) message;
 - pass the relevant build and tests on its own.
 
-For the release pull request from `dev` to `release`, use **Create a merge
-commit** to preserve the `dev` history.
+The release pull request (below) is also merged with **Squash and merge**.
 
 Commit count is a prompt to review and curate history, not an automatic merge
 method selector:
@@ -52,3 +50,35 @@ The automated comment checks the base branch, commit count, commit message
 format, obvious temporary commit markers, and diff size. It cannot determine
 whether a commit is independently meaningful or whether its tests pass alone;
 contributors and maintainers make the final choice.
+
+## Releases
+
+Releases are prepared by [tagpr](https://github.com/Songmu/tagpr). After every
+push to `dev`, it opens or updates one release pull request from a
+`tagpr-from-vX.Y.Z` branch into `dev`. The pull request raises the version in
+the `Cargo.toml` files and `Cargo.lock` (`scripts/set-version.sh`) and adds
+the generated notes to `CHANGELOG.md`. It runs every test on every OS, the
+release builds and the benchmarks against the previous release.
+
+To release:
+
+1. Choose the version. tagpr proposes a patch release. For a minor or major
+   release, add the `tagpr:minor` or `tagpr:major` label to the release pull
+   request (or the `minor` / `major` label to a merged pull request), then run
+   the `tagpr` workflow on `dev` (Actions > tagpr > Run workflow) so the
+   version files are rewritten. Do not edit the version by hand; the internal
+   dependency versions and `Cargo.lock` must change with it.
+2. Merge the release pull request with **Squash and merge** once its checks
+   pass. tagpr tags the merge commit `vX.Y.Z`, creates a **draft** GitHub
+   Release with the generated notes, and builds and verifies the release
+   artifacts from the tag in the same run.
+3. Edit the draft release. Every release has a hand-written Performance
+   section with measured numbers (before and after, how they were measured).
+   The benchmark comment on the release pull request is a starting point.
+4. Publish the release. This builds the tag again, publishes the npm packages
+   (after approval of the `npm` environment) and deploys the documentation
+   site. Nothing is published before this step.
+
+To retry a failed npm publish, run the Release workflow manually on the tag
+with **Publish to npm** checked. To redeploy the documentation, run the Docs
+workflow manually on the latest release tag.
