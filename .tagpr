@@ -8,3 +8,7 @@
 	template = .github/tagpr-pull-request.md
 	changelog = true
 	release = draft
+	# Labels on merged pull requests, applied from their titles by
+	# .github/workflows/release-labels.yml.
+	minorLabels = tagpr:minor
+	majorLabels = tagpr:major
