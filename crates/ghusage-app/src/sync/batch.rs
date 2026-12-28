@@ -509,6 +509,7 @@ pub fn pr_batch(subject: &Subject, bundle: PrBundle) -> WriteBatch {
             is_current: true,
         })
         .collect();
+    let repo_url = bundle.repository.url.clone();
     let mut events = bundle.events;
     let own_commits: Vec<ActivityEvent> = events
         .iter()
@@ -521,6 +522,12 @@ pub fn pr_batch(subject: &Subject, bundle: PrBundle) -> WriteBatch {
             c.parent_pr_id = None;
             c.meta.set_time_basis(None);
             c.source = Source::Graphql;
+            // The commit's own page, as search and listings give it: the
+            // commit's page in a pull request depends on which one it was
+            // found in.
+            if let Some(url) = &repo_url {
+                c.url = Some(format!("{url}/commit/{sha}"));
+            }
             Some(c)
         })
         .collect();

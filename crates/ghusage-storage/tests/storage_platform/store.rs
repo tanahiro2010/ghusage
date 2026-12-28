@@ -590,6 +590,62 @@ fn same_sha_in_two_repositories_is_two_commits() {
     assert_eq!(n, 2);
 }
 
+/// Applies `batches` in order to a new store and returns alice's dataset.
+fn dataset_after(batches: &[WriteBatch]) -> ghusage_core::metrics::Dataset {
+    let mut s = store_with_base();
+    for b in batches {
+        s.apply(b).unwrap();
+    }
+    alice_dataset(&s)
+}
+
+#[test]
+fn commit_found_on_a_branch_and_in_a_pull_request_is_stored_the_same_in_either_order() {
+    for source in [Source::Search, Source::Rest] {
+        let mut global = commit_event("R1", "fff666", t(3, 4));
+        global.source = source;
+        global.url = Some("https://github.com/alice/tool/commit/fff666".into());
+        global
+            .meta
+            .set_message_headline(Some("Describe the change in a long first line".into()));
+        // The copy made from the pull request's commit list.
+        let mut from_pr = commit_event("R1", "fff666", t(3, 4));
+        from_pr.url = Some("https://github.com/alice/tool/pull/1/commits/fff666".into());
+        from_pr
+            .meta
+            .set_message_headline(Some("Describe the change in a…".into()));
+        from_pr.source = Source::Graphql;
+        let batch = |e: &ActivityEvent| WriteBatch {
+            account: "alice".into(),
+            events: vec![e.clone()],
+            ..Default::default()
+        };
+        let id = EventId::commit("R1", "fff666");
+        let global_first = dataset_after(&[batch(&global), batch(&from_pr)]);
+        let pr_first = dataset_after(&[batch(&from_pr), batch(&global)]);
+        assert_eq!(event_by_id(&global_first, &id), event_by_id(&pr_first, &id));
+        assert_eq!(event_by_id(&pr_first, &id), &global, "{source:?}");
+    }
+}
+
+#[test]
+fn unknown_permission_does_not_replace_a_known_one_in_either_order() {
+    let known = repo("R1", "alice", "tool");
+    let unknown = Repository {
+        viewer_permission: None,
+        ..known.clone()
+    };
+    let batch = |r: &Repository| WriteBatch {
+        account: "alice".into(),
+        repositories: vec![r.clone()],
+        ..Default::default()
+    };
+    let known_first = dataset_after(&[batch(&known), batch(&unknown)]);
+    let unknown_first = dataset_after(&[batch(&unknown), batch(&known)]);
+    assert_eq!(known_first.repositories["R1"], known);
+    assert_eq!(unknown_first.repositories["R1"], known);
+}
+
 /// alice's commits in copier/tool (R3) and copier/lib (R4), and bob's copy
 /// of one of them.
 fn store_with_copies() -> Store {
