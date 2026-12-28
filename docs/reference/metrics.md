@@ -220,7 +220,12 @@ commits pushed after a review are not counted here.
 **PR commits** (`pr_commits`): distinct commits you authored that are
 currently part of a pull request, by commit time in the period. A commit
 that is part of two pull requests counts once for each. Commits removed from
-the pull request by a force push are excluded.
+the pull request by a force push are excluded. Only the pull requests that a
+sync found are included (see
+[Which pull requests are known](#which-pull-requests-are-known)): your
+commits in any other pull request are not counted here, even when the same
+commits count in [Commits](#commits) because they also reached a default
+branch.
 
 **Force pushes** (`force_pushes`): force pushes you made to a pull request's
 branch in the period, as recorded in the pull request timeline.
