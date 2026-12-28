@@ -303,25 +303,6 @@ async fn fetch_each(t: &Transport, prs: &[(&str, &str, u64)]) -> Vec<Result<PrBu
     .await
 }
 
-/// Splits the errors of a batched query by alias (`r<i>`), with each path
-/// rewritten to start at `repository` as in the single query. `None` when
-/// an error has no path or names no alias of the query.
-fn errors_by_alias(errors: Vec<GraphqlError>, count: usize) -> Option<Vec<Vec<GraphqlError>>> {
-    let mut out: Vec<Vec<GraphqlError>> = (0..count).map(|_| Vec::new()).collect();
-    for mut e in errors {
-        let i = e
-            .path
-            .first()
-            .and_then(Value::as_str)
-            .and_then(|p| p.strip_prefix('r'))
-            .and_then(|i| i.parse::<usize>().ok())
-            .filter(|i| *i < count)?;
-        e.path[0] = json!("repository");
-        out[i].push(e);
-    }
-    Some(out)
-}
-
 fn bundle(fetched: FetchedPr, number: u64) -> PrBundle {
     let FetchedPr {
         repository,

@@ -6,7 +6,7 @@ use ghusage_core::model::{Actor, Repository, Visibility};
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::ApiError;
 use crate::http::{GraphqlError, parse_time};
@@ -141,6 +141,33 @@ pub(crate) fn failure(errors: &[GraphqlError], what: &str) -> ApiError {
         || ApiError::InvalidResponse(format!("GraphQL response for {what} has no data")),
         |e| ApiError::Graphql(e.message()),
     )
+}
+
+/// Errors that make further requests pointless.
+pub(crate) const fn is_fatal(e: &ApiError) -> bool {
+    matches!(e, ApiError::Unauthorized | ApiError::RateLimited { .. })
+}
+
+/// Splits the errors of a batched query by alias (`r<i>`), with each path
+/// rewritten to start at `repository` as in the single query. `None` when
+/// an error has no path or names no alias of the query.
+pub(crate) fn errors_by_alias(
+    errors: Vec<GraphqlError>,
+    count: usize,
+) -> Option<Vec<Vec<GraphqlError>>> {
+    let mut out: Vec<Vec<GraphqlError>> = (0..count).map(|_| Vec::new()).collect();
+    for mut e in errors {
+        let i = e
+            .path
+            .first()
+            .and_then(Value::as_str)
+            .and_then(|p| p.strip_prefix('r'))
+            .and_then(|i| i.parse::<usize>().ok())
+            .filter(|i| *i < count)?;
+        e.path[0] = json!("repository");
+        out[i].push(e);
+    }
+    Some(out)
 }
 
 /// Short description of GraphQL errors for coverage notes.

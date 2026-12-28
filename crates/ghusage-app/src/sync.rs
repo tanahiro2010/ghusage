@@ -19,8 +19,8 @@ use ghusage_core::model::{
 };
 use ghusage_core::time::Period;
 use ghusage_github::{
-    ApiError, ApiStats, CommitRecord, CommitRef, Fetched, GitHubClient, IssueKind, IssueRef,
-    PULL_REQUEST_BATCH, PrBundle, PushedRepository, Viewer,
+    ApiError, ApiStats, CommitRecord, CommitRef, Fetched, GitHubClient, ISSUE_BATCH, IssueKind,
+    IssueRef, PULL_REQUEST_BATCH, PrBundle, PushedRepository, REPOSITORY_BATCH, Viewer,
 };
 use ghusage_storage::{CommitStats, PrCommitLink, PrSnapshot, Store, WriteBatch};
 use jiff::{SignedDuration, Timestamp};

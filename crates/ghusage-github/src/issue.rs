@@ -8,8 +8,10 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::gql::{self, Connection, GqlActor, GqlRepository, actor_of, time};
-use crate::http::Transport;
+use crate::gql::{
+    self, Connection, GqlActor, GqlRepository, actor_of, errors_by_alias, is_fatal, time,
+};
+use crate::http::{GraphqlError, Transport};
 use crate::pull_request::TimelineNode;
 use crate::queries;
 use crate::{ApiError, IssueBundle};
@@ -36,29 +38,114 @@ pub(crate) async fn fetch(
     name: &str,
     number: u64,
 ) -> Result<IssueBundle, ApiError> {
-    let what = format!("issue {owner}/{name}#{number}");
     let resp = t
         .graphql(
             &queries::issue(),
             json!({ "owner": owner, "name": name, "number": number }),
         )
         .await?;
-    let Some(repo_value) = resp
-        .data
-        .as_ref()
-        .and_then(|d| d.get("repository"))
-        .filter(|v| !v.is_null())
-    else {
-        return Err(gql::failure(
-            &resp.errors,
-            &format!("repository {owner}/{name}"),
-        ));
+    let repo_value = resp.data.as_ref().and_then(|d| d.get("repository"));
+    read(t, owner, name, number, repo_value, &resp.errors).await
+}
+
+/// Issues per batched query. An issue query is small (one page of up to
+/// 100 timeline items), so more fit in one query than pull requests do.
+pub(crate) const BATCH: usize = 10;
+
+/// Fetches issues in queries of up to [`BATCH`], with results in the order
+/// of `issues`. Later timeline pages are fetched per issue as in [`fetch`].
+pub(crate) async fn fetch_many(
+    t: &Transport,
+    issues: &[(&str, &str, u64)],
+) -> Vec<Result<IssueBundle, ApiError>> {
+    let batches = issues.chunks(BATCH).map(|b| fetch_batch(t, b));
+    futures::future::join_all(batches)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+async fn fetch_batch(
+    t: &Transport,
+    issues: &[(&str, &str, u64)],
+) -> Vec<Result<IssueBundle, ApiError>> {
+    if let [(owner, name, number)] = issues {
+        return vec![fetch(t, owner, name, *number).await];
+    }
+    let mut vars = serde_json::Map::new();
+    for (i, (owner, name, number)) in issues.iter().enumerate() {
+        vars.insert(format!("o{i}"), json!(owner));
+        vars.insert(format!("n{i}"), json!(name));
+        vars.insert(format!("k{i}"), json!(number));
+    }
+    let resp = match t
+        .graphql(&queries::issues(issues.len()), Value::Object(vars))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) if is_fatal(&e) => return issues.iter().map(|_| Err(e.clone())).collect(),
+        // Nothing is known about any of them: ask for each on its own.
+        Err(_) => return fetch_each(t, issues).await,
+    };
+    let Some(errors) = errors_by_alias(resp.errors, issues.len()) else {
+        // An error that may belong to any of them.
+        return fetch_each(t, issues).await;
+    };
+    let data = resp.data.as_ref();
+    let fetches =
+        issues
+            .iter()
+            .zip(errors)
+            .enumerate()
+            .map(|(i, ((owner, name, number), errors))| {
+                let repo_value = data.and_then(|d| d.get(format!("r{i}")));
+                async move {
+                    let returned = repo_value
+                        .and_then(|r| r.get("issueOrPullRequest"))
+                        .is_some_and(|v| !v.is_null());
+                    if !returned && errors.is_empty() {
+                        // Left out without a reason: ask for it on its own.
+                        return fetch(t, owner, name, *number).await;
+                    }
+                    read(t, owner, name, *number, repo_value, &errors).await
+                }
+            });
+    futures::future::join_all(fetches).await
+}
+
+async fn fetch_each(
+    t: &Transport,
+    issues: &[(&str, &str, u64)],
+) -> Vec<Result<IssueBundle, ApiError>> {
+    futures::future::join_all(
+        issues
+            .iter()
+            .map(|(owner, name, number)| fetch(t, owner, name, *number)),
+    )
+    .await
+}
+
+/// Reads the issue of an issue query's `repository` (or a batch's alias of
+/// it), with the errors of that part of the response, and fetches its
+/// later timeline pages.
+async fn read(
+    t: &Transport,
+    owner: &str,
+    name: &str,
+    number: u64,
+    repo_value: Option<&Value>,
+    errors: &[GraphqlError],
+) -> Result<IssueBundle, ApiError> {
+    let what = format!("issue {owner}/{name}#{number}");
+    let Some(repo_value) = repo_value.filter(|v| !v.is_null()) else {
+        return Err(gql::failure(errors, &format!("repository {owner}/{name}")));
     };
     let Some(issue_value) = repo_value
         .get("issueOrPullRequest")
         .filter(|v| !v.is_null())
     else {
-        return Err(gql::failure(&resp.errors, &what));
+        return Err(gql::failure(errors, &what));
     };
     let repository = gql::from_value::<GqlRepository>(Some(repo_value)).to_repository()?;
     let mut issue: GqlIssue = serde_json::from_value(issue_value.clone())
@@ -81,7 +168,7 @@ pub(crate) async fn fetch(
     let created_at = time(&issue.created_at).ok_or_else(|| missing("createdAt"))?;
     let url = issue.url.clone().ok_or_else(|| missing("url"))?;
 
-    let mut complete = resp.errors.is_empty();
+    let mut complete = errors.is_empty();
     let (nodes, timeline_complete) = collect_timeline(t, &id, issue.timeline_items.take()).await?;
     complete &= timeline_complete;
 

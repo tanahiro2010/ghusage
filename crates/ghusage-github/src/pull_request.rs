@@ -14,7 +14,9 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::gql::{self, Connection, GqlActor, GqlRepository, IdOnly, actor_of, time};
+use crate::gql::{
+    self, Connection, GqlActor, GqlRepository, IdOnly, actor_of, errors_by_alias, is_fatal, time,
+};
 use crate::http::{GraphqlError, Transport, into_array, parse_time};
 use crate::queries::{self, PrConnection};
 use crate::{ApiError, PrBundle};
@@ -366,11 +368,6 @@ impl Tracker {
             );
         }
     }
-}
-
-/// Errors that make further requests pointless.
-const fn is_fatal(e: &ApiError) -> bool {
-    matches!(e, ApiError::Unauthorized | ApiError::RateLimited { .. })
 }
 
 /// Maps GraphQL errors of the main query to the collections they affect.

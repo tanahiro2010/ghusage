@@ -128,23 +128,22 @@ pub(crate) fn label(url: &Url, body: Option<&[u8]>) -> String {
 }
 
 /// `owner/name#number` from a GraphQL request's variables (the first one
-/// and how many more for several pull requests in one query), or the
-/// operation name.
+/// and how many more for several pull requests, issues or repositories in
+/// one query), or the operation name.
 fn graphql_label(body: Option<&[u8]>) -> String {
     let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else {
         return "GraphQL".to_string();
     };
     let vars = &v["variables"];
-    if let (Some(owner), Some(name), Some(n)) = (
-        vars["o0"].as_str(),
-        vars["n0"].as_str(),
-        vars["k0"].as_u64(),
-    ) {
-        let numbers = vars
+    if let (Some(owner), Some(name)) = (vars["o0"].as_str(), vars["n0"].as_str()) {
+        let names = vars
             .as_object()
-            .map_or(0, |m| m.keys().filter(|k| k.starts_with('k')).count());
-        let more = numbers.saturating_sub(1);
-        return format!("{owner}/{name}#{n} +{more}");
+            .map_or(0, |m| m.keys().filter(|k| k.starts_with('n')).count());
+        let more = names.saturating_sub(1);
+        return vars["k0"].as_u64().map_or_else(
+            || format!("{owner}/{name} +{more}"),
+            |n| format!("{owner}/{name}#{n} +{more}"),
+        );
     }
     if let (Some(owner), Some(name)) = (vars["owner"].as_str(), vars["name"].as_str()) {
         return vars["number"].as_u64().map_or_else(
@@ -198,6 +197,11 @@ mod tests {
         assert_eq!(
             label(&url("https://api.github.com/graphql"), Some(body)),
             "octo/app#7 +2"
+        );
+        let body = br#"{"query":"query RepositoryBatch($o0: String!) { x }","variables":{"o0":"octo","n0":"app","o1":"octo","n1":"lib"}}"#;
+        assert_eq!(
+            label(&url("https://api.github.com/graphql"), Some(body)),
+            "octo/app +1"
         );
         let body = br#"{"query":"query Viewer { viewer { login } }","variables":{}}"#;
         assert_eq!(
