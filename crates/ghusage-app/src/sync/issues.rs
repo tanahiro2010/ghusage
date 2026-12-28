@@ -55,11 +55,25 @@ async fn sync_issues(
             done: 0,
             total,
         });
-        let mut stream = futures::stream::iter(changed.into_iter().map(|r| async move {
-            let res = client.fetch_issue(&r.owner, &r.name, r.number).await;
-            (r, res)
+        let concurrency = opts.concurrency.clamp(1, 16);
+        // As with pull requests, several issues per query, but not so many
+        // that fewer queries run at once than are allowed.
+        let batch = total.div_ceil(concurrency).clamp(1, ISSUE_BATCH);
+        let mut changed = changed.into_iter();
+        let batches = std::iter::from_fn(|| {
+            let chunk: Vec<IssueRef> = changed.by_ref().take(batch).collect();
+            (!chunk.is_empty()).then_some(chunk)
+        });
+        let mut stream = futures::stream::iter(batches.map(|refs| async move {
+            let issues: Vec<(&str, &str, u64)> = refs
+                .iter()
+                .map(|r| (r.owner.as_str(), r.name.as_str(), r.number))
+                .collect();
+            let responses = client.fetch_issues(&issues).await;
+            refs.into_iter().zip(responses).collect::<Vec<_>>()
         }))
-        .buffer_unordered(opts.concurrency.clamp(1, 16));
+        .buffer_unordered(concurrency)
+        .flat_map(futures::stream::iter);
         let mut done = 0;
         while let Some((r, res)) = stream.next().await {
             done += 1;

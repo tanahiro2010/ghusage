@@ -14,6 +14,7 @@ mod mergers;
 mod pull_request;
 mod queries;
 mod repos;
+mod repository;
 mod search;
 mod url;
 
@@ -27,7 +28,6 @@ use ghusage_core::model::{
 use ghusage_core::time::Period;
 use jiff::Timestamp;
 use serde::Deserialize;
-use serde_json::json;
 
 pub use activity::{Activity, ActivitySnapshot, InFlight};
 pub use auth::{AuthError, Credentials, Secret, TokenSource, gh_cli_token, resolve_credentials};
@@ -38,6 +38,10 @@ pub use url::{parse_commit_ref, parse_pr_url};
 /// Most pull requests [`GitHubClient::fetch_pull_requests`] asks for in one
 /// query.
 pub const PULL_REQUEST_BATCH: usize = pull_request::BATCH;
+/// Most issues [`GitHubClient::fetch_issues`] asks for in one query.
+pub const ISSUE_BATCH: usize = issue::BATCH;
+/// Most repositories [`GitHubClient::repositories`] asks for in one query.
+pub const REPOSITORY_BATCH: usize = repository::BATCH;
 
 // ---------------------------------------------------------------------------
 // Client
@@ -572,6 +576,18 @@ impl GitHubClient {
         issue::fetch(&self.transport, owner, name, number).await
     }
 
+    /// Fetches each issue of `issues` (owner, name, number) as
+    /// [`Self::fetch_issue`] does, up to [`ISSUE_BATCH`] of them in one
+    /// query, in the order of `issues`. Batched responses that cannot be
+    /// attributed to single issues are handled as in
+    /// [`Self::fetch_pull_requests`].
+    pub async fn fetch_issues(
+        &self,
+        issues: &[(&str, &str, u64)],
+    ) -> Vec<Result<IssueBundle, ApiError>> {
+        issue::fetch_many(&self.transport, issues).await
+    }
+
     /// Fetches one commit with its message, people, parents, totals and
     /// every page of its changed files with their diffs
     /// (`GET /repos/{owner}/{name}/commits/{sha}`). `sha` may be abbreviated.
@@ -598,22 +614,14 @@ impl GitHubClient {
 
     /// Repository metadata by owner and name.
     pub async fn repository(&self, owner: &str, name: &str) -> Result<Repository, ApiError> {
-        let what = format!("repository {owner}/{name}");
-        let resp = self
-            .transport
-            .graphql(
-                &queries::repository(),
-                json!({ "owner": owner, "name": name }),
-            )
-            .await?;
-        let Some(repo) = resp
-            .data
-            .as_ref()
-            .and_then(|d| d.get("repository"))
-            .filter(|v| !v.is_null())
-        else {
-            return Err(gql::failure(&resp.errors, &what));
-        };
-        gql::from_value::<gql::GqlRepository>(Some(repo)).to_repository()
+        repository::fetch(&self.transport, owner, name).await
+    }
+
+    /// Metadata of each repository of `repos` (owner and name), up to
+    /// [`REPOSITORY_BATCH`] of them in one query, in the order of `repos`.
+    /// Batched responses that cannot be attributed to single repositories
+    /// are handled as in [`Self::fetch_pull_requests`].
+    pub async fn repositories(&self, repos: &[(&str, &str)]) -> Vec<Result<Repository, ApiError>> {
+        repository::fetch_many(&self.transport, repos).await
     }
 }

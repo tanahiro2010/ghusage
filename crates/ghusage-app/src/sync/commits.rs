@@ -227,19 +227,24 @@ impl Related<'_> {
     }
 }
 
-/// Repository details of `repos`, looked up concurrently (up to the
-/// sync's concurrency), in the order of `repos`.
+/// Repository details of `repos`, looked up in batches, several at once (up
+/// to the sync's concurrency), in the order of `repos`.
 async fn repository_details(
     client: &GitHubClient,
     opts: &SyncOptions,
     repos: Vec<RepositoryRef>,
 ) -> Vec<std::result::Result<Repository, ApiError>> {
-    futures::stream::iter(
-        repos
-            .into_iter()
-            .map(|r| async move { client.repository(&r.owner, &r.name).await }),
-    )
-    .buffered(opts.concurrency.clamp(1, 16))
+    let concurrency = opts.concurrency.clamp(1, 16);
+    let batch = repos.len().div_ceil(concurrency).clamp(1, REPOSITORY_BATCH);
+    futures::stream::iter(repos.chunks(batch).map(|chunk| async move {
+        let names: Vec<(&str, &str)> = chunk
+            .iter()
+            .map(|r| (r.owner.as_str(), r.name.as_str()))
+            .collect();
+        client.repositories(&names).await
+    }))
+    .buffered(concurrency)
+    .flat_map(futures::stream::iter)
     .collect()
     .await
 }

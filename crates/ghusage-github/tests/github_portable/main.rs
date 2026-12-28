@@ -7,6 +7,7 @@ mod common;
 
 mod commit;
 mod debug_log;
+mod detail_batch;
 mod http;
 mod live;
 mod pagination_properties;

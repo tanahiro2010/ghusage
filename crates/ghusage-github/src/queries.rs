@@ -241,7 +241,20 @@ const ISSUE_TIMELINE: &str = "fragment IssueTimelineFields on IssueTimelineItems
   ... on ReopenedEvent { createdAt actor { ...ActorFields } }
 }";
 
+/// The fields of an issue read by the issue queries.
+fn issue_fields() -> String {
+    format!(
+        "__typename
+      ... on Issue {{
+        id number title url state createdAt closedAt
+        author {{ ...ActorFields }}
+        timelineItems(first: {PAGE_SIZE}, itemTypes: [CLOSED_EVENT, REOPENED_EVENT]) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ ...IssueTimelineFields }} }}
+      }}"
+    )
+}
+
 pub(crate) fn issue() -> String {
+    let fields = issue_fields();
     doc(
         format!(
             "query IssueDetail($owner: String!, $name: String!, $number: Int!) {{
@@ -249,18 +262,37 @@ pub(crate) fn issue() -> String {
   repository(owner: $owner, name: $name) {{
     ...RepositoryFields
     issueOrPullRequest(number: $number) {{
-      __typename
-      ... on Issue {{
-        id number title url state createdAt closedAt
-        author {{ ...ActorFields }}
-        timelineItems(first: {PAGE_SIZE}, itemTypes: [CLOSED_EVENT, REOPENED_EVENT]) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ ...IssueTimelineFields }} }}
-      }}
+      {fields}
     }}
   }}
 }}"
         ),
         &[ACTOR, REPOSITORY, ISSUE_TIMELINE],
     )
+}
+
+/// `count` issues in one query, with the same fields as [`issue`]: alias
+/// `r<i>` is the repository with owner `$o<i>` and name `$n<i>`, and its
+/// issue number `$k<i>`.
+pub(crate) fn issues(count: usize) -> String {
+    let fields = issue_fields();
+    let params: Vec<String> = (0..count)
+        .map(|i| format!("$o{i}: String!, $n{i}: String!, $k{i}: Int!"))
+        .collect();
+    let mut body = format!("query IssueBatch({}) {{\n  {COST}\n", params.join(", "));
+    for i in 0..count {
+        let _ = writeln!(
+            body,
+            "  r{i}: repository(owner: $o{i}, name: $n{i}) {{
+    ...RepositoryFields
+    issueOrPullRequest(number: $k{i}) {{
+      {fields}
+    }}
+  }}"
+        );
+    }
+    body.push('}');
+    doc(body, &[ACTOR, REPOSITORY, ISSUE_TIMELINE])
 }
 
 pub(crate) fn issue_timeline_page() -> String {
@@ -305,6 +337,27 @@ pub(crate) fn repository() -> String {
     )
 }
 
+/// `count` repositories in one query, with the same fields as
+/// [`repository`]: alias `r<i>` is the repository with owner `$o<i>` and
+/// name `$n<i>`.
+pub(crate) fn repositories(count: usize) -> String {
+    let params: Vec<String> = (0..count)
+        .map(|i| format!("$o{i}: String!, $n{i}: String!"))
+        .collect();
+    let mut body = format!(
+        "query RepositoryBatch({}) {{\n  {COST}\n",
+        params.join(", ")
+    );
+    for i in 0..count {
+        let _ = writeln!(
+            body,
+            "  r{i}: repository(owner: $o{i}, name: $n{i}) {{ ...RepositoryFields }}"
+        );
+    }
+    body.push('}');
+    doc(body, &[REPOSITORY])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,8 +375,10 @@ mod tests {
             ("pull_requests", pull_requests(3)),
             ("thread_comments", thread_comments_page()),
             ("issue", issue()),
+            ("issues", issues(3)),
             ("issue_timeline", issue_timeline_page()),
             ("repository", repository()),
+            ("repositories", repositories(3)),
             ("pull_request_mergers", pull_request_mergers()),
         ];
         for c in [
@@ -360,8 +415,12 @@ mod tests {
             pull_requests(5),
             thread_comments_page(),
             issue(),
+            issues(1),
+            issues(5),
             issue_timeline_page(),
             repository(),
+            repositories(1),
+            repositories(5),
             pull_request_mergers(),
         ];
         for c in [
@@ -429,5 +488,47 @@ mod tests {
             single.split("\nfragment ").count(),
             batch.split("\nfragment ").count()
         );
+    }
+
+    #[test]
+    fn batched_query_reads_the_same_issue_fields() {
+        let single = issue();
+        let batch = issues(2);
+        let selection = |q: &str, from: &str| {
+            let start = q.find(from).unwrap() + from.len();
+            let end = start + q[start..].find("\n    }").unwrap();
+            q[start..end].to_string()
+        };
+        let fields = selection(&single, "issueOrPullRequest(number: $number) {");
+        assert!(fields.contains("timelineItems"), "{fields}");
+        assert_eq!(
+            selection(&batch, "issueOrPullRequest(number: $k0) {"),
+            fields
+        );
+        assert_eq!(
+            selection(&batch, "issueOrPullRequest(number: $k1) {"),
+            fields
+        );
+        assert!(batch.starts_with(
+            "query IssueBatch($o0: String!, $n0: String!, $k0: Int!, $o1: String!, $n1: String!, $k1: Int!) {"
+        ));
+        assert!(batch.contains("r1: repository(owner: $o1, name: $n1) {\n    ...RepositoryFields"));
+        assert_eq!(
+            single.split("\nfragment ").count(),
+            batch.split("\nfragment ").count()
+        );
+    }
+
+    #[test]
+    fn batched_query_reads_the_same_repository_fields() {
+        let batch = repositories(2);
+        assert!(
+            repository().contains("repository(owner: $owner, name: $name) { ...RepositoryFields }")
+        );
+        assert!(batch.starts_with(
+            "query RepositoryBatch($o0: String!, $n0: String!, $o1: String!, $n1: String!) {"
+        ));
+        assert!(batch.contains("r0: repository(owner: $o0, name: $n0) { ...RepositoryFields }"));
+        assert!(batch.contains("r1: repository(owner: $o1, name: $n1) { ...RepositoryFields }"));
     }
 }
