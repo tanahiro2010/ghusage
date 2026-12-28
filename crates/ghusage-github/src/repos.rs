@@ -150,14 +150,21 @@ pub(crate) async fn pushed_repositories(
     let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut seen_urls = HashSet::new();
-    let mut next = Some(first);
+    let mut next = Some(first.clone());
     while let Some(url) = next.take() {
         if !seen_urls.insert(url.to_string()) || seen_urls.len() > MAX_PAGES {
             return Err(ApiError::InvalidResponse(
                 "repository list pagination did not terminate".into(),
             ));
         }
-        let (value, headers) = t.get_json(&url).await?;
+        // The first page is asked conditionally even though more pages
+        // follow: it changes only when a repository's push or details do.
+        let (value, following) = if url == first {
+            t.get_first_page(&url).await?
+        } else {
+            let (value, headers) = t.get_json(&url).await?;
+            (value, t.next_link(&headers)?)
+        };
         let items = into_array(value)
             .ok_or_else(|| ApiError::InvalidResponse("repository list is not an array".into()))?;
         let mut reached_older = false;
@@ -188,7 +195,7 @@ pub(crate) async fn pushed_repositories(
         if reached_older {
             break;
         }
-        next = t.next_link(&headers)?;
+        next = following;
     }
     Ok(out)
 }
