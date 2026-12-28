@@ -840,6 +840,47 @@ async fn a_result_of_the_wrong_shape_makes_the_commit_search_partial() {
 }
 
 #[tokio::test]
+async fn a_result_whose_repository_cannot_be_read_makes_the_commit_search_partial() {
+    let server = MockServer::start().await;
+    let ok = search_commit(
+        &widget(),
+        &sha(1),
+        Some(LOGIN),
+        "2024-01-01T01:00:00Z",
+        "2024-01-01T01:00:00Z",
+        1,
+    );
+    let mut no_repository = search_commit(
+        &widget(),
+        &sha(2),
+        Some(LOGIN),
+        "2024-01-01T02:00:00Z",
+        "2024-01-01T02:00:00Z",
+        1,
+    );
+    no_repository["repository"]["node_id"] = Value::Null;
+    first_page(
+        &server,
+        "commits",
+        &commit_q(JAN1, JAN1_END),
+        search_page(2, false, vec![ok, no_repository]),
+        None,
+    )
+    .await;
+    let r = client(&server)
+        .search_commits(LOGIN, jan1(), false)
+        .await
+        .unwrap();
+    assert_eq!(r.items.len(), 1);
+    assert_eq!(r.status, CoverageStatus::Partial);
+    let reason = r.reason.unwrap();
+    assert!(
+        reason.contains("1 commit search result(s) could not be read"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
 async fn a_result_without_a_committer_date_does_not_stop_the_search_from_continuing() {
     // The 501st result has no committer date, so it has no place in the
     // order. The search still goes on from the last result that has one,
@@ -1079,6 +1120,45 @@ async fn a_result_of_the_wrong_shape_makes_the_issue_search_partial() {
     let reason = r.reason.unwrap();
     assert!(
         reason.contains("1 issue search result(s) could not be read"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn a_result_missing_a_required_field_makes_the_issue_search_partial() {
+    let server = MockServer::start().await;
+    let mut no_node_id = search_issue("acme", "widget", 3, "PR_3", true, "2024-01-01T07:00:00Z");
+    no_node_id["node_id"] = Value::Null;
+    let mut no_updated_at = search_issue("acme", "widget", 4, "PR_4", true, "2024-01-01T08:00:00Z");
+    no_updated_at.as_object_mut().unwrap().remove("updated_at");
+    let items = vec![
+        search_issue("acme", "widget", 2, "PR_2", true, "2024-01-01T06:00:00Z"),
+        no_node_id,
+        no_updated_at,
+    ];
+    first_page(
+        &server,
+        "issues",
+        &issue_q("is:pr"),
+        search_page(3, false, items),
+        None,
+    )
+    .await;
+    let r = client(&server)
+        .search_issues(
+            &format!("involves:{LOGIN}"),
+            IssueKind::PullRequest,
+            jan1().start,
+            false,
+        )
+        .await
+        .unwrap();
+    let ids: Vec<_> = r.items.iter().map(|i| i.node_id.as_str()).collect();
+    assert_eq!(ids, vec!["PR_2"]);
+    assert_eq!(r.status, CoverageStatus::Partial);
+    let reason = r.reason.unwrap();
+    assert!(
+        reason.contains("2 issue search result(s) could not be read"),
         "{reason}"
     );
 }
