@@ -67,12 +67,17 @@ update.
 
 To release:
 
-1. Choose the version. tagpr proposes a patch release. For a minor or major
-   release, add the `tagpr:minor` or `tagpr:major` label to the release pull
-   request (or the `minor` / `major` label to a merged pull request), then run
-   the `tagpr` workflow on `dev` (Actions > tagpr > Run workflow) so the
-   version files are rewritten. Do not edit the version by hand; the internal
-   dependency versions and `Cargo.lock` must change with it.
+1. Check the version. tagpr proposes a patch release unless a pull request
+   merged since the last release has the `tagpr:minor` or `tagpr:major`
+   label. These labels are applied automatically from the pull request title
+   and body: `feat` gives `tagpr:minor`, and a breaking change (`type!:` or a
+   `BREAKING CHANGE:` footer) gives `tagpr:major`, or `tagpr:minor` while the
+   version is 0.x. Release 1.0.0 by adding `tagpr:major` by hand. Labels can
+   be adjusted by hand on the merged pull requests or on the release pull
+   request; then run the `tagpr` workflow on `dev` (Actions > tagpr > Run
+   workflow) so the version files are rewritten. Do not edit the version by
+   hand; the internal dependency versions and `Cargo.lock` must change with
+   it.
 2. Approve the workflow runs on the release pull request and merge it with
    **Squash and merge** once the `required checks` check passes. tagpr tags the merge commit `vX.Y.Z`, creates a **draft** GitHub
    Release with the generated notes, and builds and verifies the release
