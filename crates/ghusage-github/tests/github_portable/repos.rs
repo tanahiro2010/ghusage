@@ -3,10 +3,10 @@
 use crate::common::*;
 use ghusage_core::coverage::CoverageStatus;
 use ghusage_core::model::{ActorKind, EventId, EventType, Repository, Source, Visibility};
-use ghusage_github::ApiError;
+use ghusage_github::{ApiError, StoredResponse};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const LOGIN: &str = "alice";
 
@@ -531,4 +531,240 @@ async fn commit_listing_asks_whole_days_and_keeps_the_exact_period() {
         .map(|c| c.event.meta.sha().map(String::from).unwrap())
         .collect();
     assert_eq!(shas, vec![sha(4), sha(3), sha(2)]);
+}
+
+/// `GET /user/repos` answered like GitHub: each page with an `ETag` derived
+/// from it, `304` when `If-None-Match` names it, and a `Link` to the next
+/// page while there is one (never on a 304).
+struct TaggedListing {
+    uri: String,
+    pages: Vec<Vec<Value>>,
+}
+
+impl TaggedListing {
+    async fn mount(server: &MockServer, pages: Vec<Vec<Value>>) {
+        let uri = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/user/repos"))
+            .respond_with(Self { uri, pages })
+            .mount(server)
+            .await;
+    }
+}
+
+impl Respond for TaggedListing {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let pages = &self.pages;
+        let n: usize = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "page")
+            .map_or(1, |(_, v)| v.parse().unwrap());
+        let body = Value::Array(pages.get(n - 1).cloned().unwrap_or_default());
+        let etag = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            body.to_string().hash(&mut h);
+            format!("W/\"{:016x}\"", h.finish())
+        };
+        let asked = request.headers.get("if-none-match");
+        if asked.and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+            return ResponseTemplate::new(304).insert_header("etag", etag.as_str());
+        }
+        let mut resp = ResponseTemplate::new(200)
+            .set_body_json(body)
+            .insert_header("etag", etag.as_str());
+        if n < pages.len() {
+            // Like GitHub, the link keeps the query and sets `page`.
+            let mut next = reqwest::Url::parse(&format!("{}/user/repos", self.uri)).unwrap();
+            let query: Vec<(String, String)> = request
+                .url
+                .query_pairs()
+                .filter(|(k, _)| k != "page")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            next.query_pairs_mut()
+                .clear()
+                .extend_pairs(query)
+                .append_pair("page", &(n + 1).to_string());
+            resp = resp.insert_header("link", format!("<{next}>; rel=\"next\"").as_str());
+        }
+        resp
+    }
+}
+
+/// `count` repositories `R_{prefix}{n}`, pushed one minute apart going back
+/// from `newest`.
+fn pushed_from(prefix: &str, count: usize, newest: &str) -> Vec<Value> {
+    let newest = ts(newest);
+    (0..count)
+        .map(|n| {
+            let at = newest - jiff::SignedDuration::from_mins(n as i64);
+            let name = format!("{prefix}{n}");
+            listed(
+                &format!("R_{name}"),
+                "acme",
+                &name,
+                false,
+                Some(&at.to_string()),
+            )
+        })
+        .collect()
+}
+
+/// Lists the viewer's repositories pushed since 2024-01-10 with `stored`
+/// responses; returns their names, the changes to store and how many
+/// requests were answered with 304.
+async fn list_pushed(
+    server: &MockServer,
+    stored: Vec<StoredResponse>,
+) -> (Vec<String>, Vec<StoredResponse>, u64) {
+    let c = client(server);
+    c.reuse_responses(stored);
+    let repos = c
+        .pushed_repositories(None, ts("2024-01-10T00:00:00Z"))
+        .await
+        .unwrap();
+    let names = repos.into_iter().map(|r| r.repository.name).collect();
+    (
+        names,
+        c.take_response_changes().stored,
+        c.stats().not_modified,
+    )
+}
+
+/// The pages of `/user/repos` requested since the last reset, `1` for the
+/// first, and whether each was asked conditionally.
+async fn listing_requests(server: &MockServer) -> Vec<(String, bool)> {
+    let reqs = server.received_requests().await.unwrap();
+    server.reset().await;
+    reqs.iter()
+        .filter(|r| r.url.path() == "/user/repos")
+        .map(|r| {
+            let page = r
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "page")
+                .map_or_else(|| "1".to_string(), |(_, v)| v.into_owned());
+            (page, r.headers.contains_key("if-none-match"))
+        })
+        .collect()
+}
+
+/// A full first page that links onward is stored. When it is unchanged
+/// (304, which carries no `Link` header), the second page is still fetched,
+/// so a change there is found.
+#[tokio::test]
+async fn an_unchanged_full_first_page_is_reused_and_the_next_page_still_fetched() {
+    let server = MockServer::start().await;
+    let page1 = pushed_from("p", 100, "2024-01-20T00:00:00Z");
+    let page2 = vec![
+        listed("R_x", "acme", "x", false, Some("2024-01-11T00:00:00Z")),
+        listed("R_old", "acme", "old", false, Some("2023-06-01T00:00:00Z")),
+    ];
+    TaggedListing::mount(&server, vec![page1.clone(), page2.clone()]).await;
+    let (first, stored, not_modified) = list_pushed(&server, Vec::new()).await;
+    assert_eq!(first.len(), 101);
+    assert_eq!(not_modified, 0);
+    // Both pages are stored: the second one is the last.
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().any(|r| !r.url.contains("&page=")));
+    listing_requests(&server).await;
+
+    // A repository on the second page pushed since, still older than all
+    // of the first page.
+    let mut changed = page2;
+    changed.insert(
+        0,
+        listed("R_y", "acme", "y", false, Some("2024-01-12T00:00:00Z")),
+    );
+    let pages = vec![page1, changed];
+    TaggedListing::mount(&server, pages.clone()).await;
+    let (second, _, not_modified) = list_pushed(&server, stored).await;
+    assert_eq!(not_modified, 1);
+    assert_eq!(
+        listing_requests(&server).await,
+        vec![("1".into(), true), ("2".into(), true)]
+    );
+    assert_eq!(second.len(), 102);
+    assert_eq!(second[100], "y");
+
+    // Exactly what fetching everything returns.
+    TaggedListing::mount(&server, pages).await;
+    let (plain, _, _) = list_pushed(&server, Vec::new()).await;
+    assert_eq!(second, plain);
+}
+
+/// An unchanged first page that already reaches repositories pushed before
+/// the start ends the listing, as it does when answered with 200.
+#[tokio::test]
+async fn an_unchanged_first_page_reaching_older_repositories_ends_the_listing() {
+    let server = MockServer::start().await;
+    let mut page1 = pushed_from("p", 99, "2024-01-20T00:00:00Z");
+    page1.push(listed(
+        "R_old",
+        "acme",
+        "old",
+        false,
+        Some("2023-06-01T00:00:00Z"),
+    ));
+    let page2 = pushed_from("q", 3, "2023-05-01T00:00:00Z");
+    let pages = vec![page1, page2];
+    TaggedListing::mount(&server, pages.clone()).await;
+    let (first, stored, _) = list_pushed(&server, Vec::new()).await;
+    assert_eq!(first.len(), 99);
+    assert_eq!(listing_requests(&server).await, vec![("1".into(), false)]);
+
+    TaggedListing::mount(&server, pages).await;
+    let (second, _, not_modified) = list_pushed(&server, stored).await;
+    assert_eq!(not_modified, 1);
+    assert_eq!(listing_requests(&server).await, vec![("1".into(), true)]);
+    assert_eq!(second, first);
+}
+
+/// A changed first page is answered with 200: the new page and its link
+/// are used, and the new page is stored in place of the old one.
+#[tokio::test]
+async fn a_changed_first_page_is_fetched_and_stored_again() {
+    let server = MockServer::start().await;
+    let page1 = pushed_from("p", 100, "2024-01-20T00:00:00Z");
+    let page2 = vec![
+        listed("R_x", "acme", "x", false, Some("2024-01-11T00:00:00Z")),
+        listed("R_old", "acme", "old", false, Some("2023-06-01T00:00:00Z")),
+    ];
+    TaggedListing::mount(&server, vec![page1.clone(), page2]).await;
+    let (_, stored, _) = list_pushed(&server, Vec::new()).await;
+    listing_requests(&server).await;
+
+    // R_x is pushed again: it moves to the top and the last repository of
+    // the first page moves to the second.
+    let x = listed("R_x", "acme", "x", false, Some("2024-01-21T00:00:00Z"));
+    let mut new1 = vec![x];
+    new1.extend(page1[..99].iter().cloned());
+    let new2 = vec![
+        page1[99].clone(),
+        listed("R_old", "acme", "old", false, Some("2023-06-01T00:00:00Z")),
+    ];
+    let pages = vec![new1, new2];
+    TaggedListing::mount(&server, pages.clone()).await;
+    let (second, restored, not_modified) = list_pushed(&server, stored.clone()).await;
+    assert_eq!(not_modified, 0);
+    assert_eq!(
+        listing_requests(&server).await,
+        vec![("1".into(), true), ("2".into(), true)]
+    );
+    assert_eq!(second.len(), 101);
+    assert_eq!(second[0], "x");
+    assert_eq!(second[100], "p99");
+    let first_page = |stored: &[StoredResponse]| {
+        let page = stored.iter().find(|r| !r.url.contains("&page="));
+        page.and_then(|r| r.etag.clone()).unwrap()
+    };
+    assert_ne!(first_page(&restored), first_page(&stored));
+
+    // The new page is what is reused from now on.
+    TaggedListing::mount(&server, pages).await;
+    let (third, _, not_modified) = list_pushed(&server, restored).await;
+    assert_eq!(not_modified, 2);
+    assert_eq!(third, second);
 }

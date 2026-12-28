@@ -528,7 +528,8 @@ async fn stored_responses_are_kept_apart_per_token() {
 
 /// A page that links to other pages, or that is full, may be followed by
 /// pages a 304 would not tell about (a 304 carries no `Link` header), so it
-/// is never asked conditionally.
+/// is never asked conditionally. The first page of the repository listing
+/// is, but only when it is full as well as linked (here it is not).
 #[tokio::test(flavor = "multi_thread")]
 async fn paged_or_full_listings_are_never_asked_conditionally() {
     let mut world = World::base();
