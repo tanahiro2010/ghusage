@@ -19,7 +19,7 @@ fn name_repos(names: &[String]) -> String {
     s
 }
 async fn persist_commit_range(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     range: Period,
     mut found: BTreeMap<EventId, CommitRecord>,
     unconfirmed: Vec<CommitRecord>,
@@ -323,7 +323,7 @@ fn commit_sha(c: &CommitRecord) -> Option<&str> {
 /// are listed right away, before the repository list arrives (see
 /// [`EarlyListings`]).
 async fn sync_commits(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     ranges: &[Period],
     cached_prs: &[CachedPr],
     cached_issue_repos: &HashSet<String>,
@@ -354,7 +354,7 @@ async fn sync_commits(
 }
 
 async fn sync_listed_commits(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     ranges: &[Period],
     cached_prs: &[CachedPr],
     cached_issue_repos: &HashSet<String>,
@@ -484,7 +484,7 @@ async fn sync_listed_commits(
 }
 
 async fn sync_commit_range(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     range: Period,
     fetched: Fetched<Vec<CommitRecord>>,
     mut listed: Listings,
@@ -633,7 +633,7 @@ struct Listings {
 /// interrupted sync listed already is not listed again (see
 /// [`ListedBefore`]).
 async fn list_default_branches(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     range: Period,
     repos: Vec<Repository>,
     total: usize,
@@ -735,7 +735,7 @@ async fn list_default_branches(
 /// not known yet is left to the range, which looks it up, so that it is
 /// never stored without one.
 async fn store_listing(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     range: Period,
     repo: &Repository,
     before: Option<ListedBefore>,
@@ -807,7 +807,7 @@ struct ListedBefore {
 impl ListedBefore {
     /// The listing of `repository_id` usable for `range`: one that starts
     /// at or before the range and reaches into it.
-    fn load(sh: &Shared<'_, '_, '_>, repository_id: &str, range: Period) -> Result<Option<Self>> {
+    fn load(sh: &Shared<'_, '_>, repository_id: &str, range: Period) -> Result<Option<Self>> {
         if sh.opts.full {
             return Ok(None);
         }
@@ -917,7 +917,7 @@ impl EarlyListings {
     /// the cache shows the subject owns the repository, can push to it, or
     /// has pull requests or issues in it.
     fn plan(
-        sh: &Shared<'_, '_, '_>,
+        sh: &Shared<'_, '_>,
         ranges: &[Period],
         cached_prs: &[CachedPr],
         cached_issue_repos: &HashSet<String>,
@@ -976,7 +976,7 @@ impl EarlyListings {
 
 /// Runs the listings of `jobs`, up to the sync's concurrency at a time.
 /// A listing no longer wanted is not started.
-async fn list_early(sh: &Shared<'_, '_, '_>, jobs: Vec<EarlyJob>) {
+async fn list_early(sh: &Shared<'_, '_>, jobs: Vec<EarlyJob>) {
     let (client, subject) = (sh.client, sh.subject);
     futures::stream::iter(jobs.into_iter().map(|(range, repo, tx)| async move {
         if tx.is_closed() {

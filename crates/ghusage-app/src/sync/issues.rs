@@ -3,7 +3,7 @@
 /// bound (see [`search_prs`]). The repositories of the issues found are
 /// sent to `issue_repos` as soon as every range was searched.
 async fn sync_issues(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     ranges: &[Period],
     issue_repos: tokio::sync::oneshot::Sender<Vec<RepositoryRef>>,
 ) -> Result<()> {

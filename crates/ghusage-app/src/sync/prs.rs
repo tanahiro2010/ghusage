@@ -1,18 +1,19 @@
 /// What every sync phase works with.
-struct Shared<'a, 's, 'c> {
+struct Shared<'a, 'c> {
     client: &'a GitHubClient,
-    store: &'a RefCell<&'s mut Store>,
-    report: &'a RefCell<SyncReport>,
+    store: RefCell<&'a mut Store>,
+    report: RefCell<SyncReport>,
     subject: &'a Subject,
     opts: &'a SyncOptions,
     progress: &'a dyn Fn(SyncProgress),
-    /// Pending confirmation of `subject` (see [`run`]).
+    /// Pending confirmation of `subject` (see [`run`]). Its own lifetime,
+    /// as `ViewerCheck` is invariant in it.
     check: Option<ViewerCheck<'c>>,
     /// The sync record, created by the first write.
     run_id: &'a Cell<Option<i64>>,
 }
 
-impl Shared<'_, '_, '_> {
+impl Shared<'_, '_> {
     /// Waits until the sync may write to the store: `subject` is
     /// confirmed and the sync record exists. Every write goes through here.
     async fn writable(&self) -> Result<()> {
@@ -47,7 +48,7 @@ type PrQueue = futures::channel::mpsc::UnboundedSender<Vec<PrKey>>;
 /// found are sent to `pr_repos`, and pull requests whose last found version
 /// is changed but was not queued yet, and stale open ones, are queued.
 async fn search_prs(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     ranges: &[Period],
     states: &HashMap<String, (Option<Timestamp>, CoverageStatus)>,
     stale_open: Vec<(String, PrKey)>,
@@ -170,7 +171,7 @@ async fn search_prs(
 /// Pull requests the subject is involved in are left out: the `involves:`
 /// search over the same update range already finds them.
 async fn search_merged_in_owned_repos(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     range: Period,
 ) -> Result<Fetched<Vec<IssueRef>>> {
     let (client, subject, opts) = (sh.client, sh.subject, sh.opts);
@@ -193,7 +194,7 @@ async fn search_merged_in_owned_repos(
 /// merged, so for pull requests not already known to be unchanged, one
 /// small query per 100 asks GitHub; the others are never fetched in full.
 async fn merged_by_subject(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     found: Fetched<Vec<IssueRef>>,
     known: &BTreeMap<String, IssueRef>,
     unchanged: &dyn Fn(&IssueRef) -> bool,
@@ -241,7 +242,7 @@ async fn merged_by_subject(
 /// Fetches the pull requests queued by [`search_prs`] until it is done, and
 /// returns the failures and the partially fetched pull requests.
 async fn fetch_prs(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     queue: futures::channel::mpsc::UnboundedReceiver<Vec<PrKey>>,
     queued: &Cell<usize>,
 ) -> Result<(Vec<String>, Vec<String>)> {
@@ -316,7 +317,7 @@ async fn fetch_prs(
 /// Records pull request coverage for the searched ranges once every pull
 /// request found was fetched.
 async fn record_pr_coverage(
-    sh: &Shared<'_, '_, '_>,
+    sh: &Shared<'_, '_>,
     search_status: SearchStatus,
     pr_failures: Vec<String>,
     pr_partial: Vec<String>,
