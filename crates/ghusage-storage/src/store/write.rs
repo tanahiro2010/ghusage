@@ -395,6 +395,12 @@ fn apply_batch(tx: &Transaction<'_>, b: &WriteBatch) -> Result<()> {
     for c in &b.coverage {
         insert_coverage(tx, account_id, c)?;
     }
+    for prefix in &b.removed_cursor_prefixes {
+        tx.execute(
+            "DELETE FROM sync_cursors WHERE account_id = ?1 AND substr(key, 1, length(?2)) = ?2",
+            params![account_id, prefix],
+        )?;
+    }
     for (key, value) in &b.cursors {
         tx.execute(
             "INSERT INTO sync_cursors (account_id, key, value) VALUES (?1, ?2, ?3) \
