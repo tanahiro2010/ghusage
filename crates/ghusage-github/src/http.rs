@@ -372,6 +372,15 @@ impl GateState {
 /// A request in flight, counted by its gate until it is answered.
 struct Sent<'a>(&'a RateLimitGate);
 
+impl Sent<'_> {
+    /// Answers a GraphQL query that cost `cost` points. The cost counts
+    /// before the query stops counting as in flight, so a request woken by
+    /// the answer already sees it.
+    fn answer(self, cost: u64) {
+        self.0.charge(cost);
+    }
+}
+
 impl Drop for Sent<'_> {
     fn drop(&mut self) {
         let mut s = self.0.state();
@@ -825,8 +834,8 @@ impl Transport {
         .map_err(|_| ApiError::InvalidResponse("failed to encode GraphQL request".into()))?;
         let url = self.graphql_url.clone();
         let operation = Some(graphql_operation(query).unwrap_or("anonymous"));
-        let resp = self
-            .send(Method::POST, &url, Some(&body), operation, None)
+        let (resp, sent) = self
+            .exchange(Method::POST, &url, Some(&body), operation, None)
             .await?;
         let value = parse_json(&resp.body, &url)?;
         if !value.is_object() {
@@ -836,7 +845,7 @@ impl Transport {
         }
         if let Some(cost) = graphql_cost(&value) {
             self.with_stats(|s| s.graphql_points += cost);
-            self.gate(Resource::Graphql).charge(cost);
+            sent.answer(cost);
         }
         serde_json::from_value::<GraphqlResponse>(value)
             .map_err(|e| ApiError::InvalidResponse(format!("GraphQL response: {e}")))
@@ -895,6 +904,21 @@ impl Transport {
         operation: Option<&str>,
         validators: Option<&Validators>,
     ) -> Result<RawResponse, ApiError> {
+        let (resp, _sent) = self
+            .exchange(method, url, body, operation, validators)
+            .await?;
+        Ok(resp)
+    }
+
+    /// [`Self::send`], returning the request still counted as in flight.
+    async fn exchange(
+        &self,
+        method: Method,
+        url: &Url,
+        body: Option<&[u8]>,
+        operation: Option<&str>,
+        validators: Option<&Validators>,
+    ) -> Result<(RawResponse, Sent<'_>), ApiError> {
         if !self.config.allow_requests {
             return Err(ApiError::NotAllowed);
         }
@@ -945,12 +969,12 @@ impl Transport {
                     self.gate(resource).refund();
                 }
             }
-            // Answered, once the quota it reports is known.
-            drop(sent);
+            // The request stops counting as in flight once the quota it
+            // reports is known, and a GraphQL query once its cost is.
             match decision {
                 Decision::Done(r) => {
                     self.gate(resource).succeeded(wave);
-                    return Ok(r);
+                    return Ok((r, sent));
                 }
                 Decision::Fail(e) => return Err(e),
                 Decision::GiveUp {
@@ -964,6 +988,7 @@ impl Transport {
                     error,
                     rate_limit: None,
                 } => {
+                    drop(sent);
                     limited_in_a_row = 0;
                     if attempt >= max_attempts {
                         return Err(error);
@@ -977,6 +1002,7 @@ impl Transport {
                     error,
                     rate_limit: Some(wait),
                 } => {
+                    drop(sent);
                     limited_in_a_row += 1;
                     // The wave counts only at the gate it was taken from.
                     let wave = (wait.resource == resource).then_some(wave);
@@ -1585,6 +1611,7 @@ pub(crate) fn parse_time(s: &str) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::Poll;
 
     #[test]
     fn next_link_is_found_among_others() {
@@ -1860,6 +1887,27 @@ mod tests {
         g.charge(9);
         assert!(turn(&g).unwrap());
         assert!(matches!(turn(&g), Err(ApiError::BudgetSpent { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_request_woken_by_an_answer_sees_the_cost_of_the_query() {
+        let g = RateLimitGate::new(Resource::Graphql, None);
+        // 100 points above the reserve of 500.
+        g.observe(&quota_headers(600, 600));
+        let mut paced = false;
+        let mut take = || g.take_turn(Duration::ZERO, &mut paced).unwrap().unwrap().1;
+        take().answer(50);
+        let first = take();
+        let _second = take();
+        let mut paced = false;
+        let ready = g.ready(Duration::ZERO, &mut paced);
+        tokio::pin!(ready);
+        assert!(futures::poll!(ready.as_mut()).is_pending());
+        first.answer(200);
+        assert!(matches!(
+            futures::poll!(ready),
+            Poll::Ready(Err(ApiError::QuotaReserve { .. }))
+        ));
     }
 
     #[test]
