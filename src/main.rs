@@ -1120,7 +1120,7 @@ async fn doctor_cmd(g: &GlobalArgs, zone: Zone) -> Result<i32> {
         Ok(_) | Err(AppError::Auth(_)) => {}
         Err(e) => return Err(e),
     }
-    let report = commands::doctor(&cfg, zone).await?;
+    let report = commands::doctor_reconfirming(&mut cfg, zone, &mut ask_again).await?;
     if g.format == Format::Json {
         let v = serde_json::json!({
             "ok": report.ok,

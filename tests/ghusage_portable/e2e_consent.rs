@@ -412,3 +412,21 @@ async fn an_account_that_cannot_be_recorded_stops_before_syncing() {
     assert!(reqs.iter().all(|r| r.url.path() == "/user"));
     assert!(stored_consent(&env)["entries"][0]["account"].is_null());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_without_a_terminal_does_not_accept_another_account() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    write_consent(&env, "GH_TOKEN", Some(("someone", "U_someone")));
+    let r = run_without_permission(&env, &["doctor"]).await;
+    r.expect_code(1).assert_clean();
+    assert!(r.stdout.contains("FAIL"), "{}", r.stdout);
+    assert!(r.stdout.contains("given for someone"), "{}", r.stdout);
+    let reqs = requests(&server).await;
+    assert!(!reqs.is_empty());
+    assert!(reqs.iter().all(|r| r.url.path() == "/user"));
+    assert_eq!(
+        stored_consent(&env)["entries"][0]["account"]["login"],
+        "someone"
+    );
+}

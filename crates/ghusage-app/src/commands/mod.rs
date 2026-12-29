@@ -8,4 +8,4 @@ mod open_cache;
 
 pub use auth::{AuthStatus, RateLimit, auth_status};
 pub use cache::{CacheStatus, LastSync, cache_status, clear_cache};
-pub use doctor::{DoctorCheck, DoctorReport, DoctorState, doctor};
+pub use doctor::{DoctorCheck, DoctorReport, DoctorState, doctor, doctor_reconfirming};
