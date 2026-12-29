@@ -5,7 +5,7 @@ use std::process::Command;
 
 use crate::support::*;
 use serde_json::Value;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
 /// 91 days, none of them cached.
@@ -231,6 +231,29 @@ async fn the_summary_matches_the_requests_sent() {
         reqs.len() - before
     );
     assert!(r.stderr.contains(&line), "{}", r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_sync_reports_the_requests_it_sent() {
+    let server = serve(&World::base()).await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query CommitLineCounts"))
+        .respond_with(ResponseTemplate::new(502))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    let r = env.sync(&["--diff-stats"]).await;
+    r.expect_code(4).assert_clean();
+    let reqs = requests(&server).await;
+    let (core, search, graphql) = recorded_by_resource(&reqs);
+    let line = format!(
+        "API usage: {} requests (core {core}, search {search}, GraphQL {graphql} using",
+        reqs.len()
+    );
+    assert!(r.stderr.contains(&line), "{}", r.stderr);
+    assert!(r.stderr.contains("; sync failed"), "{}", r.stderr);
 }
 
 #[tokio::test(flavor = "multi_thread")]

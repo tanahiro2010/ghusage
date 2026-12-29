@@ -65,7 +65,7 @@ Synced octocat for 2026-10-23 00:00 → 2026-11-21 19:30
 
 stderr がターミナルのときは、進み具合を stderr に表示します([進み具合の表示](#progress)を参照)。`--format json` を指定すると、同期の結果を JSON で出力します([JSON 出力](../reference/json.md#sync)を参照)。
 
-同期のあとには毎回(レポートのコマンドが行う同期でも)、stderr に 1 行で、レート制限ごとのリクエスト数、GitHub が返したときは各制限の残り、同期が完全だったかを表示します。
+同期のあとには毎回(レポートのコマンドが行う同期でも)、stderr に 1 行で、レート制限ごとのリクエスト数、GitHub が返したときは各制限の残り、同期が完全だったかを表示します。リクエストを送ったあとに失敗した同期でも、末尾を `sync failed` として表示します。
 
 ```text
 API usage: 279 requests (core 52, search 31, GraphQL 196 using 196 points); remaining: core 4911/5000, search 29/30, graphql 4804/5000; sync complete

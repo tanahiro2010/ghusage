@@ -563,7 +563,10 @@ async fn synced_session(
                 e @ (AppError::AuthRejected(_)
                 | AppError::Auth(_)
                 | AppError::AccountChanged { .. }),
-            ) => return Err(e),
+            ) => {
+                print_failed_usage(&s);
+                return Err(e);
+            }
             // The sync failed before the account was checked (for example
             // another sync holds the lock): check it now, then show the
             // cache as for any failed sync. A failed check fails the report.
@@ -573,13 +576,15 @@ async fn synced_session(
                 if s.confirm_subject().await? {
                     continue;
                 }
+                print_failed_usage(&s);
                 if s.offline_state().reason.is_none() {
                     eprintln!("warning: sync failed, showing cached data: {}", clean(&e));
                 }
             }
             // GitHub turned out to be unreachable; reported below.
-            Err(_) if s.offline_state().reason.is_some() => {}
+            Err(_) if s.offline_state().reason.is_some() => print_failed_usage(&s),
             Err(e) => {
+                print_failed_usage(&s);
                 eprintln!("warning: sync failed, showing cached data: {}", clean(&e));
             }
         }
@@ -614,20 +619,38 @@ fn update_api_stats(r: &mut SyncReport, s: &Session) {
 /// One line saying what a sync sent, what is left of each rate limit, and
 /// whether the sync was complete.
 fn api_usage(r: &SyncReport) -> String {
-    let a = &r.api;
+    usage_line(&r.api, &r.rate_limits, &r.status)
+}
+
+/// [`api_usage`] for a sync that failed, when it sent any request.
+fn print_failed_usage(s: &Session) {
+    let api = s.api_stats();
+    if api.requests > 0 {
+        eprintln!("{}", usage_line(&api, &s.rate_limits(), "failed"));
+    }
+}
+
+fn usage_line(
+    api: &ghusage_github::ApiStats,
+    limits: &[ghusage_github::RateLimitSnapshot],
+    status: &str,
+) -> String {
     let mut o = format!(
         "API usage: {} requests (core {}, search {}, GraphQL {} using {} points)",
-        a.requests, a.core_requests, a.search_requests, a.graphql_requests, a.graphql_points
+        api.requests,
+        api.core_requests,
+        api.search_requests,
+        api.graphql_requests,
+        api.graphql_points
     );
-    if !r.rate_limits.is_empty() {
-        let left: Vec<String> = r
-            .rate_limits
+    if !limits.is_empty() {
+        let left: Vec<String> = limits
             .iter()
             .map(|l| format!("{} {}/{}", l.resource, l.remaining, l.limit))
             .collect();
         let _ = write!(o, "; remaining: {}", left.join(", "));
     }
-    let _ = write!(o, "; sync {}", r.status);
+    let _ = write!(o, "; sync {status}");
     o
 }
 
@@ -959,7 +982,13 @@ async fn run_sync(
         other => other,
     };
     drop(progress);
-    Ok((s, synced?))
+    match synced {
+        Ok(r) => Ok((s, r)),
+        Err(e) => {
+            print_failed_usage(&s);
+            Err(e)
+        }
+    }
 }
 
 async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {

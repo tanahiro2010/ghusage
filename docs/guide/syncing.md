@@ -138,7 +138,8 @@ prints the sync result as JSON (see [JSON output](../reference/json.md#sync)).
 
 After every sync, including the one a report command runs, one line on
 stderr says how many requests went to each rate limit, what is left of each
-limit when GitHub reported it, and whether the sync was complete:
+limit when GitHub reported it, and whether the sync was complete. A sync
+that fails after sending requests still prints it, ending in `sync failed`:
 
 ```text
 API usage: 279 requests (core 52, search 31, GraphQL 196 using 196 points); remaining: core 4911/5000, search 29/30, graphql 4804/5000; sync complete
