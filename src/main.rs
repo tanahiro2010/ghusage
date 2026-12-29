@@ -534,9 +534,12 @@ async fn synced_session(
                 progress.update(p);
             })
             .await;
-        let counted = match synced {
-            Ok(_) if auto_diff_stats(g, &s)? => {
-                Some(s.fetch_line_counts(period, &|p| progress.update(p)).await)
+        let counted = match synced.as_ref().map(|_| auto_diff_stats(g, &s)) {
+            Ok(Ok(true)) => Some(s.fetch_line_counts(period, &|p| progress.update(p)).await),
+            Ok(Err(e)) => {
+                drop(progress);
+                print_failed_usage(&s);
+                return Err(e);
             }
             _ => None,
         };
@@ -573,10 +576,12 @@ async fn synced_session(
             // When the token belongs to another account, decide again
             // whether that account needs a sync.
             Err(e) if s.is_unconfirmed() => {
-                if s.confirm_subject().await? {
+                let confirmed = s.confirm_subject().await;
+                if matches!(confirmed, Ok(true)) {
                     continue;
                 }
                 print_failed_usage(&s);
+                confirmed?;
                 if s.offline_state().reason.is_none() {
                     eprintln!("warning: sync failed, showing cached data: {}", clean(&e));
                 }
@@ -965,8 +970,8 @@ async fn run_sync(
             })
         }
         // Fetched by default; a failure only warns, the sync itself worked.
-        Ok(mut r) if auto_diff_stats(g, &s)? => {
-            match s.fetch_line_counts(period, &|p| progress.update(p)).await {
+        Ok(mut r) => match auto_diff_stats(g, &s) {
+            Ok(true) => match s.fetch_line_counts(period, &|p| progress.update(p)).await {
                 Ok(c) => {
                     r.diff_stats = Some(c);
                     update_api_stats(&mut r, &s);
@@ -977,9 +982,11 @@ async fn run_sync(
                     eprintln!("warning: line counts not fetched: {}", clean(&e));
                     Ok(r)
                 }
-            }
-        }
-        other => other,
+            },
+            Ok(false) => Ok(r),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
     };
     drop(progress);
     match synced {

@@ -257,6 +257,38 @@ async fn a_failed_sync_reports_the_requests_it_sent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_report_whose_account_check_fails_reports_the_request() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0).assert_clean();
+    // The next sync fails before the remembered account is checked, and the
+    // check afterwards is rejected.
+    let lock = env.data_dir().join("sync.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(401))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let before = requests(&server).await.len();
+    let r = env
+        .run(&["overview", "--since", SINCE, "--until", "2024-03-12"])
+        .await;
+    r.expect_code(3).assert_clean();
+    let reqs = requests(&server).await;
+    let (core, search, graphql) = recorded_by_resource(&reqs[before..]);
+    assert!(core > 0, "{}", r.stderr);
+    let line = format!(
+        "API usage: {} requests (core {core}, search {search}, GraphQL {graphql} using",
+        reqs.len() - before
+    );
+    assert!(r.stderr.contains(&line), "{}", r.stderr);
+    assert!(r.stderr.contains("; sync failed"), "{}", r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_summary_shows_an_exhausted_limit() {
     let server = serve(&World::base()).await;
     let reset = jiff::Timestamp::now().as_second() + 3600;
