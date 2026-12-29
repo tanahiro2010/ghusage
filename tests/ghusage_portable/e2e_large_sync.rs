@@ -289,6 +289,35 @@ async fn a_report_whose_account_check_fails_reports_the_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_first_account_check_reports_the_request() {
+    let server = serve(&World::base()).await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(401))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    for args in [
+        vec!["sync", "--since", SINCE, "--until", UNTIL],
+        vec!["overview", "--since", SINCE, "--until", UNTIL],
+    ] {
+        let before = requests(&server).await.len();
+        let r = env.run(&args).await;
+        r.expect_code(3).assert_clean();
+        let reqs = requests(&server).await;
+        assert!(reqs.len() > before, "{}", r.stderr);
+        let (core, search, graphql) = recorded_by_resource(&reqs[before..]);
+        let line = format!(
+            "API usage: {} requests (core {core}, search {search}, GraphQL {graphql} using",
+            reqs.len() - before
+        );
+        assert!(r.stderr.contains(&line), "{}", r.stderr);
+        assert!(r.stderr.contains("; sync failed"), "{}", r.stderr);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_summary_shows_an_exhausted_limit() {
     let server = serve(&World::base()).await;
     let reset = jiff::Timestamp::now().as_second() + 3600;

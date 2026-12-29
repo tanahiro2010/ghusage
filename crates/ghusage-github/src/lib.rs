@@ -32,6 +32,7 @@ use serde::Deserialize;
 pub use activity::{Activity, ActivitySnapshot, InFlight};
 pub use auth::{AuthError, Credentials, Secret, TokenSource, gh_cli_token, resolve_credentials};
 pub use conditional::{ResponseChanges, ResponseScope, StoredResponse};
+pub use http::ApiUsage;
 pub use line_counts::CommitRef;
 pub use url::{parse_commit_ref, parse_pr_url};
 
@@ -73,6 +74,8 @@ pub struct ClientConfig {
     pub allow_requests: bool,
     /// The most of each rate limit the client may use.
     pub api_budget: ApiBudget,
+    /// Where the client counts its requests; its own when `None`.
+    pub usage: Option<std::sync::Arc<ApiUsage>>,
 }
 
 impl Default for ClientConfig {
@@ -89,6 +92,7 @@ impl Default for ClientConfig {
             user_agent: concat!("ghusage/", env!("CARGO_PKG_VERSION")).into(),
             allow_requests: true,
             api_budget: ApiBudget::default(),
+            usage: None,
         }
     }
 }
