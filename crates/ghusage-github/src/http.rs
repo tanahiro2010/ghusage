@@ -820,10 +820,12 @@ impl Transport {
         let mut limited_in_a_row: u32 = 0;
         loop {
             attempt += 1;
-            let (permit, held, wave) = self.slot(resource, spacing).await?;
-            let decision = match self
-                .attempt(permit, &method, url, body, operation, held, validators)
-                .await
+            let (permits, held, wave) = self.slot(resource, spacing).await?;
+            // Boxed to keep the futures of every request small.
+            let decision = match Box::pin(
+                self.attempt(permits, &method, url, body, operation, held, validators),
+            )
+            .await
             {
                 Ok(resp) => self.decide(
                     resp,
