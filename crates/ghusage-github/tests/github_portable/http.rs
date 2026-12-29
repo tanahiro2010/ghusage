@@ -476,6 +476,7 @@ fn raw_config(base: &str, concurrency: usize) -> ClientConfig {
         max_response_bytes: 1024,
         user_agent: "ghusage-test".into(),
         allow_requests: true,
+        api_budget: ghusage_github::ApiBudget::default(),
     }
 }
 

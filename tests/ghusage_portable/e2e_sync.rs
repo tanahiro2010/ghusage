@@ -2499,13 +2499,17 @@ async fn a_first_sync_whose_search_failed_leaves_the_next_one_first() {
     assert_eq!(statuses, vec!["incomplete", "success"]);
 }
 
-/// GitHub's answer to a request over the secondary rate limit: 403 with
-/// requests left in the primary limit and no `Retry-After`.
-fn secondary_limit() -> ResponseTemplate {
+/// GitHub's answer to a search once the searches of the minute are used
+/// up: 403 with none left, resetting in a second.
+fn search_limit() -> ResponseTemplate {
+    let reset = jiff::Timestamp::now().as_second() + 1;
     ResponseTemplate::new(403)
-        .insert_header("x-ratelimit-remaining", "17")
+        .insert_header("x-ratelimit-limit", "30")
+        .insert_header("x-ratelimit-remaining", "0")
+        .insert_header("x-ratelimit-resource", "search")
+        .insert_header("x-ratelimit-reset", reset.to_string().as_str())
         .set_body_json(json!({
-            "message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+            "message": "API rate limit exceeded for user ID 1.",
             "documentation_url": "https://docs.github.com/rest/overview/rate-limits-for-the-rest-api"
         }))
 }
@@ -2543,7 +2547,7 @@ fn sync_result(r: &Run) -> Value {
 }
 
 /// Serves `world` anew, with the first search to `endpoint` for `query`
-/// over the secondary rate limit, and runs a first sync in a new cache.
+/// over the search rate limit, and runs a first sync in a new cache.
 async fn sync_with_one_search_limited(
     server: &wiremock::MockServer,
     world: &World,
@@ -2554,26 +2558,25 @@ async fn sync_with_one_search_limited(
     Mock::given(method("GET"))
         .and(path(endpoint))
         .and(query_param_contains("q", query))
-        .respond_with(secondary_limit())
+        .respond_with(search_limit())
         .up_to_n_times(1)
         .with_priority(1)
         .mount(server)
         .await;
     let env = Env::new(server);
-    // The wait is 60 times the backoff base: 1.5 s here.
-    let mut c = env.command(&[
-        "sync", "--since", SINCE, "--until", UNTIL, "--format", "json",
-    ]);
-    c.env("GHUSAGE_BACKOFF_MS", "25");
-    let r = env.run_command(c).await;
+    let r = env
+        .run_command(env.command(&[
+            "sync", "--since", SINCE, "--until", UNTIL, "--format", "json",
+        ]))
+        .await;
     r.expect_code(0).assert_clean();
     assert_eq!(r.json()["api"]["rate_limit_waits"], 1, "{query}");
     (env, r)
 }
 
 /// Pull requests found by one search are fetched while the next search
-/// waits out the secondary rate limit, and the result is the same as
-/// without the wait.
+/// waits for the search rate limit, and the result is the same as without
+/// the wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn pull_requests_found_are_fetched_while_another_search_waits() {
     let world = World::base();
@@ -2611,7 +2614,7 @@ async fn pull_requests_found_are_fetched_while_another_search_waits() {
     }
 }
 
-/// While one search waits out the secondary rate limit, the default
+/// While one search waits for the search rate limit, the default
 /// branches of the repositories pushed to are already listed, and the
 /// result is the same as without the wait.
 #[tokio::test(flavor = "multi_thread")]
@@ -3626,4 +3629,64 @@ async fn pull_requests_i_only_merged_in_my_repositories_are_counted_once() {
     assert_eq!(full.json()["pull_requests_found"], 4);
     let m2 = env.offline_json(&["overview"]).await.json()["metrics"].clone();
     assert_eq!(m, m2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_used_up_api_budget_stops_the_requests_and_marks_the_data_partial() {
+    let world = World::base();
+    let server = serve(&world).await;
+    let unlimited = Env::new(&server);
+    unlimited.sync(&[]).await.expect_code(0).assert_clean();
+
+    reserve(&server, &world).await;
+    let env = Env::new(&server);
+    let r = env.sync(&["--api-budget", "graphql=0"]).await;
+    r.expect_code(4).assert_clean();
+    let s = r.json();
+    assert_eq!(s["status"], "partial", "{s}");
+    assert!(
+        requests(&server)
+            .await
+            .iter()
+            .all(|r| r.url.path() != "/graphql"),
+        "a GraphQL request was sent"
+    );
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(coverage_status(&o, "pull_requests"), "partial");
+    let reasons = coverage_reasons(&o, "pull_requests").join(" ");
+    assert!(
+        reasons.contains("graphql") && reasons.contains("API budget"),
+        "{reasons}"
+    );
+
+    // The data is incomplete for a run that requires it complete.
+    env.sync(&["--api-budget", "graphql=0", "--require-complete"])
+        .await
+        .expect_code(6)
+        .assert_clean();
+
+    // The next sync without the budget fetches the rest, and the reports
+    // are the same as after a sync that was never stopped.
+    env.sync(&[]).await.expect_code(0).assert_clean();
+    for cmd in REPORTS {
+        let a = unlimited.offline_json(&[cmd]).await;
+        let b = env.offline_json(&[cmd]).await;
+        a.expect_code(0);
+        b.expect_code(0);
+        assert_eq!(without_times(a.json()), without_times(b.json()), "{cmd}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_api_budget_is_an_invalid_argument() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    let r = env.sync(&["--api-budget", "rest=10"]).await;
+    r.expect_code(2);
+    assert!(
+        r.all_output().contains("unknown rate limit"),
+        "{}",
+        r.all_output()
+    );
+    assert!(requests(&server).await.is_empty());
 }

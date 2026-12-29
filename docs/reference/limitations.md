@@ -231,13 +231,22 @@ the API does not keep cannot be recovered later:
   requests of that resource are sent one at a time, 2 seconds apart, for
   one minute, so the retried requests do not hit the limit again together.
   Requests that were already waiting when the minute ends are still sent
-  2 seconds apart. Requests of the other resources are not held, and
-  resources that are never rate limited are not slowed down.
+  2 seconds apart. A secondary limit, `Retry-After` or a plain 429 response
+  holds the requests of every resource the same way, as GitHub's secondary
+  limits apply to the token as a whole; an exhausted limit holds only its
+  own resource. Resources that are never rate limited are not slowed down.
 - Once a request gives up on a rate limit, no more requests of that
-  resource are sent until the limit is expected to be over (the reset
-  time, the `Retry-After` time or the last wait); they fail at once with
-  the same rate-limit error, and their work is marked `partial`. The next
-  sync tries again.
+  resource (of every resource, after a secondary limit) are sent until the
+  limit is expected to be over (the reset time, the `Retry-After` time or
+  the last wait); they fail at once with the same rate-limit error, and
+  their work is marked `partial`. The next sync tries again.
+- A tenth of each resource's limit is kept unspent for other tools. When a
+  response reports that little left and the reset is more than a minute
+  away, the requests of that resource are not sent: they fail at once and
+  their work is marked `partial`, with the resource and the reset time as
+  reason. The same happens once the run's `--api-budget` for a resource is
+  used up. `--require-complete` then exits with code 6. The next sync
+  after the reset continues.
 - When the hourly GraphQL limit is used up, GitHub answers with a
   `RATE_LIMIT` error instead of an error status. `ghusage` treats it like
   any other exhausted limit and waits for the reset.

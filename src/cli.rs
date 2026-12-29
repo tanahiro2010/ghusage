@@ -102,6 +102,13 @@ pub(crate) struct GlobalArgs {
     /// rate limits sooner.
     #[arg(short = 'j', long = "jobs", alias = "concurrency", global = true, env = "GHUSAGE_JOBS", default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..=16))]
     pub jobs: u8,
+    /// Most of each GitHub rate limit this run may use, as
+    /// `core=N,search=N,graphql=N` (any of them): requests for `core` and
+    /// `search`, points for `graphql`. Once one is used up, requests of
+    /// that rate limit stop and the data they would fetch is marked
+    /// incomplete.
+    #[arg(long, global = true, value_name = "LIMITS")]
+    pub api_budget: Option<ghusage_github::ApiBudget>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

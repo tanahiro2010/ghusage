@@ -71,6 +71,8 @@ pub struct ClientConfig {
     /// Whether requests may be sent. When `false`, every request fails with
     /// [`ApiError::NotAllowed`] before anything is sent.
     pub allow_requests: bool,
+    /// The most of each rate limit the client may use.
+    pub api_budget: ApiBudget,
 }
 
 impl Default for ClientConfig {
@@ -86,7 +88,70 @@ impl Default for ClientConfig {
             max_response_bytes: 50 * 1024 * 1024,
             user_agent: concat!("ghusage/", env!("CARGO_PKG_VERSION")).into(),
             allow_requests: true,
+            api_budget: ApiBudget::default(),
         }
+    }
+}
+
+/// The most of each GitHub rate limit one run may use (`--api-budget`).
+///
+/// Requests for `core` and `search`, points for `graphql`. Requests
+/// answered with `304 Not Modified` are not counted, as GitHub does not
+/// count them. A GraphQL query's cost is known only once it is answered,
+/// so the queries in flight when the budget runs out can go past it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApiBudget {
+    /// REST requests other than searches.
+    pub core: Option<u64>,
+    /// REST searches.
+    pub search: Option<u64>,
+    /// GraphQL points.
+    pub graphql: Option<u64>,
+}
+
+impl ApiBudget {
+    /// The budget of the rate limit named `resource`.
+    #[must_use]
+    pub fn of(&self, resource: &str) -> Option<u64> {
+        match resource {
+            "core" => self.core,
+            "search" => self.search,
+            "graphql" => self.graphql,
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for ApiBudget {
+    type Err = String;
+
+    /// Parses `core=N,search=N,graphql=N`, any subset in any order.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut budget = Self::default();
+        for part in s.split(',') {
+            let (name, value) = part
+                .split_once('=')
+                .ok_or_else(|| format!("expected RESOURCE=N, got `{part}`"))?;
+            let name = name.trim();
+            let value: u64 = value
+                .trim()
+                .parse()
+                .map_err(|_| format!("`{value}` is not a whole number"))?;
+            let slot = match name {
+                "core" => &mut budget.core,
+                "search" => &mut budget.search,
+                "graphql" => &mut budget.graphql,
+                _ => {
+                    return Err(format!(
+                        "unknown rate limit `{name}`; expected core, search or graphql"
+                    ));
+                }
+            };
+            if slot.replace(value).is_some() {
+                return Err(format!("`{name}` is given more than once"));
+            }
+        }
+        Ok(budget)
     }
 }
 
@@ -140,6 +205,28 @@ pub enum ApiError {
     /// Requests are not allowed for this client; nothing was sent.
     #[error("GitHub was not contacted: requests are not allowed without consent")]
     NotAllowed,
+    /// The request was not sent: the rate limit's quota is down to the
+    /// reserve kept for other tools, and does not reset soon.
+    #[error(
+        "stopped sending GitHub {resource} requests to keep {reserve} of the rate limit in reserve; it resets at {reset_at}"
+    )]
+    QuotaReserve {
+        /// The rate limit: `core`, `search` or `graphql`.
+        resource: &'static str,
+        /// What is kept unspent.
+        reserve: u64,
+        /// When the quota resets.
+        reset_at: Timestamp,
+    },
+    /// The request was not sent: the run's budget for the rate limit
+    /// (`--api-budget`) is used up.
+    #[error("stopped sending GitHub {resource} requests: the API budget of {budget} is used up")]
+    BudgetSpent {
+        /// The rate limit: `core`, `search` or `graphql`.
+        resource: &'static str,
+        /// The budget.
+        budget: u64,
+    },
 }
 
 impl ApiError {
@@ -147,6 +234,14 @@ impl ApiError {
     #[must_use]
     pub const fn is_auth(&self) -> bool {
         matches!(self, Self::Unauthorized)
+    }
+
+    /// Whether ghusage stopped sending requests of a rate limit to protect
+    /// its quota. Every later request of it fails the same way, so a sync
+    /// stops the phase instead of trying each item.
+    #[must_use]
+    pub const fn is_quota_stop(&self) -> bool {
+        matches!(self, Self::QuotaReserve { .. } | Self::BudgetSpent { .. })
     }
 }
 

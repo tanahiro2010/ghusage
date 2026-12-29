@@ -303,9 +303,9 @@ async fn run_inner(
                 .await,
             )
         };
-        let (search_status, (failures, partial)) =
+        let (search_status, (failures, partial, stopped)) =
             tokio::try_join!(search, fetch_prs(&shared, queued_prs, &queued))?;
-        match search_status {
+        match search_status.and_then(|status| stopped.map_or(Ok(status), Err)) {
             Ok(status) => record_pr_coverage(&shared, status, failures, partial).await,
             Err(e) => {
                 {

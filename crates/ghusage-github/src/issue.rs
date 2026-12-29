@@ -266,7 +266,7 @@ async fn collect_timeline(
             .await
         {
             Ok(r) => r,
-            Err(e @ (ApiError::Unauthorized | ApiError::RateLimited { .. })) => return Err(e),
+            Err(e) if is_fatal(&e) => return Err(e),
             Err(_) => {
                 complete = false;
                 break;

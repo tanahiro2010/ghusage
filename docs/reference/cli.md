@@ -261,6 +261,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `--data-dir <PATH>` | Directory for the cache database (default: OS user data directory, or `GHUSAGE_DATA_DIR`) |
 | `--no-diff-stats` | Do not fetch line counts on the first sync of an account or in CI, where syncs (including the one a report runs) fetch them by default. `--diff-stats` on `sync` still fetches them |
 | `-j`, `--jobs <N>` | Maximum concurrent GitHub requests, 1–16 (default 8, or `GHUSAGE_JOBS`). Higher values make a first sync of a short period faster, but use more memory and hit GitHub's secondary rate limits sooner. `--concurrency` is accepted as an older name |
+| `--api-budget <LIMITS>` | Most of each GitHub rate limit this run may use, as `core=N,search=N,graphql=N` (any of them): requests for `core` and `search`, points for `graphql`. Once one is used up, requests of that rate limit stop and the data they would fetch is marked `partial`. See [Network behavior](../guide/syncing.md#network-behavior) |
 | `--max-age <AGE>` | Reports skip syncing when the cache was synced this recently, and show the data as of that sync: `30s`, `5m`, `1h`, or `0` to always fetch the latest (default `5m`, or `GHUSAGE_MAX_AGE`) |
 | `-h`, `--help` | Print help |
 | `-V`, `--version` | Print version |

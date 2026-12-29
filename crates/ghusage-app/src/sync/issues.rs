@@ -75,6 +75,7 @@ async fn sync_issues(
         .buffer_unordered(concurrency)
         .flat_map(futures::stream::iter);
         let mut done = 0;
+        let mut stopped = None;
         while let Some((r, res)) = stream.next().await {
             done += 1;
             progress(SyncProgress::Fetching {
@@ -111,6 +112,10 @@ async fn sync_issues(
                     sh.report.borrow_mut().issues_fetched += 1;
                 }
                 Err(e @ ApiError::Unauthorized) => return Err(e.into()),
+                // The rest fail without being sent; one failure says why.
+                Err(e) if e.is_quota_stop() => {
+                    stopped.get_or_insert(e);
+                }
                 Err(e) => {
                     if matches!(e, ApiError::NotFound(_) | ApiError::Forbidden(_)) {
                         sh.writable().await?;
@@ -123,6 +128,10 @@ async fn sync_issues(
             }
         }
         drop(stream);
+        if let Some(e) = stopped {
+            sh.report.borrow_mut().failures.extend(failures);
+            return Err(e.into());
+        }
         let mut reasons: Vec<String> = found.reason.into_iter().collect();
         if !failures.is_empty() {
             reasons.push(format!("{} issue(s) failed", failures.len()));

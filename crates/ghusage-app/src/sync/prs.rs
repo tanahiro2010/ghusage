@@ -240,15 +240,17 @@ async fn merged_by_subject(
 }
 
 /// Fetches the pull requests queued by [`search_prs`] until it is done, and
-/// returns the failures and the partially fetched pull requests.
+/// returns the failures, the partially fetched pull requests, and the
+/// error that stopped the requests to protect the quota, if any.
 async fn fetch_prs(
     sh: &Shared<'_, '_>,
     queue: futures::channel::mpsc::UnboundedReceiver<Vec<PrKey>>,
     queued: &Cell<usize>,
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<(Vec<String>, Vec<String>, Option<ApiError>)> {
     let (client, subject, opts, progress) = (sh.client, sh.subject, sh.opts, sh.progress);
     let mut pr_failures: Vec<String> = Vec::new();
     let mut pr_partial: Vec<String> = Vec::new();
+    let mut stopped = None;
     let mut done = 0;
     let concurrency = opts.concurrency.clamp(1, 16);
     let batches = queue.flat_map(|keys| {
@@ -293,6 +295,10 @@ async fn fetch_prs(
                 sh.report.borrow_mut().pull_requests_fetched += 1;
             }
             Err(e @ ApiError::Unauthorized) => return Err(e.into()),
+            // The rest fail without being sent; one failure says why.
+            Err(e) if e.is_quota_stop() => {
+                stopped.get_or_insert(e);
+            }
             Err(e) => {
                 if matches!(e, ApiError::NotFound(_) | ApiError::Forbidden(_)) {
                     // Keep earlier data but show that access was lost.
@@ -311,7 +317,7 @@ async fn fetch_prs(
         done,
         total: queued.get(),
     });
-    Ok((pr_failures, pr_partial))
+    Ok((pr_failures, pr_partial, stopped))
 }
 
 /// Records pull request coverage for the searched ranges once every pull
