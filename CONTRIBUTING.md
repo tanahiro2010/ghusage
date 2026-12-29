@@ -86,9 +86,10 @@ To release:
 3. Edit the draft release. Every release has a hand-written Performance
    section with measured numbers (before and after, how they were measured).
    The benchmark comment on the release pull request is a starting point.
-4. Publish the release. This builds the tag again, publishes the npm packages
-   through the `npm` environment and deploys the documentation
-   site. Nothing is published before this step.
+4. Publish the release. This publishes the npm packages that tagpr built
+   from the tag through the `npm` environment and deploys the documentation
+   site. If those build artifacts have expired, the tag is built again
+   first. Nothing is published before this step.
 
 To retry a failed npm publish, run the Release workflow manually on the tag
 with **Publish to npm** checked. To approve every publish before it starts,
