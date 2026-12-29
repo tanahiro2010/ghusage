@@ -292,3 +292,123 @@ async fn a_report_without_consent_prints_one_note() {
     assert!(r.stderr.contains("offline mode"), "{}", r.stderr);
     assert!(!r.stderr.contains("consent"), "{}", r.stderr);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_sanitizes_the_logins_of_an_account_change() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    write_consent(&env, "GH_TOKEN", Some(("some\u{1b}[2Jone", "U_someone")));
+    let r = run_without_permission(&env, &["doctor", "--format", "json"]).await;
+    let json = r.json();
+    let messages: Vec<&str> = json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["message"].as_str())
+        .collect();
+    let mismatch = messages
+        .iter()
+        .find(|m| m.contains("given for"))
+        .unwrap_or_else(|| panic!("{messages:?}"));
+    assert!(!mismatch.contains('\u{1b}'), "{mismatch:?}");
+    assert!(mismatch.contains("given for some"), "{mismatch:?}");
+}
+
+/// `gh` is never run with `--offline`, even to find the current credentials.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn consent_with_offline_does_not_run_gh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    let bin = env.data_dir().join("fake-bin");
+    let marker = env.data_dir().join("gh-ran");
+    std::fs::create_dir_all(&bin).unwrap();
+    let gh = bin.join("gh");
+    std::fs::write(
+        &gh,
+        format!("#!/bin/sh\n: > '{}'\necho token\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_consent(&env, "gh", None);
+    let with_gh = |args: &[&str]| {
+        let mut c = without_permission(&env, args);
+        c.env_remove("GH_TOKEN").env("PATH", &bin);
+        c
+    };
+
+    let r = env
+        .run_command(with_gh(&["consent", "--offline", "--format", "json"]))
+        .await;
+    r.expect_code(0).assert_clean();
+    assert!(r.json()["current"].is_null(), "{}", r.stdout);
+    assert_eq!(r.json()["entries"].as_array().unwrap().len(), 1);
+
+    let r = env
+        .run_command(with_gh(&["consent", "revoke", "--offline"]))
+        .await;
+    r.expect_code(2);
+    assert!(r.stderr.contains("--all"), "{}", r.stderr);
+    assert!(!marker.exists());
+
+    env.run_command(with_gh(&["consent", "revoke", "--all", "--offline"]))
+        .await
+        .expect_code(0)
+        .assert_clean();
+    assert!(!marker.exists());
+    assert_eq!(stored_consent(&env)["entries"], json!([]));
+
+    // Without --offline, the current credentials come from gh as before.
+    env.run_command(with_gh(&["consent"]))
+        .await
+        .expect_code(0)
+        .assert_clean();
+    assert!(marker.exists());
+    assert!(requests(&server).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_checks_the_account_before_the_screen_opens() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    env.run(&["sync", "--since", SINCE, "--until", UNTIL])
+        .await
+        .expect_code(0)
+        .assert_clean();
+    write_consent(&env, "GH_TOKEN", Some(("someone", "U_someone")));
+    let before = requests(&server).await.len();
+
+    // Without a terminal the screen cannot open, but the account check comes
+    // first and is not answered, so nothing is synced.
+    let r = run_without_permission(&env, &["tui", "--since", SINCE, "--until", UNTIL]).await;
+    r.assert_clean();
+    assert!(r.stderr.contains("given for someone"), "{}", r.stderr);
+    assert!(r.stderr.contains("showing cached data"), "{}", r.stderr);
+    let after = requests(&server).await;
+    assert!(after.len() > before);
+    assert!(after[before..].iter().all(|r| r.url.path() == "/user"));
+    assert_eq!(
+        stored_consent(&env)["entries"][0]["account"]["login"],
+        "someone"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_that_cannot_be_recorded_stops_before_syncing() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    write_consent(&env, "GH_TOKEN", None);
+    // A directory where the consent file is written first makes saving fail.
+    let blocker = env.data_dir().join("consent.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(blocker.join("keep"), b"").unwrap();
+
+    let r = run_without_permission(&env, &["sync", "--since", SINCE, "--until", UNTIL]).await;
+    r.expect_code(7).assert_clean();
+    assert!(r.stderr.contains("could not record"), "{}", r.stderr);
+    let reqs = requests(&server).await;
+    assert!(reqs.iter().all(|r| r.url.path() == "/user"));
+    assert!(stored_consent(&env)["entries"][0]["account"].is_null());
+}

@@ -146,7 +146,7 @@ ok   offline: GitHub checks skipped
 
 ### `consent` / `consent revoke` {#consent}
 
-`consent` は、GitHub API を使うことへの同意の保存場所、今の API ホストと認証情報の取得元に同意があるかどうか、保存されているすべての同意と、それぞれで確認したアカウントを表示します。`consent revoke` は今の API ホストと認証情報の取得元への同意を取り消し、次の実行で改めて確認します。`consent revoke --all` は保存されているすべての同意を取り消します。[同意](../guide/syncing.md#consent-before-the-first-request)を参照してください。
+`consent` は、GitHub API を使うことへの同意の保存場所、今の API ホストと認証情報の取得元に同意があるかどうか、保存されているすべての同意と、それぞれで確認したアカウントを表示します。`consent revoke` は今の API ホストと認証情報の取得元への同意を取り消し、次の実行で改めて確認します。`consent revoke --all` は保存されているすべての同意を取り消します。`--offline` のときは、今の認証情報を調べると `gh` を実行することがあるので、`consent` は今の認証情報を示さず、`consent revoke` には `--all` が必要です。[同意](../guide/syncing.md#consent-before-the-first-request)を参照してください。
 
 ### `cache status` / `cache clear`
 
@@ -213,7 +213,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `4` | GitHub API のエラー(ネットワーク、レート制限、サーバーエラー)。`sync` で一部のデータを最後まで取得できなかったときも、このコードになります。レポートのコマンドは、GitHub に接続できなくてもアカウントがキャッシュにあれば失敗せず、警告を出してキャッシュのデータを表示します |
 | `5` | キャッシュのエラー(データベースを作成できない・開けない、データベースが壊れている・新しすぎる、別の同期が実行中) |
 | `6` | `--require-complete` を指定していて、データが不完全(レポートは出力されます) |
-| `7` | GitHub API を使う同意がないので GitHub に接続せず、表示できるキャッシュもない。同意がないときの `sync` と `auth status`、同意したときとは別のアカウントのトークンになっている場合も含む |
+| `7` | GitHub API を使う同意がないので GitHub に接続せず、表示できるキャッシュもない。同意がないときの `sync` と `auth status`、同意したときとは別のアカウントのトークンになっている場合、同意にアカウントを記録できない場合も含む |
 
 `--help` と `--version` は終了コード 0 で終わります。
 

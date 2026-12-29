@@ -45,16 +45,24 @@ impl StoredConsent {
     }
 
     /// Records `viewer` as the consent's account when none is recorded yet.
-    /// Fails with [`AppError::AccountChanged`] when another account is.
+    /// Fails with [`AppError::AccountChanged`] when another account is, and
+    /// with [`AppError::NoConsent`] when the account cannot be recorded,
+    /// because a later account change would then go unnoticed.
     pub fn confirm(&self, viewer: &Viewer) -> Result<()> {
         let mut store = ConsentStore::load(&self.data_dir);
         match store.account_matches(&self.key, &viewer.id) {
             AccountCheck::Matches => Ok(()),
             AccountCheck::Unrecorded => {
-                if let Err(e) = store.record_account(&self.key, &viewer.login, &viewer.id) {
-                    tracing::warn!("cannot record the account of the consent: {e}");
-                }
-                Ok(())
+                let reason = match store.record_account(&self.key, &viewer.login, &viewer.id) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => "the consent was revoked".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                Err(AppError::NoConsent(format!(
+                    "ghusage checked the GitHub account with one request and stopped before \
+                    syncing, because it could not record the account of the consent: {}",
+                    sanitize_line(&reason)
+                )))
             }
             AccountCheck::Mismatch(previous) => Err(AppError::AccountChanged {
                 consented: previous.login,
@@ -557,6 +565,32 @@ mod tests {
         cfg.client.api_base = "https://ghe.example.com/api/v3".into();
         let access = authorize(&mut cfg, &context(&env, false, false), &mut refuse, NOW).unwrap();
         assert_eq!(access, Access::Denied(NoNetworkReason::NoConsent));
+    }
+
+    #[test]
+    fn an_account_that_cannot_be_recorded_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ConsentKey::new("https://api.github.com", &TokenSource::GhTokenEnv);
+        ConsentStore::load(dir.path())
+            .record_consent(&key, NOW)
+            .unwrap();
+        let stored = StoredConsent {
+            data_dir: dir.path().to_path_buf(),
+            key,
+        };
+        // A directory where the file is written first makes saving fail.
+        let blocker = dir.path().join("consent.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        std::fs::write(blocker.join("keep"), b"").unwrap();
+        let err = stored.confirm(&viewer("me", "U_me")).unwrap_err();
+        assert!(matches!(&err, AppError::NoConsent(m) if m.contains("could not record")));
+        assert_eq!(err.exit_code(), crate::exit::NO_CONSENT);
+        assert!(stored.account().is_none());
+
+        std::fs::remove_dir_all(&blocker).unwrap();
+        ConsentStore::load(dir.path()).revoke(&stored.key).unwrap();
+        let err = stored.confirm(&viewer("me", "U_me")).unwrap_err();
+        assert!(matches!(&err, AppError::NoConsent(m) if m.contains("revoked")));
     }
 
     #[test]

@@ -90,7 +90,7 @@ Your answer is remembered for this API and credential source; `ghusage consent r
 Allow automatic GitHub API synchronization? [y/N]
 ```
 
-許可になるのは `y` か `yes` と答えたときだけです。Enter だけ、入力の終わり、そのほかの答えは拒否として扱います。`yes` の答えはデータディレクトリの `consent.json` に、この API ホストと認証情報の取得元の分だけ保存します。別の GitHub Enterprise のホスト、別のトークンの環境変数、`gh auth token`、別のトークンファイルを使うときは、改めて確認します。同意したあとの最初の `GET /user` でアカウントを記録し、あとでトークンが別のアカウントのものになったときは、同期の前に止まって改めて確認します。
+許可になるのは `y` か `yes` と答えたときだけです。Enter だけ、入力の終わり、そのほかの答えは拒否として扱います。`yes` の答えはデータディレクトリの `consent.json` に、この API ホストと認証情報の取得元の分だけ保存します。別の GitHub Enterprise のホスト、別のトークンの環境変数、`gh auth token`、別のトークンファイルを使うときは、改めて確認します。同意したあとの最初の `GET /user` でアカウントを記録し、あとでトークンが別のアカウントのものになったときは、同期の前に止まって改めて確認します。アカウントを記録できないとき(`consent.json` に書き込めないときなど)は、あとでアカウントが変わっても気づけるように、同期の前に止まって終了コード 7 で終了します。`ghusage tui` は画面を開く前にアカウントを確認します。
 
 確認するのは、stdin と stderr の両方がターミナルのときだけです。`ghusage tui` は画面を開く前に確認します。ターミナルがない場合に GitHub API を使えるのは、`--yes`、`GHUSAGE_ALLOW_SYNC=1`、`CI=true` のどれかがあるときだけです。これらはその実行だけを許可し、何も保存しません。それ以外の場合は何も送りません。
 
@@ -98,7 +98,7 @@ Allow automatic GitHub API synchronization? [y/N]
 - `sync` と `auth status` は終了コード 7 で終了します。
 - `doctor` は GitHub の確認を省きます。
 
-以前のバージョンのキャッシュにはまだ同意がないので、最初の実行で一度だけ確認します。`--offline` は、何が許可されていても GitHub に接続しません。`ghusage consent` で保存されている同意を確認でき、`ghusage consent revoke`(または `--all`)で取り消せます。
+以前のバージョンのキャッシュにはまだ同意がないので、最初の実行で一度だけ確認します。`--offline` は、何が許可されていても GitHub に接続しません。`ghusage consent` で保存されている同意を確認でき、`ghusage consent revoke`(または `--all`)で取り消せます。`--offline` のときは、今の認証情報を調べると `gh` を実行することがあるので、`ghusage consent` は今の認証情報を示さず、`ghusage consent revoke` には `--all` が必要です。
 
 ## レポートのコマンドでの自動同期 {#automatic-sync-in-report-commands}
 

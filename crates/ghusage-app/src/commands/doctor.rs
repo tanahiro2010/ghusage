@@ -1,6 +1,7 @@
 use crate::commands::open_cache::open;
 use crate::error::Result;
 use crate::session::{SessionConfig, session_credentials};
+use ghusage_core::sanitize::sanitize_line;
 use ghusage_core::time::Zone;
 use ghusage_github::GitHubClient;
 
@@ -117,7 +118,10 @@ pub async fn doctor(cfg: &SessionConfig, zone: Zone) -> Result<DoctorReport> {
                                     Ok(()) => {
                                         checks.push(DoctorCheck {
                                             state: DoctorState::Passed,
-                                            message: format!("authenticated as {}", viewer.login),
+                                            message: format!(
+                                                "authenticated as {}",
+                                                sanitize_line(&viewer.login)
+                                            ),
                                         });
                                         true
                                     }
@@ -125,7 +129,8 @@ pub async fn doctor(cfg: &SessionConfig, zone: Zone) -> Result<DoctorReport> {
                                         checks.push(DoctorCheck {
                                         state: DoctorState::Failed,
                                         message: format!(
-                                            "{error}; run ghusage in a terminal to confirm the account"
+                                            "{}; run ghusage in a terminal to confirm the account",
+                                            sanitize_line(&error.to_string())
                                         ),
                                     });
                                         false

@@ -217,7 +217,9 @@ them.
 current API host and credential source have one, and every stored consent
 with the account it was confirmed for. `consent revoke` withdraws the consent
 for the current API host and credential source, so the next run asks again;
-`consent revoke --all` withdraws every stored consent. See
+`consent revoke --all` withdraws every stored consent. With `--offline`,
+`consent` does not mark the current credentials and `consent revoke` needs
+`--all`, because finding the current credentials may run `gh`. See
 [Consent](../guide/syncing.md#consent-before-the-first-request).
 
 ### `cache status` / `cache clear`
@@ -304,7 +306,7 @@ continues.
 | `4` | GitHub API error (network, rate limit, server errors); also `sync` when some data could not be fetched completely. Report commands do not fail when GitHub is unreachable and an account is cached: they warn and show cached data |
 | `5` | Cache error (cannot create or open the database, corrupt or too-new database, another sync is running) |
 | `6` | Incomplete data with `--require-complete` (the report is still printed) |
-| `7` | GitHub was not contacted because there is no consent to use the GitHub API, and nothing to show is cached; also `sync` and `auth status` without consent, and a token that now belongs to another account than the one consent was given for |
+| `7` | GitHub was not contacted because there is no consent to use the GitHub API, and nothing to show is cached; also `sync` and `auth status` without consent, a token that now belongs to another account than the one consent was given for, and an account that cannot be recorded with the consent |
 
 `--help` and `--version` exit with 0.
 

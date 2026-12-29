@@ -173,7 +173,11 @@ The answer `yes` is remembered in `consent.json` in the data directory, for
 this API host and credential source only: another GitHub Enterprise host,
 another token variable, `gh auth token` or another token file asks again. The
 first `GET /user` after consent records the account; when the token later
-belongs to another account, ghusage stops before syncing and asks again.
+belongs to another account, ghusage stops before syncing and asks again. If
+the account cannot be recorded (for example, `consent.json` is not
+writable), ghusage stops before syncing and exits with code 7, so that a
+later account change is not missed. `ghusage tui` checks the account before
+the screen opens.
 
 The question is asked only when stdin and stderr are both terminals, and
 `ghusage tui` asks before it opens. Without a terminal, the run may use the
@@ -188,7 +192,9 @@ allow that run without remembering anything. Otherwise nothing is sent:
 Caches from earlier versions have no consent yet, so the first run asks once.
 `--offline` never contacts GitHub, whatever is allowed. `ghusage consent`
 shows the stored consents, and `ghusage consent revoke` (or `--all`) withdraws
-them.
+them. With `--offline`, `ghusage consent` does not mark the current
+credentials and `ghusage consent revoke` needs `--all`, because finding the
+current credentials may run `gh`.
 
 ## Automatic sync in report commands
 

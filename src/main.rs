@@ -924,28 +924,39 @@ async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {
     // Asked before the terminal switches to the TUI.
     let access = authorize(g, &mut cfg)?;
     let mut online = access == Access::Granted;
+    let mut withheld =
+        (access == Access::Denied(NoNetworkReason::NoConsent)).then_some(Withheld::NoConsent);
     // The TUI reads from the cache and syncs in the background.
     cfg.offline = true;
-    let s = match Session::open(cfg.clone()).await {
-        Ok(s) => s,
-        Err(_) if online => {
-            // First run: resolve the subject online once.
-            let mut online_cfg = cfg.clone();
-            online_cfg.offline = false;
-            let opened = open_session(&mut online_cfg).await?;
-            cfg.client.allow_requests = online_cfg.client.allow_requests;
-            cfg.consent = online_cfg.consent;
-            opened.map_err(|w| AppError::NoConsent(w.message(" and nothing is cached")))?
+    let cached = Session::open(cfg.clone()).await.map(drop);
+    // Online once on a first run to resolve the subject, and with a stored
+    // consent to check its account before the screen opens, because the
+    // background sync cannot ask again.
+    if online && (cached.is_err() || cfg.consent.is_some()) {
+        let mut online_cfg = cfg.clone();
+        online_cfg.offline = false;
+        let opened = open_session(&mut online_cfg).await;
+        cfg.client.allow_requests = online_cfg.client.allow_requests;
+        cfg.consent = online_cfg.consent;
+        match opened {
+            Ok(Ok(_)) => {}
+            Ok(Err(w)) => withheld = Some(w),
+            Err(e) if cached.is_ok() => {
+                eprintln!("warning: {}; showing cached data", clean(&e));
+                online = false;
+            }
+            Err(e) => return Err(e),
         }
-        Err(AppError::Other(_)) if access == Access::Denied(NoNetworkReason::NoConsent) => {
-            return Err(AppError::NoConsent(gate::not_contacted(
-                " and nothing is cached",
-            )));
+    }
+    match (cached, &withheld) {
+        (Ok(()), Some(w)) => eprintln!("note: {}", w.message("; showing cached data")),
+        (Ok(()), None) => {}
+        (Err(AppError::Other(_)), Some(w)) => {
+            return Err(AppError::NoConsent(w.message(" and nothing is cached")));
         }
-        Err(e) => return Err(e),
-    };
-    if access == Access::Denied(NoNetworkReason::NoConsent) {
-        eprintln!("note: {}", gate::not_contacted("; showing cached data"));
+        // The online session resolved the subject.
+        (Err(_), None) if online => {}
+        (Err(e), _) => return Err(e),
     }
     online &= cfg.client.allow_requests;
     let opts = ghusage_tui::TuiOptions {
@@ -957,7 +968,6 @@ async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {
         concurrency: g.jobs as usize,
         commit_basis: commit_basis(g),
     };
-    drop(s);
     match ghusage_tui::run(opts) {
         Ok(()) => Ok(exit::SUCCESS),
         // Cache and session errors keep their own message and exit code.
@@ -1146,6 +1156,14 @@ fn consent_cmd(g: &GlobalArgs, command: Option<ConsentCommand>) -> Result<i32> {
             print_stdout(&format!("Revoked {n} stored consent(s).\n"))?;
         }
         Some(ConsentCommand::Revoke { all: false }) => {
+            // Finding the current credentials may run `gh auth token`.
+            if g.offline {
+                return Err(AppError::InvalidArgs(
+                    "consent revoke needs --all with --offline, because finding the current \
+                    credentials may run gh"
+                        .into(),
+                ));
+            }
             let key = gate::current_key(&cfg)?;
             let message = if store.revoke(&key)? {
                 "Consent revoked"
@@ -1159,7 +1177,11 @@ fn consent_cmd(g: &GlobalArgs, command: Option<ConsentCommand>) -> Result<i32> {
             ))?;
         }
         None => {
-            let current = gate::current_key(&cfg).ok();
+            let current = if g.offline {
+                None
+            } else {
+                gate::current_key(&cfg).ok()
+            };
             if g.format == Format::Json {
                 let v = serde_json::json!({
                     "path": store.path(),
