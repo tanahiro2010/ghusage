@@ -1223,6 +1223,7 @@ dependencies = [
  "proptest",
  "serde",
  "thiserror 2.0.24",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

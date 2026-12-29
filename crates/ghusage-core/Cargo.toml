@@ -17,6 +17,7 @@ jiff = { version = "1.0.2", features = ["serde"] }
 iana-time-zone = "0.1.65"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
+unicode-segmentation = "1.13.3"
 unicode-width = "0.2.3"
 
 [dev-dependencies]
