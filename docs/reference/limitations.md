@@ -219,7 +219,8 @@ the API does not keep cannot be recovered later:
   doubling (480 seconds, ...) while no request succeeds, also after a
   request gave up; requests that were already sent when the limit was hit
   count as hit once, not again.
-  `Retry-After` is honored when given in seconds.
+  `Retry-After` is honored when given in seconds, also when the response
+  reports nothing left of the primary limit.
 - A request gives up after three rate limits in a row, and also when the
   wait would be longer than 15 minutes. The work it belonged to is marked
   `partial` with a rate-limit error, as above.

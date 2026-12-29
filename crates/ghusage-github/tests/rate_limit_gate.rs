@@ -262,6 +262,19 @@ async fn a_retry_after_holds_the_requests_of_every_resource() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_retry_after_with_nothing_left_holds_the_requests_of_every_resource() {
+    // Retry-After decides, not the reset an hour away.
+    let reset = jiff::Timestamp::now().as_second() + 3600;
+    let limited = ResponseTemplate::new(403)
+        .insert_header("x-ratelimit-limit", "5000")
+        .insert_header("x-ratelimit-remaining", "0")
+        .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+        .insert_header("retry-after", "1")
+        .set_body_json(json!({ "message": "API rate limit exceeded for user ID 1." }));
+    held_during_the_wait(false, limited, Duration::from_millis(950), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_exhausted_graphql_limit_holds_the_other_graphql_requests_until_the_reset() {
     // The wait lasts until one second after the reset, at least a second.
     held_during_the_wait(

@@ -299,10 +299,11 @@ impl Quota {
         }
     }
 
-    /// Whether a request sent at `now`, with `pending` others in flight,
-    /// could spend the reserve. A quota that already reset holds nothing.
-    fn reached(&self, now: Instant, pending: u64) -> bool {
-        now < self.reset && self.remaining.saturating_sub(pending) <= self.reserve()
+    /// Whether a request of `cost` sent at `now`, with `pending` more in
+    /// flight, could spend the reserve. A quota that already reset holds
+    /// nothing.
+    fn reached(&self, now: Instant, pending: u64, cost: u64) -> bool {
+        now < self.reset && self.remaining.saturating_sub(pending) < self.reserve() + cost
     }
 
     /// When the requests held for the reserve may go again: a second after
@@ -341,11 +342,31 @@ struct GateState {
     quota: Option<Quota>,
     /// Requests sent and not answered yet.
     pending: u64,
+    /// The highest cost of one GraphQL query seen this run. A query's cost
+    /// is known only once it is answered, so the queries in flight are
+    /// assumed to cost this much each.
+    max_cost: u64,
     /// What this run used of the resource: requests sent, or GraphQL
     /// points once a query reports its cost.
     used: u64,
     /// The most this run may use (`--api-budget`).
     budget: Option<u64>,
+}
+
+impl GateState {
+    /// What the next request is assumed to cost: one, or for GraphQL the
+    /// highest cost of a query seen so far.
+    fn cost(&self) -> u64 {
+        self.max_cost.max(1)
+    }
+
+    /// Whether the next request could spend the quota's reserve, with
+    /// `pending` requests in flight, each assumed to cost as much.
+    fn reached(&self, now: Instant, pending: u64) -> bool {
+        let cost = self.cost();
+        self.quota
+            .is_some_and(|q| q.reached(now, pending.saturating_mul(cost), cost))
+    }
 }
 
 /// A request in flight, counted by its gate until it is answered.
@@ -387,10 +408,11 @@ impl RateLimitGate {
         if s.quota.is_some_and(|old| !quota.newer_than(&old)) {
             return;
         }
-        let was_reached = s.quota.is_some_and(|q| q.reached(now, 0));
+        let was_reached = s.reached(now, 0);
         s.quota = Some(quota);
+        let reached = s.reached(now, 0);
         drop(s);
-        if quota.reached(now, 0) && !was_reached {
+        if reached && !was_reached {
             tracing::debug!(
                 resource = self.resource.name(),
                 remaining = quota.remaining,
@@ -401,11 +423,13 @@ impl RateLimitGate {
         }
     }
 
-    /// Adds `points` to what this run used, beyond the one counted when
-    /// the request was sent.
-    fn charge(&self, points: u64) {
+    /// Records that a GraphQL query cost `cost` points: what the run used,
+    /// beyond the one counted when it was sent, and what the queries in
+    /// flight are assumed to cost.
+    fn charge(&self, cost: u64) {
         let mut s = self.state();
-        s.used = s.used.saturating_add(points);
+        s.used = s.used.saturating_add(cost.saturating_sub(1));
+        s.max_cost = s.max_cost.max(cost);
     }
 
     /// Takes back what a request was counted for when it was sent: it did
@@ -471,7 +495,7 @@ impl RateLimitGate {
             return Some(ApiError::BudgetSpent { resource, budget });
         }
         s.quota
-            .filter(|q| q.reached(now, 0) && q.resumes() > now + MAX_RESERVE_WAIT)
+            .filter(|q| s.reached(now, 0) && q.resumes() > now + MAX_RESERVE_WAIT)
             .map(|q| ApiError::QuotaReserve {
                 resource,
                 reserve: q.reserve(),
@@ -492,7 +516,7 @@ impl RateLimitGate {
             .then(|| [s.paused_until, s.last_sent.map(|t| t + spacing)])
             .into_iter()
             .flatten();
-        let reserve = s.quota.filter(|q| q.reached(now, 0)).map(|q| q.resumes());
+        let reserve = s.quota.filter(|_| s.reached(now, 0)).map(|q| q.resumes());
         let until = recovery
             .chain([reserve])
             .flatten()
@@ -501,9 +525,7 @@ impl RateLimitGate {
         if let Some(t) = until {
             return Some(Wait::Until(t));
         }
-        s.quota
-            .is_some_and(|q| q.reached(now, s.pending))
-            .then_some(Wait::Answer)
+        s.reached(now, s.pending).then_some(Wait::Answer)
     }
 
     /// Waits until a request may be sent. Takes no turn: another request
@@ -814,8 +836,7 @@ impl Transport {
         }
         if let Some(cost) = graphql_cost(&value) {
             self.with_stats(|s| s.graphql_points += cost);
-            // The query was counted as one point when it was sent.
-            self.gate(Resource::Graphql).charge(cost.saturating_sub(1));
+            self.gate(Resource::Graphql).charge(cost);
         }
         serde_json::from_value::<GraphqlResponse>(value)
             .map_err(|e| ApiError::InvalidResponse(format!("GraphQL response: {e}")))
@@ -1075,7 +1096,8 @@ impl Transport {
         let mut paced = false;
         let mut waited = false;
         loop {
-            waited |= gate.ready(spacing, &mut paced).await?;
+            // Boxed to keep the futures of every request small.
+            waited |= Box::pin(gate.ready(spacing, &mut paced)).await?;
             let search_permit = if search {
                 Some(self.search.acquire().await.map_err(shutting_down)?)
             } else {
@@ -1257,9 +1279,9 @@ impl Transport {
             403 | 429 => {
                 let message = body_message(&body);
                 let detail = RateLimitDetail::for_log(&headers, || message.clone());
-                if header_str(&headers, "x-ratelimit-remaining") == Some("0") {
-                    return self.primary_limit(&headers, attempt, resource, detail);
-                }
+                // GitHub's Retry-After comes first, even with nothing left
+                // of the primary limit, and like secondary limits it holds
+                // every resource.
                 if let Some(secs) =
                     header_str(&headers, "retry-after").and_then(|v| v.trim().parse::<u64>().ok())
                 {
@@ -1287,6 +1309,9 @@ impl Transport {
                             detail,
                         }),
                     };
+                }
+                if header_str(&headers, "x-ratelimit-remaining") == Some("0") {
+                    return self.primary_limit(&headers, attempt, resource, detail);
                 }
                 let secondary = message.as_deref().is_some_and(|m| {
                     let m = m.to_ascii_lowercase();
@@ -1752,11 +1777,14 @@ mod tests {
         let now = Instant::now();
         let until = Duration::from_secs(500);
         let q = quota(now, until, 508, 5000);
-        assert!(!q.reached(now, 7));
-        assert!(q.reached(now, 8));
-        assert!(quota(now, until, 500, 5000).reached(now, 0));
+        assert!(!q.reached(now, 7, 1));
+        assert!(q.reached(now, 8, 1));
+        assert!(quota(now, until, 500, 5000).reached(now, 0, 1));
         // After the reset the quota no longer holds anything.
-        assert!(!quota(now, until, 500, 5000).reached(now + until, 0));
+        assert!(!quota(now, until, 500, 5000).reached(now + until, 0, 1));
+        // A request of a higher cost spends the reserve sooner.
+        assert!(!q.reached(now, 0, 8));
+        assert!(q.reached(now, 0, 9));
     }
 
     /// A gate whose quota reports `remaining` of 5000 left until
@@ -1829,9 +1857,22 @@ mod tests {
     fn graphql_points_count_against_the_budget() {
         let g = RateLimitGate::new(Resource::Graphql, Some(10));
         assert!(turn(&g).unwrap());
-        g.charge(8);
+        g.charge(9);
         assert!(turn(&g).unwrap());
         assert!(matches!(turn(&g), Err(ApiError::BudgetSpent { .. })));
+    }
+
+    #[test]
+    fn graphql_queries_in_flight_count_at_the_highest_cost_seen() {
+        let g = RateLimitGate::new(Resource::Graphql, None);
+        // 100 points above the reserve of 500.
+        g.observe(&quota_headers(600, 600));
+        g.charge(30);
+        assert!(turn(&g).unwrap());
+        assert!(turn(&g).unwrap());
+        assert!(turn(&g).unwrap());
+        // A fourth query of 30 points could spend the reserve.
+        assert!(!turn(&g).unwrap());
     }
 
     #[test]
