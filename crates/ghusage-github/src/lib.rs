@@ -16,6 +16,7 @@ mod queries;
 mod repos;
 mod repository;
 mod search;
+mod search_queue;
 mod url;
 
 use std::time::Duration;

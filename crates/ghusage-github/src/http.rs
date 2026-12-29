@@ -21,6 +21,7 @@ use tokio::sync::{AcquireError, Notify, Semaphore, SemaphorePermit};
 
 use crate::activity::{self, Activity};
 use crate::conditional::{self, ResponseStore, Validators};
+use crate::search_queue::{SearchPermit, SearchQueue, SearchRank, SearchTurn};
 use crate::{ApiError, ApiStats, ClientConfig, Credentials, RateLimitSnapshot, Secret};
 
 /// Longest backoff between attempts.
@@ -581,10 +582,13 @@ fn shutting_down(_: AcquireError) -> ApiError {
     ApiError::Network("client is shutting down".into())
 }
 
-/// The slots a request holds while it is sent: a request slot and, for a
+/// The slot a request holds while it is sent: a request slot or, for a
 /// search, the search slot.
 #[expect(dead_code, reason = "the slots are held until the request is done")]
-struct Permits<'a>(SemaphorePermit<'a>, Option<SemaphorePermit<'a>>);
+enum Permits<'a> {
+    Request(SemaphorePermit<'a>),
+    Search(SearchPermit<'a>),
+}
 
 /// What clients sent and what each rate limit had left, as the responses
 /// reported it. Clients given the same one (see [`ClientConfig::usage`])
@@ -636,8 +640,9 @@ pub(crate) struct Transport {
     pub config: ClientConfig,
     semaphore: Semaphore,
     /// Lets one search at a time be in flight: GitHub answers searches
-    /// sent together with secondary rate limits.
-    search: Semaphore,
+    /// sent together with secondary rate limits. A search takes no request
+    /// slot, so other requests never hold it up.
+    search: SearchQueue,
     pub activity: Arc<Activity>,
     usage: Arc<ApiUsage>,
     api_base: Url,
@@ -677,8 +682,8 @@ impl Transport {
             http,
             token: credentials.map(|c| c.token),
             semaphore: Semaphore::new(config.concurrency),
-            search: Semaphore::new(1),
-            activity: Arc::new(Activity::new(config.concurrency)),
+            search: SearchQueue::default(),
+            activity: Arc::new(Activity::new(config.concurrency + 1)),
             usage: config.usage.clone().unwrap_or_default(),
             config,
             api_base,
@@ -755,7 +760,7 @@ impl Transport {
             self.responses.validators(url)
         };
         let resp = self
-            .send(Method::GET, url, None, None, validators.as_ref())
+            .send(Method::GET, url, None, None, validators.as_ref(), None)
             .await?;
         if resp.not_modified
             && let Some(v) = validators
@@ -770,6 +775,24 @@ impl Transport {
             self.responses
                 .answered(url, &resp.headers, &resp.body, &value);
         }
+        Ok((value, resp.headers))
+    }
+
+    /// The turn of a search of `rank` that starts now.
+    pub(crate) fn search_turn(&self, rank: SearchRank) -> SearchTurn {
+        self.search.turn(rank)
+    }
+
+    /// `GET` of a search page, sent in `turn` among the waiting searches.
+    pub(crate) async fn get_search(
+        &self,
+        url: &Url,
+        turn: SearchTurn,
+    ) -> Result<(Value, HeaderMap), ApiError> {
+        let resp = self
+            .send(Method::GET, url, None, None, None, Some(turn))
+            .await?;
+        let value = parse_json(&resp.body, url)?;
         Ok((value, resp.headers))
     }
 
@@ -888,7 +911,7 @@ impl Transport {
         let url = self.graphql_url.clone();
         let operation = Some(graphql_operation(query).unwrap_or("anonymous"));
         let resp = self
-            .send(Method::POST, &url, Some(&body), operation, None)
+            .send(Method::POST, &url, Some(&body), operation, None, None)
             .await?;
         let value = parse_json(&resp.body, &url)?;
         if !value.is_object() {
@@ -945,6 +968,8 @@ impl Transport {
     ///
     /// With `validators`, the request is conditional and a `304 Not
     /// Modified` answer is returned (with an empty body) instead of failing.
+    /// A search is sent in `turn` among the waiting searches; one sent
+    /// without a turn goes after the others.
     async fn send(
         &self,
         method: Method,
@@ -952,6 +977,7 @@ impl Transport {
         body: Option<&[u8]>,
         operation: Option<&str>,
         validators: Option<&Validators>,
+        turn: Option<SearchTurn>,
     ) -> Result<RawResponse, ApiError> {
         if !self.config.allow_requests {
             return Err(ApiError::NotAllowed);
@@ -960,7 +986,8 @@ impl Transport {
         let max_attempts = self.config.max_attempts.max(1);
         let mut resource = self.resource(url, graphql);
         // Fixed by the URL: a retry may wait at another resource's gate.
-        let search = resource == Resource::Search;
+        let search = (resource == Resource::Search)
+            .then(|| turn.unwrap_or_else(|| self.search.turn(SearchRank::Commits)));
         let spacing = self.config.backoff_base.saturating_mul(2);
         let mut attempt: u32 = 0;
         let mut limited_in_a_row: u32 = 0;
@@ -1152,12 +1179,12 @@ impl Transport {
     /// wave the request is sent in. Fails without sending when the gate is
     /// stopped.
     ///
-    /// A `search` also takes the search slot, before the request slot, so
-    /// that searches waiting for their turn hold no request slot.
+    /// A `search` takes the search slot in its turn instead of a request
+    /// slot, so that it is not held up by other requests.
     async fn slot(
         &self,
         resource: Resource,
-        search: bool,
+        search: Option<SearchTurn>,
         spacing: Duration,
     ) -> Result<(Permits<'_>, Duration, u64, Sent<'_>), ApiError> {
         let gate = self.gate(resource);
@@ -1167,12 +1194,10 @@ impl Transport {
         loop {
             // Boxed to keep the futures of every request small.
             waited |= Box::pin(gate.ready(spacing, &mut paced)).await?;
-            let search_permit = if search {
-                Some(self.search.acquire().await.map_err(shutting_down)?)
-            } else {
-                None
+            let permits = match search {
+                Some(turn) => Permits::Search(Box::pin(self.search.acquire(turn)).await),
+                None => Permits::Request(self.semaphore.acquire().await.map_err(shutting_down)?),
             };
-            let permit = self.semaphore.acquire().await.map_err(shutting_down)?;
             let turn = gate.take_turn(spacing, &mut paced)?;
             if let Some((wave, sent)) = turn {
                 let held = if paced || waited {
@@ -1180,11 +1205,11 @@ impl Transport {
                 } else {
                     Duration::ZERO
                 };
-                return Ok((Permits(permit, search_permit), held, wave, sent));
+                return Ok((permits, held, wave, sent));
             }
             // Another request took the turn while this one waited for the
-            // slot; give the slots back and wait for the next turn.
-            drop((permit, search_permit));
+            // slot; give the slot back and wait for the next turn.
+            drop(permits);
         }
     }
 
@@ -1982,7 +2007,7 @@ mod tests {
         };
         let t = Transport::new(None, config).unwrap();
         let url = t.graphql_url.clone();
-        t.send(Method::POST, &url, Some(b"{}"), Some("q"), None)
+        t.send(Method::POST, &url, Some(b"{}"), Some("q"), None, None)
             .await
             .unwrap();
         // Before the caller reads the response, a new query is held back.

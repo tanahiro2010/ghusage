@@ -80,45 +80,43 @@ async fn search_prs(
         (sh.progress)(SyncProgress::Searching(DataKind::PullRequests));
         let mut statuses = Vec::new();
         let mut reasons = Vec::new();
-        // Merged pull requests in owned repositories are searched at the
-        // same time; which of them are new is only known once the other
-        // searches are done.
-        let owned_search = search_merged_in_owned_repos(sh, *range);
-        let involvement = async {
-            for q in [
-                format!("involves:{}", subject.login),
-                format!("reviewed-by:{}", subject.login),
-            ] {
-                (sh.progress)(SyncProgress::Detail(format!(
-                    "searching pull requests: {q} updated since {}",
-                    range.start.strftime("%Y-%m-%d")
-                )));
-                let found = client
-                    .search_issues(
-                        &q,
-                        IssueKind::PullRequest,
-                        range.start,
-                        opts.public_only,
-                    )
-                    .await?;
-                statuses.push(found.status);
-                reasons.extend(found.reason);
-                let mut keys = Vec::new();
-                for r in found.items {
-                    if !unchanged(&r) && seen.insert(r.node_id.clone()) {
-                        keys.push(key(&r));
-                    }
-                    refs.insert(r.node_id.clone(), r);
+        let search = |q: String| async move {
+            (sh.progress)(SyncProgress::Detail(format!(
+                "searching pull requests: {q} updated since {}",
+                range.start.strftime("%Y-%m-%d")
+            )));
+            client
+                .search_issues(&q, IssueKind::PullRequest, range.start, opts.public_only)
+                .await
+        };
+        let mut take = |found: Fetched<Vec<IssueRef>>| {
+            statuses.push(found.status);
+            reasons.extend(found.reason);
+            let mut keys = Vec::new();
+            for r in found.items {
+                if !unchanged(&r) && seen.insert(r.node_id.clone()) {
+                    keys.push(key(&r));
                 }
-                // Kept up to date, so that it is right even if a later search
-                // fails.
-                sh.report.borrow_mut().pull_requests_found = refs.len() as u64;
-                send(keys);
+                refs.insert(r.node_id.clone(), r);
             }
+            // Kept up to date, so that it is right even if a later search
+            // fails.
+            sh.report.borrow_mut().pull_requests_found = refs.len() as u64;
+            send(keys);
+        };
+        // The searches start together, in the order the client sends them
+        // when they wait for their turn. Merged pull requests in owned
+        // repositories are searched too; which of them are new is only
+        // known once the other searches are done.
+        let involves = async {
+            take(search(format!("involves:{}", subject.login)).await?);
             Ok::<_, AppError>(())
         };
-        let (involvement, owned) = futures::join!(involvement, owned_search);
-        involvement?;
+        let reviewed = search(format!("reviewed-by:{}", subject.login));
+        let owned_search = search_merged_in_owned_repos(sh, *range);
+        let (involves, reviewed, owned) = futures::join!(involves, reviewed, owned_search);
+        involves?;
+        take(reviewed?);
         let merged = merged_by_subject(sh, owned?, &refs, &unchanged).await?;
         statuses.push(merged.status);
         reasons.extend(merged.reason);

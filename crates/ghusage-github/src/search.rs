@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::http::{Transport, into_array, page_of, parse_time, with_page};
 use crate::pull_request::RestUser;
 use crate::repos::RestRepo;
+use crate::search_queue::{SearchRank, SearchTurn};
 use crate::{ApiError, CommitRecord, Fetched, IssueKind, IssueRef};
 
 /// GitHub returns at most this many results per search query.
@@ -107,14 +108,18 @@ const INCOMPLETE_RETRIES: u32 = 2;
 /// the search timed out on its side, which happens more often while several
 /// pages are requested at once; such a page is fetched again after a short
 /// wait, and only a page that stays incomplete is reported as such.
-async fn get_page(t: &Transport, url: &reqwest::Url) -> Result<(Value, HeaderMap), ApiError> {
-    let mut page = t.get_json(url).await?;
+async fn get_page(
+    t: &Transport,
+    url: &reqwest::Url,
+    turn: SearchTurn,
+) -> Result<(Value, HeaderMap), ApiError> {
+    let mut page = t.get_search(url, turn).await?;
     for attempt in 1..=INCOMPLETE_RETRIES {
         if page.0.get("incomplete_results").and_then(Value::as_bool) != Some(true) {
             break;
         }
         tokio::time::sleep(t.backoff(attempt)).await;
-        page = t.get_json(url).await?;
+        page = t.get_search(url, turn).await?;
     }
     Ok(page)
 }
@@ -162,8 +167,11 @@ fn continuation(keys: &[i64], range: Range) -> Continuation {
 ///
 /// Each result is passed to `read` as its page arrives, so the JSON of the
 /// results is not kept until the whole period is searched.
+///
+/// Every page is sent in one turn of `rank` (see [`SearchTurn`]).
 async fn search<T>(
     t: &Transport,
+    rank: SearchRank,
     endpoint: &str,
     sort: &str,
     sort_key: Option<fn(&Value) -> Option<i64>>,
@@ -175,6 +183,7 @@ async fn search<T>(
         items: Vec::new(),
         reasons: Vec::new(),
     };
+    let turn = t.search_turn(rank);
     let mut stack = vec![range];
     while let Some(range) = stack.pop() {
         let q = build_query(&range.qualifier());
@@ -187,7 +196,7 @@ async fn search<T>(
                 ("per_page", "100"),
             ],
         );
-        let (value, headers) = get_page(t, &first).await?;
+        let (value, headers) = get_page(t, &first, turn).await?;
         let total = value
             .get("total_count")
             .and_then(Value::as_u64)
@@ -241,7 +250,7 @@ async fn search<T>(
         {
             let urls: Vec<_> = (2..=pages).map(|n| with_page(&next, n)).collect();
             let fetched =
-                futures::future::try_join_all(urls.iter().map(|u| get_page(t, u))).await?;
+                futures::future::try_join_all(urls.iter().map(|u| get_page(t, u, turn))).await?;
             for (url, (value, headers)) in urls.iter().zip(fetched) {
                 seen_urls.insert(url.to_string());
                 take(value)?;
@@ -264,7 +273,7 @@ async fn search<T>(
                     "search pagination did not terminate".into(),
                 ));
             }
-            let (value, headers) = get_page(t, &next).await?;
+            let (value, headers) = get_page(t, &next, turn).await?;
             take(value)?;
             last_headers = headers;
         }
@@ -357,6 +366,7 @@ pub(crate) async fn commits(
     let visibility = if public_only { " is:public" } else { "" };
     let outcome = search(
         t,
+        SearchRank::Commits,
         "commits",
         "committer-date",
         Some(committer_second),
@@ -492,8 +502,13 @@ pub(crate) async fn issues(
     };
     let visibility = if public_only { " is:public" } else { "" };
     let qualifiers = qualifiers.trim();
+    let rank = match kind {
+        IssueKind::PullRequest => SearchRank::PullRequests,
+        IssueKind::Issue => SearchRank::Issues,
+    };
     let outcome = search(
         t,
+        rank,
         "issues",
         "created",
         None,

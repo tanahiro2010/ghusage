@@ -188,7 +188,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `--token-file <PATH>` | GitHub のトークンをこのファイルから読みます(ほかのユーザーが読めない権限にしておく必要があります) |
 | `--data-dir <PATH>` | キャッシュのデータベースを置くディレクトリ(既定: OS のユーザーデータディレクトリ、または `GHUSAGE_DATA_DIR`) |
 | `--no-diff-stats` | アカウントの最初の同期と CI で、行数を既定で取得しないようにします(レポートが自動で行う同期も含む)。`sync` に `--diff-stats` を付けた場合は取得します |
-| `-j`、`--jobs <N>` | GitHub への同時リクエスト数の上限。1〜16(既定は 8、または `GHUSAGE_JOBS`)。大きくすると短い期間の初回同期が速くなりますが、メモリを多く使い、GitHub の二次レート制限に当たりやすくなります。以前の名前の `--concurrency` も使えます |
+| `-j`、`--jobs <N>` | GitHub への同時リクエスト数の上限。1〜16(既定は 8、または `GHUSAGE_JOBS`)。これとは別に、検索のリクエストを 1 件まで同時に送ります。大きくすると短い期間の初回同期が速くなりますが、メモリを多く使い、GitHub の二次レート制限に当たりやすくなります。以前の名前の `--concurrency` も使えます |
 | `--api-budget <LIMITS>` | 1 回の実行が各レート制限を使える量の上限。`core=N,search=N,graphql=N` の形で、どれか一部だけでも指定できます。`core` と `search` はリクエスト数、`graphql` はポイントです。上限に達すると、そのレート制限のリクエストを止め、それで取得するはずだったデータを `partial` にします。[ネットワークの動作](../guide/syncing.md#network-behavior)も参照してください |
 | `--max-age <AGE>` | キャッシュの同期からこの時間が経っていなければ、レポートは同期をせず、その同期の時点のデータを表示します。`30s`、`5m`、`1h`、または常に最新を取得する `0`(既定は `5m`、または `GHUSAGE_MAX_AGE`) |
 | `-h`, `--help` | ヘルプを表示します |
