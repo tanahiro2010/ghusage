@@ -2,7 +2,8 @@ name: Release build
 
 # Builds the release binaries for every supported platform from one commit,
 # assembles the npm packages and installs them on each platform. tagpr.yml
-# runs it for a new tag; release.yml runs it before publishing to npm.
+# runs it for a new tag; release.yml publishes those packages, and runs it
+# again only when they are no longer available.
 #
 # A tag must point to a commit on `dev` and match the version in Cargo.toml.
 

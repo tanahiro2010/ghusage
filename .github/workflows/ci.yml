@@ -171,7 +171,7 @@ jobs:
 
   # The release build of every platform is checked on the release pull
   # request. Other pull requests and pushes to `dev` run the tests only; the
-  # release workflow builds every target again from the tag.
+  # tagpr workflow builds every target from the tag.
   build:
     name: release build (${{ matrix.os }})
     needs: inputs
