@@ -54,10 +54,18 @@ impl Zone {
         self.0.iana_name().unwrap_or("UTC")
     }
 
-    /// Converts an instant to its calendar date in this zone.
+    /// Returns the date whose day, from [`Zone::start_of_day`] up to the next
+    /// day's start, contains the instant.
+    ///
+    /// This is the wall-clock date except in a fold across midnight, where the
+    /// repeated end of the previous day lies after the next day has begun.
     #[must_use]
     pub fn local_date(&self, t: Timestamp) -> Date {
-        t.to_zoned_datetime(self.0.clone()).date()
+        let date = t.to_zoned_datetime(self.0.clone()).date();
+        match date.tomorrow() {
+            Ok(next) if self.start_of_day(next) <= t => next,
+            _ => date,
+        }
     }
 
     /// Jiff's compatible disambiguation advances through a midnight gap and

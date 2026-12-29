@@ -15,7 +15,7 @@ use ghusage_core::model::{
     ActivityEvent, Actor, CheckOutcome, EventId, EventType, Issue, PrState, PullRequest,
     ReviewState, ReviewThread, Source, Visibility,
 };
-use ghusage_core::time::{Granularity, Period, Zone};
+use ghusage_core::time::{Granularity, Period, Zone, bucket_key};
 use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence};
@@ -35,20 +35,55 @@ fn config() -> Config {
 // Fixed world: repositories, actors, pull requests
 // ---------------------------------------------------------------------------
 
-const ZONES: [&str; 5] = [
+const ZONES: [&str; 9] = [
     "Asia/Tokyo",
     "UTC",
     "America/New_York",
     "Europe/London",
     "Australia/Lord_Howe",
+    "America/St_Johns",
+    "America/Goose_Bay",
+    "America/Moncton",
+    "Antarctica/Casey",
 ];
 const REPOS: [&str; 3] = ["R0", "R1", "R2"];
 /// Roughly two years of seconds starting at `base()`.
 const SPAN: i64 = 2 * 365 * 86_400;
 const SHAS: usize = 12;
 
+/// UTC midnights a day before a fold across midnight, where the clock went
+/// back from just after midnight to the previous evening: St. John's,
+/// Goose Bay, Moncton and Casey.
+const FOLD_WINDOW_STARTS: [&str; 4] = [
+    "2010-11-06T00:00:00Z",
+    "2009-10-31T00:00:00Z",
+    "2006-10-28T00:00:00Z",
+    "2010-03-03T00:00:00Z",
+];
+const FOLD_WINDOW: i64 = 3 * 86_400;
+/// Generated seconds below `SPAN` fall in the main span, the rest in a fold window.
+const ALL_SECS: i64 = SPAN + 4 * FOLD_WINDOW;
+
 fn base() -> Timestamp {
     utc("2025-01-01T00:00:00Z")
+}
+
+fn secs() -> impl Strategy<Value = i64> {
+    prop_oneof![3 => 0..SPAN, 1 => SPAN..ALL_SECS]
+}
+
+/// The start of the span holding `secs`, the offset into it and its length.
+fn era(secs: i64) -> (Timestamp, i64, i64) {
+    if secs < SPAN {
+        (base(), secs, SPAN)
+    } else {
+        let i = usize::try_from((secs - SPAN) / FOLD_WINDOW).unwrap();
+        (
+            utc(FOLD_WINDOW_STARTS[i]),
+            (secs - SPAN) % FOLD_WINDOW,
+            FOLD_WINDOW,
+        )
+    }
 }
 
 fn actors() -> Vec<Actor> {
@@ -138,7 +173,7 @@ fn raw_event() -> impl Strategy<Value = RawEvent> {
         0..6usize,
         0..PRS.len(),
         0..REPOS.len(),
-        0..SPAN,
+        secs(),
         0..4u8,
         0..SHAS,
         any::<u16>(),
@@ -160,6 +195,7 @@ fn raw_event() -> impl Strategy<Value = RawEvent> {
 }
 
 fn timestamp(secs: i64, snap: u8) -> Timestamp {
+    let (origin, secs, _) = era(secs);
     // Bias some instants onto hour/day boundaries, where off-by-one errors live.
     let s = match snap {
         0 => secs - secs % 86_400,
@@ -167,7 +203,7 @@ fn timestamp(secs: i64, snap: u8) -> Timestamp {
         2 => secs - secs % 1_800,
         _ => secs,
     };
-    base() + SignedDuration::from_secs(s)
+    origin + SignedDuration::from_secs(s)
 }
 
 fn build_event(i: usize, r: &RawEvent) -> ActivityEvent {
@@ -295,15 +331,16 @@ fn world() -> impl Strategy<Value = World> {
 }
 
 fn opts_strategy() -> impl Strategy<Value = Options> {
-    (0..SPAN, 1..SPAN, 0..ZONES.len(), any::<bool>(), 0..4u8).prop_map(
+    (secs(), 1..SPAN, 0..ZONES.len(), any::<bool>(), 0..4u8).prop_map(
         |(start, len, z, author_basis, snap)| {
             let start_t = timestamp(start, snap);
-            let end_t = (start_t + SignedDuration::from_secs(len))
-                .min(base() + SignedDuration::from_secs(SPAN));
+            let (origin, _, era_len) = era(start);
+            let era_end = origin + SignedDuration::from_secs(era_len);
+            let end_t = (start_t + SignedDuration::from_secs(len)).min(era_end);
             let (s, e) = if start_t < end_t {
                 (start_t, end_t)
             } else {
-                (base(), base() + SignedDuration::from_secs(SPAN))
+                (origin, era_end)
             };
             Options {
                 period: Period::new(s, e).unwrap(),
@@ -603,6 +640,20 @@ proptest! {
         }
     }
 
+    /// Every instant lies inside the day bucket it is counted in, in every zone.
+    #[test]
+    fn every_instant_lies_inside_its_day(instants in prop::collection::vec((secs(), 0..4u8), 1..64)) {
+        for name in ZONES {
+            let zone = Zone::parse(name).unwrap();
+            for &(s, snap) in &instants {
+                let t = timestamp(s, snap);
+                let day = bucket_key(t, &zone, Granularity::Day);
+                prop_assert!(zone.start_of_day(day) <= t, "{} in {}", t, name);
+                prop_assert!(t < zone.start_of_day(Granularity::Day.next(day)), "{} in {}", t, name);
+            }
+        }
+    }
+
     /// Counts derived directly from the definitions: reviews and comments land
     /// in their own fields, commits count distinct (repository, sha).
     #[test]
@@ -780,13 +831,13 @@ proptest! {
     /// never counted as merged in the creation period.
     #[test]
     fn later_merge_is_not_counted_at_creation(
-        created in 0..(SPAN / 2),
+        created in secs(),
         delay in 1..(300 * 86_400i64),
         z in 0..ZONES.len(),
         merger in 0..6usize,
     ) {
         let zone = Zone::parse(ZONES[z]).unwrap();
-        let t1 = base() + SignedDuration::from_secs(created);
+        let t1 = timestamp(created, 3);
         let t2 = t1 + SignedDuration::from_secs(delay);
         let mut pr = pull("PM", "R0", 1, me());
         pr.state = PrState::Merged;
