@@ -174,6 +174,11 @@ Use `--since` for a longer range:
 ghusage sync --since 2026-01-01
 ```
 
+Before the first request, ghusage asks in the terminal whether it may use the
+GitHub API, and remembers the answer. In scripts and CI, pass `--yes` or set
+`GHUSAGE_ALLOW_SYNC=1` (`CI=true` also allows it). See
+[Consent](./syncing.md#consent-before-the-first-request).
+
 The first sync of a busy account can take a while; later syncs only fetch
 what is missing or changed. See [Syncing and the cache](./syncing.md).
 

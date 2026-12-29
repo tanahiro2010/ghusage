@@ -19,6 +19,8 @@ pub mod exit {
     pub const CACHE: i32 = 5;
     /// Requested data is incomplete.
     pub const INCOMPLETE: i32 = 6;
+    /// GitHub was not contacted without consent, and the cache cannot answer.
+    pub const NO_CONSENT: i32 = 7;
 }
 
 /// Application failures mapped to user-facing messages and exit codes.
@@ -42,6 +44,20 @@ pub enum AppError {
     /// Required data is incomplete for the requested report.
     #[error("data is incomplete for the requested period: {0}")]
     Incomplete(String),
+    /// GitHub may not be contacted, and the cache cannot answer instead.
+    #[error("{0}")]
+    NoConsent(String),
+    /// The token belongs to another account than the one consent was given
+    /// for.
+    #[error(
+        "ghusage checked the GitHub account with one request and stopped: the token now belongs to {current}, but consent to use the GitHub API was given for {consented}"
+    )]
+    AccountChanged {
+        /// Login recorded with the consent.
+        consented: String,
+        /// Login the token belongs to now.
+        current: String,
+    },
     /// Another application error occurred.
     #[error("{0}")]
     Other(String),
@@ -49,7 +65,9 @@ pub enum AppError {
 
 impl From<ApiError> for AppError {
     fn from(e: ApiError) -> Self {
-        if e.is_auth() {
+        if matches!(e, ApiError::NotAllowed) {
+            Self::NoConsent(e.to_string())
+        } else if e.is_auth() {
             Self::AuthRejected(e)
         } else {
             Self::Api(e)
@@ -73,6 +91,7 @@ impl AppError {
             Self::Api(_) => exit::API,
             Self::Storage(_) => exit::CACHE,
             Self::Incomplete(_) => exit::INCOMPLETE,
+            Self::NoConsent(_) | Self::AccountChanged { .. } => exit::NO_CONSENT,
             Self::Other(_) => exit::GENERAL,
         }
     }

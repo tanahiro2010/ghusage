@@ -49,7 +49,7 @@ pub fn describe_progress(p: &SyncProgress) -> String {
 
 /// Starts a sync of `period` on a new thread. Errors and panics inside the
 /// worker are reported as [`SyncMsg::Failed`]; they never reach the UI
-/// thread.
+/// thread. Nothing is sent unless `cfg` allows requests.
 pub fn spawn_sync(
     mut cfg: SessionConfig,
     period: Period,
@@ -92,6 +92,9 @@ fn sync_blocking(
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the sync runtime: {e}"))?;
+    if !cfg.client.allow_requests {
+        return Err(ghusage_app::gate::not_contacted(""));
+    }
     rt.block_on(async {
         let mut session = Session::open(cfg).await.map_err(|e| e.to_string())?;
         drop(tx.send(SyncMsg::Started {

@@ -124,6 +124,7 @@ impl Loader {
 /// An online session when `online`, falling back to the cache alone when
 /// GitHub cannot be used (the reason is kept for messages).
 async fn open_session(cfg: &SessionConfig, online: bool) -> Result<Session, String> {
+    let online = online && cfg.client.allow_requests;
     let mut c = cfg.clone();
     c.offline = !online;
     match Session::open(c).await {

@@ -29,7 +29,8 @@ fn run(data: &Path, api: Option<&str>, args: &[&str]) -> Output {
         .env("GHUSAGE_DATA_DIR", data)
         .env("TZ", "UTC")
         .env("GHUSAGE_BACKOFF_MS", "1")
-        .env("GH_TOKEN", "ghp_testtoken0123456789");
+        .env("GH_TOKEN", "ghp_testtoken0123456789")
+        .env("GHUSAGE_ALLOW_SYNC", "1");
     if let Some(api) = api {
         c.env("GHUSAGE_API_URL", api);
     }

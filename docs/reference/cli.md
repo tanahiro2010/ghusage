@@ -211,6 +211,17 @@ Shows the login, the credential source, token scopes (when reported) and rate
 limits. Fails with exit code 3 if no credentials are found or GitHub rejects
 them.
 
+### `consent` / `consent revoke`
+
+`consent` shows where consents to use the GitHub API are stored, whether the
+current API host and credential source have one, and every stored consent
+with the account it was confirmed for. `consent revoke` withdraws the consent
+for the current API host and credential source, so the next run asks again;
+`consent revoke --all` withdraws every stored consent. With `--offline`,
+`consent` does not mark the current credentials and `consent revoke` needs
+`--all`, because finding the current credentials may run `gh`. See
+[Consent](../guide/syncing.md#consent-before-the-first-request).
+
 ### `cache status` / `cache clear`
 
 `cache status` shows the database path and size, schema version, the number
@@ -239,6 +250,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `--user <USER>` | Analyze another user's activity (limited to what your token can see) |
 | `--format <table\|json\|csv\|markdown>` | Output format (default `table`). `csv` is only available for reports and `pr`; `sync`, `doctor`, `auth`, `cache` and `tui` reject it with exit code 2. `markdown` is only available for `overview`, `daily`, `weekly`, `monthly`, `yearly` and `repos` (see [Profile README](../guide/profile-readme.md)); like JSON and CSV it hides private repository names unless `--include-private` is given |
 | `--offline` | Use only cached data; never contact GitHub |
+| `-y`, `--yes` | Allow this run to use the GitHub API without asking; the consent is not remembered (also `GHUSAGE_ALLOW_SYNC=1`). `--offline` still wins |
 | `--no-cache` | Fetch fresh data into a temporary cache instead of the local cache |
 | `--require-complete` | Exit with code 6 if any data for the period is incomplete |
 | `--no-color` | Disable colors (also honors `NO_COLOR`) |
@@ -294,6 +306,7 @@ continues.
 | `4` | GitHub API error (network, rate limit, server errors); also `sync` when some data could not be fetched completely. Report commands do not fail when GitHub is unreachable and an account is cached: they warn and show cached data |
 | `5` | Cache error (cannot create or open the database, corrupt or too-new database, another sync is running) |
 | `6` | Incomplete data with `--require-complete` (the report is still printed) |
+| `7` | GitHub was not contacted because there is no consent to use the GitHub API, and nothing to show is cached; also `sync` and `auth status` without consent, a token that now belongs to another account than the one consent was given for, and an account that cannot be recorded with the consent |
 
 `--help` and `--version` exit with 0.
 
@@ -324,7 +337,8 @@ error: the argument '--offline' cannot be used with '--no-cache'
 | `GHUSAGE_DATA_DIR` | Data directory for the cache (overridden by `--data-dir`) |
 | `GHUSAGE_MAX_AGE` | Default for `--max-age` |
 | `GHUSAGE_JOBS` | Default for `--jobs` |
-| `CI` | When set (to anything but empty, `false` or `0`), every sync also fetches line counts, as on the first sync of an account; `--no-diff-stats` turns this off |
+| `GHUSAGE_ALLOW_SYNC` | `1` allows the run to use the GitHub API without asking, like `--yes` |
+| `CI` | When set (to anything but empty, `false` or `0`), the run may use the GitHub API without asking, and every sync also fetches line counts, as on the first sync of an account; `--no-diff-stats` turns this off |
 | `GHUSAGE_API_URL` | REST API base URL, for GitHub Enterprise Server (default `https://api.github.com`). Also moves the GraphQL endpoint: `https://HOST/api/graphql` when the URL ends in `/api/v3`, otherwise `<GHUSAGE_API_URL>/graphql` |
 | `GHUSAGE_GRAPHQL_URL` | GraphQL endpoint URL (overrides the one derived from `GHUSAGE_API_URL`) |
 | `GHUSAGE_LOG` | Log filter for diagnostics on stderr, in `tracing` filter syntax, e.g. `debug` or `ghusage_github=debug` (default `warn`). At debug level, GitHub requests are logged with the GraphQL operation name and, for 403/429 responses, the rate-limit headers and error message; never the token |

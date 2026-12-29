@@ -152,6 +152,13 @@ Report commands sync missing ranges automatically before showing results
 (unless `--offline` is given). If GitHub cannot be reached, they warn and
 show the cached data.
 
+Before its first GitHub API request, ghusage asks in the terminal whether it
+may use the API, because a first sync can use much of your rate limit, and
+remembers the answer per API host and credential source. In scripts and CI,
+pass `--yes` or set `GHUSAGE_ALLOW_SYNC=1` (`CI=true` also allows it);
+without any of these, only cached data is shown. `ghusage consent revoke`
+withdraws a stored consent.
+
 ## Commands
 
 | Command | What it shows |
@@ -170,6 +177,7 @@ show the cached data.
 | `doctor` | Check authentication, cache and connectivity |
 | `auth status` | Show which credentials are used |
 | `cache status`, `cache clear` | Inspect or delete the local cache |
+| `consent`, `consent revoke` | Show or withdraw the consent to use the GitHub API |
 
 Global options such as `--since`, `--until`, `--timezone`, `--repo`,
 `--owner`, `--visibility`, `--ownership`, `--user` and `--format` work with

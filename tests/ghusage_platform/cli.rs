@@ -18,7 +18,8 @@ fn ghusage(data: &tempfile::TempDir) -> Command {
     c.env("PATH", data.path().join("no-bin"))
         .env("GHUSAGE_DATA_DIR", data.path())
         .env("TZ", "UTC")
-        .env("GHUSAGE_BACKOFF_MS", "1");
+        .env("GHUSAGE_BACKOFF_MS", "1")
+        .env("GHUSAGE_ALLOW_SYNC", "1");
     c
 }
 
@@ -161,6 +162,7 @@ async fn rejected_token_exits_3_and_never_prints_the_token() {
             .env("GHUSAGE_DATA_DIR", &d_path)
             .env("GH_TOKEN", SENTINEL_TOKEN)
             .env("GHUSAGE_API_URL", uri)
+            .env("GHUSAGE_ALLOW_SYNC", "1")
             .env("GHUSAGE_LOG", "trace")
             .args(["auth", "status"])
             .output()
@@ -265,7 +267,8 @@ async fn api_error_messages_are_sanitized_on_stderr() {
             .env("GHUSAGE_DATA_DIR", &d_path)
             .env("GH_TOKEN", SENTINEL_TOKEN)
             .env("GHUSAGE_API_URL", uri)
-            .env("GHUSAGE_BACKOFF_MS", "1");
+            .env("GHUSAGE_BACKOFF_MS", "1")
+            .env("GHUSAGE_ALLOW_SYNC", "1");
         c.args(["auth", "status"]).output().unwrap()
     })
     .await

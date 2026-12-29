@@ -29,6 +29,7 @@ pub(crate) fn config(server: &MockServer) -> ClientConfig {
         backoff_base: Duration::from_millis(1),
         max_response_bytes: 4 * 1024 * 1024,
         user_agent: "ghusage-test".into(),
+        allow_requests: true,
     }
 }
 

@@ -132,7 +132,8 @@ impl Env {
     }
 
     /// Applies the isolated environment to any command (e.g. a wrapper
-    /// shell that then executes `ghusage`).
+    /// shell that then executes `ghusage`). Use of the GitHub API is
+    /// allowed through `GHUSAGE_ALLOW_SYNC`; consent tests remove it.
     pub(crate) fn configure(&self, c: &mut Command) {
         c.env_clear();
         keep_system_env(c);
@@ -143,6 +144,7 @@ impl Env {
             .env("GH_TOKEN", SENTINEL_TOKEN)
             .env("GHUSAGE_API_URL", &self.api_url)
             .env("NO_COLOR", "1")
+            .env("GHUSAGE_ALLOW_SYNC", "1")
             .stdin(Stdio::null());
     }
 

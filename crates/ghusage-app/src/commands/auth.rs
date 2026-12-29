@@ -1,7 +1,7 @@
 use jiff::Timestamp;
 
 use crate::error::Result;
-use crate::session::{SessionConfig, credentials};
+use crate::session::{SessionConfig, session_credentials};
 use ghusage_github::GitHubClient;
 
 /// Rate limit data included in authentication status output.
@@ -40,10 +40,13 @@ pub struct AuthStatus {
 
 /// Resolves credentials and fetches account authentication status.
 pub async fn auth_status(cfg: &SessionConfig) -> Result<AuthStatus> {
-    let creds = credentials(cfg.token_file.as_deref())?;
+    let creds = session_credentials(cfg)?;
     let source = creds.source.describe();
     let client = GitHubClient::new(Some(creds), cfg.client.clone())?;
     let viewer = client.viewer().await?;
+    if let Some(consent) = &cfg.consent {
+        consent.confirm(&viewer)?;
+    }
     let rate_limit = client.rate_limit().await.ok().map(|r| RateLimit {
         core_remaining: r.core_remaining,
         core_limit: r.core_limit,

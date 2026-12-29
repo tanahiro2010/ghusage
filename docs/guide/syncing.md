@@ -139,6 +139,8 @@ prints the sync result as JSON (see [JSON output](../reference/json.md#sync)).
 Exit codes of `sync`:
 
 - `0`: everything was fetched completely;
+- `7`: there is no consent to use the GitHub API (see
+  [Consent](#consent-before-the-first-request));
 - `4`: the sync finished but some data could not be fetched completely
   (failed or partially fetched pull requests or issues, repositories whose
   commits could not be listed, search caps, a search that failed);
@@ -146,6 +148,53 @@ Exit codes of `sync`:
 - `6` instead of `4` when `--require-complete` is given;
 - `3`: authentication failed; `5`: cache error (including another sync
   running).
+
+## Consent before the first request
+
+A first sync can use a large part of your GitHub API rate limit, which other
+tools using the same token share. So before ghusage sends its first request,
+it shows a notice with the API host and the credential source, and asks:
+
+```text
+GitHub API usage notice
+
+ghusage needs to fetch your GitHub activity to generate this report. The initial sync may consume a significant portion of your GitHub API rate limit, depending on your activity. This may temporarily affect other tools sharing your GitHub API quota.
+
+  API: https://api.github.com
+  Credentials: gh auth token
+
+Your answer is remembered for this API and credential source; `ghusage consent revoke` withdraws it.
+
+Allow automatic GitHub API synchronization? [y/N]
+```
+
+Only `y` or `yes` allows it; Enter, end of input and any other answer refuse.
+The answer `yes` is remembered in `consent.json` in the data directory, for
+this API host and credential source only: another GitHub Enterprise host,
+another token variable, `gh auth token` or another token file asks again. The
+first `GET /user` after consent records the account; when the token later
+belongs to another account, ghusage stops before syncing and asks again. If
+the account cannot be recorded (for example, `consent.json` is not
+writable), ghusage stops before syncing and exits with code 7, so that a
+later account change is not missed. `ghusage tui` checks the account before
+the screen opens.
+
+The question is asked only when stdin and stderr are both terminals, and
+`ghusage tui` asks before it opens. Without a terminal, the run may use the
+GitHub API only with `--yes`, `GHUSAGE_ALLOW_SYNC=1`, or `CI=true`; these
+allow that run without remembering anything. Otherwise nothing is sent:
+
+- report commands, `pr`, `commit` and `tui` show the cache with a note on
+  how to allow syncing, and exit with code 7 when nothing is cached;
+- `sync` and `auth status` exit with code 7;
+- `doctor` skips its GitHub checks.
+
+Caches from earlier versions have no consent yet, so the first run asks once.
+`--offline` never contacts GitHub, whatever is allowed. `ghusage consent`
+shows the stored consents, and `ghusage consent revoke` (or `--all`) withdraws
+them. With `--offline`, `ghusage consent` does not mark the current
+credentials and `ghusage consent revoke` needs `--all`, because finding the
+current credentials may run `gh`.
 
 ## Automatic sync in report commands
 

@@ -68,6 +68,9 @@ pub struct ClientConfig {
     pub max_response_bytes: usize,
     /// User-Agent header sent with requests.
     pub user_agent: String,
+    /// Whether requests may be sent. When `false`, every request fails with
+    /// [`ApiError::NotAllowed`] before anything is sent.
+    pub allow_requests: bool,
 }
 
 impl Default for ClientConfig {
@@ -82,6 +85,7 @@ impl Default for ClientConfig {
             backoff_base: Duration::from_secs(1),
             max_response_bytes: 50 * 1024 * 1024,
             user_agent: concat!("ghusage/", env!("CARGO_PKG_VERSION")).into(),
+            allow_requests: true,
         }
     }
 }
@@ -133,6 +137,9 @@ pub enum ApiError {
     /// GitHub returned a GraphQL operation error.
     #[error("GraphQL error: {0}")]
     Graphql(String),
+    /// Requests are not allowed for this client; nothing was sent.
+    #[error("GitHub was not contacted: requests are not allowed without consent")]
+    NotAllowed,
 }
 
 impl ApiError {

@@ -6,5 +6,6 @@
 mod support;
 
 mod e2e_conditional;
+mod e2e_consent;
 mod e2e_reports;
 mod e2e_sync;

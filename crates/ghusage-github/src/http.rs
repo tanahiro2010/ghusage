@@ -812,6 +812,9 @@ impl Transport {
         operation: Option<&str>,
         validators: Option<&Validators>,
     ) -> Result<RawResponse, ApiError> {
+        if !self.config.allow_requests {
+            return Err(ApiError::NotAllowed);
+        }
         let graphql = operation.is_some();
         let max_attempts = self.config.max_attempts.max(1);
         let mut resource = self.resource(url, graphql);
