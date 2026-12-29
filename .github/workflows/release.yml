@@ -134,12 +134,24 @@ jobs:
             # repository shorthand.
             npm publish "./$f" --access public
           }
+          # The platform packages do not depend on each other, so publish them
+          # at the same time and fail if any of them failed.
           platforms=()
+          pids=()
           for f in tgz/*.tgz; do
             case "$f" in "tgz/ghusage-$v.tgz") continue ;; esac
             platforms+=("$(field "$f" name)")
-            publish "$f"
+            publish "$f" &
+            pids+=("$!")
           done
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "Publishing a platform package failed; not publishing ghusage@$v." >&2
+            exit 1
+          fi
           if [ "${#platforms[@]}" -ne 6 ]; then
             echo "expected 6 platform packages, found ${#platforms[@]}: ${platforms[*]}" >&2
             exit 1
