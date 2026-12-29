@@ -72,6 +72,30 @@ async fn requests_carry_auth_and_api_headers() {
 }
 
 #[tokio::test]
+async fn client_without_permission_sends_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(user_body()))
+        .mount(&server)
+        .await;
+    let c = GitHubClient::new(
+        Some(credentials()),
+        ClientConfig {
+            allow_requests: false,
+            ..config(&server)
+        },
+    )
+    .unwrap();
+    assert!(matches!(c.viewer().await, Err(ApiError::NotAllowed)));
+    assert!(matches!(c.rate_limit().await, Err(ApiError::NotAllowed)));
+    assert!(matches!(
+        c.repository("octocat", "hello").await,
+        Err(ApiError::NotAllowed)
+    ));
+    assert_eq!(request_count(&server).await, 0);
+}
+
+#[tokio::test]
 async fn unauthenticated_client_sends_no_authorization_header() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -451,6 +475,7 @@ fn raw_config(base: &str, concurrency: usize) -> ClientConfig {
         backoff_base: Duration::from_millis(1),
         max_response_bytes: 1024,
         user_agent: "ghusage-test".into(),
+        allow_requests: true,
     }
 }
 

@@ -9,6 +9,8 @@ use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
+use ghusage_app::consent::NoNetworkReason;
+use ghusage_app::gate::{self, Access, AccountChange};
 use ghusage_app::report::{self, QueryContext, ReportKind};
 use ghusage_app::session::{Session, SessionConfig};
 use ghusage_app::sync::SyncReport;
@@ -21,7 +23,7 @@ use ghusage_core::model::{EventType, PrState};
 use ghusage_core::time::{Granularity, Period, Zone, resolve_period};
 use jiff::{SignedDuration, Timestamp};
 
-use cli::{AuthCommand, CacheCommand, Cli, Command, Format, GlobalArgs};
+use cli::{AuthCommand, CacheCommand, Cli, Command, ConsentCommand, Format, GlobalArgs};
 use render::Style;
 
 fn main() -> ExitCode {
@@ -86,7 +88,95 @@ fn session_config(g: &GlobalArgs) -> SessionConfig {
         token_file: g.token_file.clone(),
         public_only: g.public_only,
         client: ghusage_app::session::client_config(g.jobs as usize),
+        ..SessionConfig::default()
     }
+}
+
+/// Asks on the terminal: the notice on stderr, the answer from stdin.
+struct TerminalPrompt;
+
+impl gate::Prompt for TerminalPrompt {
+    fn confirm(&mut self, notice: &gate::Notice) -> bool {
+        gate::ask(
+            notice,
+            &mut std::io::stderr().lock(),
+            &mut std::io::stdin().lock(),
+        )
+    }
+}
+
+fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// Decides whether this run may contact GitHub; see [`gate::authorize`].
+fn authorize(g: &GlobalArgs, cfg: &mut SessionConfig) -> Result<Access> {
+    let env = |name: &str| std::env::var(name).ok();
+    let ctx = gate::RunContext {
+        yes: g.yes,
+        interactive: interactive(),
+        env: &env,
+    };
+    gate::authorize(cfg, &ctx, &mut TerminalPrompt, Timestamp::now())
+}
+
+/// The account change behind `e`, when the token now belongs to another
+/// account than the one consent was given for.
+fn account_change(e: &AppError) -> Option<AccountChange> {
+    match e {
+        AppError::AccountChanged { consented, current } => Some(AccountChange {
+            consented: consented.clone(),
+            current: current.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Asks again after an account change; whether to retry.
+fn ask_again(cfg: &mut SessionConfig, change: AccountChange) -> Result<bool> {
+    let access = gate::reconfirm(
+        cfg,
+        change,
+        interactive(),
+        &mut TerminalPrompt,
+        Timestamp::now(),
+    )?;
+    Ok(access == Access::Granted)
+}
+
+/// Opens a session like [`Session::open`]; `None` when the token's account
+/// changed and the user did not allow the new one.
+async fn open_session(cfg: &mut SessionConfig) -> Result<Option<Session>> {
+    loop {
+        match Session::open(cfg.clone()).await {
+            Err(e) => match account_change(&e) {
+                Some(change) if ask_again(cfg, change.clone())? => {}
+                Some(_) => {
+                    eprintln!("note: {}", clean(&e));
+                    return Ok(None);
+                }
+                None => return Err(e),
+            },
+            Ok(s) => return Ok(Some(s)),
+        }
+    }
+}
+
+/// Opens the cache without contacting GitHub, because there is no consent.
+/// Fails with [`exit::NO_CONSENT`] when nothing is cached.
+async fn cached_session(mut cfg: SessionConfig) -> Result<Session> {
+    cfg.offline = true;
+    let nothing_cached = || AppError::NoConsent(gate::not_contacted(" and nothing is cached"));
+    let s = match Session::open(cfg).await {
+        Ok(s) => s,
+        Err(AppError::Other(_)) => return Err(nothing_cached()),
+        Err(e) => return Err(e),
+    };
+    if s.coverage()?.is_empty() {
+        return Err(nothing_cached());
+    }
+    eprintln!("note: {}", gate::not_contacted("; showing cached data"));
+    Ok(s)
 }
 
 fn filter(g: &GlobalArgs) -> Filter {
@@ -181,6 +271,10 @@ const fn command_name(cmd: &Command) -> &'static str {
         Command::Cache {
             command: CacheCommand::Clear,
         } => "cache clear",
+        Command::Consent { command: None } => "consent",
+        Command::Consent {
+            command: Some(ConsentCommand::Revoke { .. }),
+        } => "consent revoke",
     }
 }
 
@@ -193,7 +287,8 @@ fn unused_options(g: &GlobalArgs, cmd: &Command) -> Vec<&'static str> {
         | Command::Commit(_)
         | Command::Doctor
         | Command::Auth { .. }
-        | Command::Cache { .. } => (false, false),
+        | Command::Cache { .. }
+        | Command::Consent { .. } => (false, false),
         _ => (true, true),
     };
     let mut unused = Vec::new();
@@ -241,6 +336,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 | Command::Doctor
                 | Command::Auth { .. }
                 | Command::Cache { .. }
+                | Command::Consent { .. }
                 | Command::Tui
                 | Command::Commit(_)
         )
@@ -344,16 +440,47 @@ async fn run(cli: Cli) -> Result<i32> {
             command: AuthCommand::Status,
         } => auth_status_cmd(&g).await,
         Command::Cache { command } => cache_cmd(&g, command, zone),
+        Command::Consent { command } => consent_cmd(&g, command),
     }
 }
 
 /// Opens a session and fills gaps for `period` unless offline. Returns the
 /// period to report: when the cache was synced within `--max-age`, it ends
 /// at that sync instead of fetching the last few minutes again.
+/// Without consent, it shows the cache without contacting GitHub.
 async fn prepared_session(g: &GlobalArgs, period: Period, zone: Zone) -> Result<(Session, Period)> {
+    let mut cfg = session_config(g);
+    let mut access = authorize(g, &mut cfg)?;
+    loop {
+        if access == Access::Denied(NoNetworkReason::NoConsent) {
+            return Ok((cached_session(cfg).await?, period));
+        }
+        match Box::pin(synced_session(g, cfg.clone(), period, &zone)).await {
+            Err(e) => match account_change(&e) {
+                Some(change) => {
+                    access = if ask_again(&mut cfg, change)? {
+                        Access::Granted
+                    } else {
+                        eprintln!("note: {}", clean(&e));
+                        Access::Denied(NoNetworkReason::NoConsent)
+                    };
+                }
+                None => return Err(e),
+            },
+            ok => return ok,
+        }
+    }
+}
+
+async fn synced_session(
+    g: &GlobalArgs,
+    cfg: SessionConfig,
+    period: Period,
+    zone: &Zone,
+) -> Result<(Session, Period)> {
     // A remembered viewer is checked at the same time as the sync starts;
     // when nothing is synced, it is checked before the cache is shown.
-    let mut s = Session::open_deferred(session_config(g)).await?;
+    let mut s = Session::open_deferred(cfg).await?;
     let mut shown = period;
     loop {
         if s.is_offline() || !s.needs_sync(period)? {
@@ -416,7 +543,11 @@ async fn prepared_session(g: &GlobalArgs, period: Period, zone: Zone) -> Result<
                     _ => {}
                 }
             }
-            Err(e @ (AppError::AuthRejected(_) | AppError::Auth(_))) => return Err(e),
+            Err(
+                e @ (AppError::AuthRejected(_)
+                | AppError::Auth(_)
+                | AppError::AccountChanged { .. }),
+            ) => return Err(e),
             // The sync failed before the account was checked (for example
             // another sync holds the lock): check it now, then show the
             // cache as for any failed sync. A failed check fails the report.
@@ -530,7 +661,7 @@ async fn pr_cmd(g: &GlobalArgs, a: &cli::PrArgs, zone: Zone) -> Result<i32> {
             )));
         }
     }
-    let mut s = Session::open(session_config(g)).await?;
+    let (mut s, refused) = single_item_session(g).await?;
     if let Some(reason) = &s.offline_state().reason {
         eprintln!(
             "warning: GitHub is not reachable ({}); showing cached data",
@@ -552,6 +683,11 @@ async fn pr_cmd(g: &GlobalArgs, a: &cli::PrArgs, zone: Zone) -> Result<i32> {
     };
     let pr_id = loaded.pr_id;
     let Some(pr_id) = pr_id else {
+        if refused {
+            return Err(AppError::NoConsent(gate::not_contacted(&format!(
+                " and pull request {owner}/{name}#{number} is not cached"
+            ))));
+        }
         let hint = if s.is_offline() {
             "run without --offline to fetch it; if the repository was renamed, use its current URL"
         } else {
@@ -575,6 +711,31 @@ async fn pr_cmd(g: &GlobalArgs, a: &cli::PrArgs, zone: Zone) -> Result<i32> {
     Ok(require_complete(g, r.coverage))
 }
 
+/// Opens a session for `pr` and `commit`, and whether GitHub was left out
+/// for lack of consent; the cache is then read without contacting it.
+async fn single_item_session(g: &GlobalArgs) -> Result<(Session, bool)> {
+    let mut cfg = session_config(g);
+    if authorize(g, &mut cfg)? == Access::Granted
+        && let Some(s) = open_session(&mut cfg).await?
+    {
+        return Ok((s, false));
+    }
+    let offline = cfg.offline;
+    cfg.offline = true;
+    let s = match Session::open(cfg).await {
+        Err(AppError::Other(_)) if !offline => {
+            return Err(AppError::NoConsent(gate::not_contacted(
+                " and nothing is cached",
+            )));
+        }
+        s => s?,
+    };
+    if !offline {
+        eprintln!("note: {}", gate::not_contacted("; showing cached data"));
+    }
+    Ok((s, !offline))
+}
+
 async fn commit_cmd(g: &GlobalArgs, a: &cli::CommitArgs, zone: Zone) -> Result<i32> {
     let Some(target) = ghusage_app::commit::CommitTarget::parse(&a.reference) else {
         return Err(AppError::InvalidArgs(format!(
@@ -582,14 +743,22 @@ async fn commit_cmd(g: &GlobalArgs, a: &cli::CommitArgs, zone: Zone) -> Result<i
             ghusage_core::sanitize::sanitize_line(&a.reference)
         )));
     };
-    let mut s = Session::open(session_config(g)).await?;
+    let (mut s, refused) = single_item_session(g).await?;
     if let Some(reason) = &s.offline_state().reason {
         eprintln!(
             "warning: GitHub is not reachable ({}); showing cached data",
             clean(reason)
         );
     }
-    let loaded = ghusage_app::commit::load(&mut s, &target).await?;
+    let loaded = match ghusage_app::commit::load(&mut s, &target).await {
+        Err(e) if refused && e.is_offline() => {
+            return Err(AppError::NoConsent(gate::not_contacted(&format!(
+                " and commit {} is not cached",
+                ghusage_core::sanitize::sanitize_line(&a.reference)
+            ))));
+        }
+        loaded => loaded?,
+    };
     let redact = g.format != Format::Table && !g.include_private;
     let r = ghusage_app::commit::report(&loaded, a.patch, redact);
     let out = match g.format {
@@ -613,44 +782,19 @@ async fn sync_cmd(
         ));
     }
     let period = period(g, cmd, &zone)?;
-    let mut s = Session::open_deferred(session_config(g)).await?;
-    if let Some(error) = s.offline_error() {
-        return Err(error);
+    let mut cfg = session_config(g);
+    if authorize(g, &mut cfg)? != Access::Granted {
+        return Err(AppError::NoConsent(gate::not_contacted("")));
     }
-    let progress = progress::Progress::start(s.api_activity());
-    let synced = s
-        .sync(period, full, g.jobs as usize, &|p| {
-            progress.update(p);
-        })
-        .await;
-    let synced = match synced {
-        Ok(mut r) if diff_stats => {
-            let counts = s.fetch_line_counts(period, &|p| progress.update(p)).await;
-            counts.map(|c| {
-                r.diff_stats = Some(c);
-                update_api_stats(&mut r, &s);
-                r
-            })
+    let (s, mut r) = loop {
+        match Box::pin(run_sync(g, cfg.clone(), period, full, diff_stats)).await {
+            Err(e) => match account_change(&e) {
+                Some(change) if ask_again(&mut cfg, change.clone())? => {}
+                _ => return Err(e),
+            },
+            Ok(done) => break done,
         }
-        // Fetched by default; a failure only warns, the sync itself worked.
-        Ok(mut r) if auto_diff_stats(g, &s)? => {
-            match s.fetch_line_counts(period, &|p| progress.update(p)).await {
-                Ok(c) => {
-                    r.diff_stats = Some(c);
-                    update_api_stats(&mut r, &s);
-                    Ok(r)
-                }
-                Err(e @ (AppError::AuthRejected(_) | AppError::Auth(_))) => Err(e),
-                Err(e) => {
-                    eprintln!("warning: line counts not fetched: {}", clean(&e));
-                    Ok(r)
-                }
-            }
-        }
-        other => other,
     };
-    drop(progress);
-    let mut r = synced?;
     let out = if g.format == Format::Json {
         if !g.include_private {
             let public = s.public_repository_names()?;
@@ -720,10 +864,59 @@ async fn sync_cmd(
     Ok(require_complete(g, status))
 }
 
+async fn run_sync(
+    g: &GlobalArgs,
+    cfg: SessionConfig,
+    period: Period,
+    full: bool,
+    diff_stats: bool,
+) -> Result<(Session, SyncReport)> {
+    let mut s = Session::open_deferred(cfg).await?;
+    if let Some(error) = s.offline_error() {
+        return Err(error);
+    }
+    let progress = progress::Progress::start(s.api_activity());
+    let synced = s
+        .sync(period, full, g.jobs as usize, &|p| {
+            progress.update(p);
+        })
+        .await;
+    let synced = match synced {
+        Ok(mut r) if diff_stats => {
+            let counts = s.fetch_line_counts(period, &|p| progress.update(p)).await;
+            counts.map(|c| {
+                r.diff_stats = Some(c);
+                update_api_stats(&mut r, &s);
+                r
+            })
+        }
+        // Fetched by default; a failure only warns, the sync itself worked.
+        Ok(mut r) if auto_diff_stats(g, &s)? => {
+            match s.fetch_line_counts(period, &|p| progress.update(p)).await {
+                Ok(c) => {
+                    r.diff_stats = Some(c);
+                    update_api_stats(&mut r, &s);
+                    Ok(r)
+                }
+                Err(e @ (AppError::AuthRejected(_) | AppError::Auth(_))) => Err(e),
+                Err(e) => {
+                    eprintln!("warning: line counts not fetched: {}", clean(&e));
+                    Ok(r)
+                }
+            }
+        }
+        other => other,
+    };
+    drop(progress);
+    Ok((s, synced?))
+}
+
 async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {
     let period = period(g, cmd, &zone)?;
     let mut cfg = session_config(g);
-    let online = !g.offline;
+    // Asked before the terminal switches to the TUI.
+    let access = authorize(g, &mut cfg)?;
+    let mut online = access == Access::Granted;
     // The TUI reads from the cache and syncs in the background.
     cfg.offline = true;
     let s = match Session::open(cfg.clone()).await {
@@ -732,10 +925,23 @@ async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {
             // First run: resolve the subject online once.
             let mut online_cfg = cfg.clone();
             online_cfg.offline = false;
-            Session::open(online_cfg).await?
+            let opened = open_session(&mut online_cfg).await?;
+            cfg.client.allow_requests = online_cfg.client.allow_requests;
+            cfg.consent = online_cfg.consent;
+            opened
+                .ok_or_else(|| AppError::NoConsent(gate::not_contacted(" and nothing is cached")))?
+        }
+        Err(AppError::Other(_)) if access == Access::Denied(NoNetworkReason::NoConsent) => {
+            return Err(AppError::NoConsent(gate::not_contacted(
+                " and nothing is cached",
+            )));
         }
         Err(e) => return Err(e),
     };
+    if access == Access::Denied(NoNetworkReason::NoConsent) {
+        eprintln!("note: {}", gate::not_contacted("; showing cached data"));
+    }
+    online &= cfg.client.allow_requests;
     let opts = ghusage_tui::TuiOptions {
         period,
         zone,
@@ -755,7 +961,24 @@ async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {
 }
 
 async fn auth_status_cmd(g: &GlobalArgs) -> Result<i32> {
-    let status = commands::auth_status(&session_config(g)).await?;
+    if g.offline {
+        return Err(AppError::InvalidArgs(
+            "auth status cannot run with --offline".into(),
+        ));
+    }
+    let mut cfg = session_config(g);
+    if authorize(g, &mut cfg)? != Access::Granted {
+        return Err(AppError::NoConsent(gate::not_contacted("")));
+    }
+    let status = loop {
+        match commands::auth_status(&cfg).await {
+            Err(e) => match account_change(&e) {
+                Some(change) if ask_again(&mut cfg, change.clone())? => {}
+                _ => return Err(e),
+            },
+            Ok(status) => break status,
+        }
+    };
     if g.format == Format::Json {
         #[derive(serde::Serialize)]
         struct Out {
@@ -875,7 +1098,13 @@ fn cache_cmd(g: &GlobalArgs, c: CacheCommand, zone: Zone) -> Result<i32> {
 }
 
 async fn doctor_cmd(g: &GlobalArgs, zone: Zone) -> Result<i32> {
-    let report = commands::doctor(&session_config(g), zone).await?;
+    let mut cfg = session_config(g);
+    // Missing credentials are reported as a failed check.
+    match authorize(g, &mut cfg) {
+        Ok(_) | Err(AppError::Auth(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let report = commands::doctor(&cfg, zone).await?;
     if g.format == Format::Json {
         let v = serde_json::json!({
             "ok": report.ok,
@@ -897,4 +1126,79 @@ async fn doctor_cmd(g: &GlobalArgs, zone: Zone) -> Result<i32> {
         print_stdout(&o)?;
     }
     Ok(report.exit_code)
+}
+
+fn consent_cmd(g: &GlobalArgs, command: Option<ConsentCommand>) -> Result<i32> {
+    let cfg = session_config(g);
+    let mut store = gate::consent_store(&cfg)?;
+    if let Some(warning) = store.warning() {
+        eprintln!("warning: {}", clean(&warning));
+    }
+    match command {
+        Some(ConsentCommand::Revoke { all: true }) => {
+            let n = store.revoke_all()?;
+            print_stdout(&format!("Revoked {n} stored consent(s).\n"))?;
+        }
+        Some(ConsentCommand::Revoke { all: false }) => {
+            let key = gate::current_key(&cfg)?;
+            let message = if store.revoke(&key)? {
+                "Consent revoked"
+            } else {
+                "No consent was stored"
+            };
+            print_stdout(&format!(
+                "{message} for {} with credentials from {}.\n",
+                clean(&key.api_base),
+                clean(&key.source)
+            ))?;
+        }
+        None => {
+            let current = gate::current_key(&cfg).ok();
+            if g.format == Format::Json {
+                let v = serde_json::json!({
+                    "path": store.path(),
+                    "current": current.as_ref().map(|k| serde_json::json!({
+                        "api_base": k.api_base,
+                        "source": k.source,
+                        "consented": store.entry(k).is_some(),
+                    })),
+                    "entries": store.entries(),
+                });
+                print_stdout(&to_json(&v)?)?;
+            } else {
+                let mut o = format!("Consent file: {}\n", store.path().display());
+                if let Some(k) = &current {
+                    let state = if store.entry(k).is_some() {
+                        "allowed"
+                    } else {
+                        "not allowed; ghusage asks before contacting GitHub"
+                    };
+                    let _ = writeln!(
+                        o,
+                        "  current: {} with credentials from {}: {state}",
+                        clean(&k.api_base),
+                        clean(&k.source)
+                    );
+                }
+                if store.entries().is_empty() {
+                    o.push_str("  no stored consent\n");
+                }
+                for e in store.entries() {
+                    let account = e
+                        .account
+                        .as_ref()
+                        .map_or_else(|| "account not recorded yet".into(), |a| clean(&a.login));
+                    let _ = writeln!(
+                        o,
+                        "  {} with credentials from {}: allowed {} ({account})",
+                        clean(&e.key.api_base),
+                        clean(&e.key.source),
+                        e.consented_at.strftime("%Y-%m-%d %H:%M UTC")
+                    );
+                }
+                print_stdout(&o)?;
+            }
+        }
+    }
+    Ok(exit::SUCCESS)
 }

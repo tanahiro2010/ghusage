@@ -1,0 +1,249 @@
+//! Consent before the first GitHub API request: without it nothing is sent,
+//! explicit permissions allow one run, and a stored consent is reused for
+//! its API host, credential source and account only.
+
+use std::process::Command;
+
+use crate::support::*;
+use serde_json::{Value, json};
+
+const PR_URL: &str = "https://github.com/acme/widget/pull/10";
+
+/// A command with the test environment but without `GHUSAGE_ALLOW_SYNC`.
+fn without_permission(env: &Env, args: &[&str]) -> Command {
+    let mut c = env.command(args);
+    c.env_remove("GHUSAGE_ALLOW_SYNC");
+    c
+}
+
+async fn run_without_permission(env: &Env, args: &[&str]) -> Run {
+    env.run_command(without_permission(env, args)).await
+}
+
+fn write_consent(env: &Env, source: &str, account: Option<(&str, &str)>) {
+    let account = account.map(|(login, id)| json!({ "login": login, "id": id }));
+    let file = json!({
+        "format": 1,
+        "entries": [{
+            "api_base": env.api_url.trim_end_matches('/'),
+            "source": source,
+            "policy_version": 1,
+            "consented_at": "2024-01-01T00:00:00Z",
+            "account": account,
+        }],
+    });
+    std::fs::write(
+        env.data_dir().join("consent.json"),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+}
+
+fn stored_consent(env: &Env) -> Value {
+    match std::fs::read(env.data_dir().join("consent.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        Err(_) => json!({ "entries": [] }),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_consent_no_command_contacts_github() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    for args in [
+        &["overview", "--since", SINCE, "--until", UNTIL][..],
+        &["daily", "--since", SINCE, "--until", UNTIL],
+        &["sync", "--since", SINCE, "--until", UNTIL],
+        &["pr", PR_URL],
+        &["commit", "acme/widget@0123456"],
+        &["auth", "status"],
+        &["tui"],
+    ] {
+        let r = run_without_permission(&env, args).await;
+        r.expect_code(7).assert_clean();
+        assert!(
+            r.stderr.contains("GitHub was not contacted"),
+            "{args:?}: {}",
+            r.stderr
+        );
+        assert!(r.stderr.contains("--yes"), "{args:?}: {}", r.stderr);
+        assert!(r.stderr.contains("GHUSAGE_ALLOW_SYNC=1"), "{args:?}");
+    }
+    let doctor = run_without_permission(&env, &["doctor", "--format", "json"]).await;
+    doctor.expect_code(0).assert_clean();
+    assert!(doctor.stdout.contains("GitHub was not contacted"));
+    assert!(requests(&server).await.is_empty());
+    assert_eq!(stored_consent(&env)["entries"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_permissions_allow_one_run_without_storing_consent() {
+    for (flag, var) in [
+        (Some("--yes"), None),
+        (None, Some(("GHUSAGE_ALLOW_SYNC", "1"))),
+        (None, Some(("CI", "true"))),
+    ] {
+        let server = serve(&World::base()).await;
+        let env = Env::new(&server);
+        let mut args = vec!["sync", "--since", SINCE, "--until", UNTIL];
+        args.extend(flag);
+        let mut c = without_permission(&env, &args);
+        if let Some((k, v)) = var {
+            c.env(k, v);
+        }
+        env.run_command(c).await.expect_code(0).assert_clean();
+        let sent = requests(&server).await.len();
+        assert!(sent > 0, "{flag:?} {var:?}");
+        assert_eq!(
+            stored_consent(&env)["entries"],
+            json!([]),
+            "{flag:?} {var:?}"
+        );
+
+        // The next run without permission shows the cache and sends nothing.
+        let r = run_without_permission(
+            &env,
+            &[
+                "overview",
+                "--since",
+                SINCE,
+                "--until",
+                UNTIL,
+                "--max-age",
+                "0",
+                "--format",
+                "json",
+            ],
+        )
+        .await;
+        r.expect_code(0).assert_clean();
+        assert_eq!(r.json()["account"]["login"], ME, "{}", r.stdout);
+        assert!(r.stderr.contains("showing cached data"), "{}", r.stderr);
+        assert_eq!(requests(&server).await.len(), sent, "{flag:?} {var:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_consent_is_reused_and_records_the_account() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    write_consent(&env, "GH_TOKEN", None);
+    run_without_permission(&env, &["sync", "--since", SINCE, "--until", UNTIL])
+        .await
+        .expect_code(0)
+        .assert_clean();
+    assert!(!requests(&server).await.is_empty());
+    let entry = &stored_consent(&env)["entries"][0];
+    assert_eq!(entry["account"], json!({ "login": ME, "id": ME_ID }));
+    assert_eq!(entry["consented_at"], "2024-01-01T00:00:00Z");
+
+    let status = run_without_permission(&env, &["consent", "--format", "json"]).await;
+    status.expect_code(0).assert_clean();
+    let status = status.json();
+    assert_eq!(status["current"]["source"], "GH_TOKEN");
+    assert_eq!(status["current"]["consented"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn consent_for_another_source_does_not_apply() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    write_consent(&env, "GITHUB_TOKEN", None);
+    run_without_permission(&env, &["sync", "--since", SINCE, "--until", UNTIL])
+        .await
+        .expect_code(7);
+    assert!(requests(&server).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_account_stops_before_syncing() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    write_consent(&env, "GH_TOKEN", Some(("someone", "U_someone")));
+    let r = run_without_permission(&env, &["sync", "--since", SINCE, "--until", UNTIL]).await;
+    r.expect_code(7).assert_clean();
+    assert!(r.stderr.contains("given for someone"), "{}", r.stderr);
+    let reqs = requests(&server).await;
+    assert!(!reqs.is_empty());
+    assert!(
+        reqs.iter().all(|r| r.url.path() == "/user"),
+        "{:?}",
+        reqs.iter()
+            .map(|r| r.url.path().to_string())
+            .collect::<Vec<_>>()
+    );
+    let entry = &stored_consent(&env)["entries"][0];
+    assert_eq!(entry["account"]["login"], "someone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_consent_makes_the_next_run_ask() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    write_consent(&env, "GH_TOKEN", None);
+    let r = run_without_permission(&env, &["consent", "revoke"]).await;
+    r.expect_code(0).assert_clean();
+    assert!(r.stdout.contains("Consent revoked"), "{}", r.stdout);
+    run_without_permission(&env, &["sync", "--since", SINCE, "--until", UNTIL])
+        .await
+        .expect_code(7);
+    assert!(requests(&server).await.is_empty());
+
+    write_consent(&env, "GITHUB_TOKEN", None);
+    let r = run_without_permission(&env, &["consent", "revoke", "--all"]).await;
+    r.expect_code(0).assert_clean();
+    assert!(r.stdout.contains("Revoked 1"), "{}", r.stdout);
+    assert_eq!(stored_consent(&env)["entries"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_wins_over_permission() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    env.run(&["daily", "--offline", "--yes"])
+        .await
+        .expect_code(1);
+    env.run(&["sync", "--offline", "--yes"])
+        .await
+        .expect_code(2);
+    assert!(requests(&server).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_check_the_account_of_a_stored_consent() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    let report = [
+        "overview",
+        "--since",
+        SINCE,
+        "--until",
+        UNTIL,
+        "--max-age",
+        "0",
+        "--format",
+        "json",
+    ];
+    write_consent(&env, "GH_TOKEN", Some((ME, ME_ID)));
+    let r = run_without_permission(&env, &report).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["account"]["login"], ME);
+    assert!(!r.stderr.contains("not contacted"), "{}", r.stderr);
+    assert!(
+        requests(&server)
+            .await
+            .iter()
+            .any(|r| r.url.path() != "/user")
+    );
+
+    // The cache stays readable, but nothing more is sent for another account.
+    write_consent(&env, "GH_TOKEN", Some(("someone", "U_someone")));
+    let before = requests(&server).await.len();
+    let r = run_without_permission(&env, &report).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["account"]["login"], ME);
+    assert!(r.stderr.contains("given for someone"), "{}", r.stderr);
+    assert!(r.stderr.contains("showing cached data"), "{}", r.stderr);
+    let after = requests(&server).await;
+    assert!(after[before..].iter().all(|r| r.url.path() == "/user"));
+}

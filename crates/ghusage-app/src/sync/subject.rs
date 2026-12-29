@@ -1,11 +1,19 @@
 /// Resolves who "you" is: `--user` when given, else the authenticated user.
-/// Remembers the viewer for offline use.
+///
+/// Remembers the viewer for offline use. `confirm` checks the authenticated
+/// user before anything else is done; with `--user`, it is fetched for that
+/// only when `confirm_viewer` is set.
 pub async fn resolve_subject(
     client: &GitHubClient,
     store: &mut Store,
     user: Option<&str>,
+    confirm_viewer: bool,
+    confirm: &dyn Fn(&Viewer) -> Result<()>,
 ) -> Result<(Subject, bool)> {
     if let Some(login) = user {
+        if confirm_viewer {
+            confirm(&client.viewer().await?)?;
+        }
         let u = client.user(login).await?;
         Ok((
             Subject {
@@ -16,6 +24,7 @@ pub async fn resolve_subject(
         ))
     } else {
         let v = client.viewer().await?;
+        confirm(&v)?;
         store.set_meta(META_VIEWER_LOGIN, &v.login)?;
         store.set_meta(META_VIEWER_ID, &v.id)?;
         Ok((

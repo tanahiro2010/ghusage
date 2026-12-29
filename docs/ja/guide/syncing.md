@@ -68,9 +68,37 @@ stderr がターミナルのときは、進み具合を stderr に表示しま�
 `sync` の終了コードは次のとおりです。
 
 - `0`: すべてを完全に取得できた。
+- `7`: GitHub API を使う同意がない([同意](#consent-before-the-first-request)を参照)。
 - `4`: 同期は終わったが、一部のデータを完全には取得できなかった(取得に失敗した、または一部しか取得できなかったプルリクエストや Issue がある、コミットを一覧できなかったリポジトリがある、検索の上限に達した、検索に失敗した)。何が足りないかは `incomplete:` の行に表示します。
 - `6`: `--require-complete` を指定した場合は、`4` の代わりにこのコードになる。
 - `3`: 認証に失敗した。`5`: キャッシュのエラー(別の同期が実行中の場合を含む)。
+
+## 最初のリクエストの前の同意 {#consent-before-the-first-request}
+
+最初の同期では、GitHub API のレート制限のかなりの部分を使うことがあります。この制限は、同じトークンを使うほかのツールと共有です。そのため ghusage は、最初のリクエストを送る前に、API のホストと認証情報の取得元を示した案内を表示して確認します。
+
+```text
+GitHub API usage notice
+
+ghusage needs to fetch your GitHub activity to generate this report. The initial sync may consume a significant portion of your GitHub API rate limit, depending on your activity. This may temporarily affect other tools sharing your GitHub API quota.
+
+  API: https://api.github.com
+  Credentials: gh auth token
+
+Your answer is remembered for this API and credential source; `ghusage consent revoke` withdraws it.
+
+Allow automatic GitHub API synchronization? [y/N]
+```
+
+許可になるのは `y` か `yes` と答えたときだけです。Enter だけ、入力の終わり、そのほかの答えは拒否として扱います。`yes` の答えはデータディレクトリの `consent.json` に、この API ホストと認証情報の取得元の分だけ保存します。別の GitHub Enterprise のホスト、別のトークンの環境変数、`gh auth token`、別のトークンファイルを使うときは、改めて確認します。同意したあとの最初の `GET /user` でアカウントを記録し、あとでトークンが別のアカウントのものになったときは、同期の前に止まって改めて確認します。
+
+確認するのは、stdin と stderr の両方がターミナルのときだけです。`ghusage tui` は画面を開く前に確認します。ターミナルがない場合に GitHub API を使えるのは、`--yes`、`GHUSAGE_ALLOW_SYNC=1`、`CI=true` のどれかがあるときだけです。これらはその実行だけを許可し、何も保存しません。それ以外の場合は何も送りません。
+
+- レポートのコマンド、`pr`、`commit`、`tui` は、同期を許可する方法を案内してキャッシュを表示します。キャッシュに何もなければ終了コード 7 で終了します。
+- `sync` と `auth status` は終了コード 7 で終了します。
+- `doctor` は GitHub の確認を省きます。
+
+以前のバージョンのキャッシュにはまだ同意がないので、最初の実行で一度だけ確認します。`--offline` は、何が許可されていても GitHub に接続しません。`ghusage consent` で保存されている同意を確認でき、`ghusage consent revoke`(または `--all`)で取り消せます。
 
 ## レポートのコマンドでの自動同期 {#automatic-sync-in-report-commands}
 

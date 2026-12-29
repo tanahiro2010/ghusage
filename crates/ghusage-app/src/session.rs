@@ -17,6 +17,7 @@ use ghusage_storage::{Store, SyncLock};
 use jiff::Timestamp;
 
 use crate::error::{AppError, Result};
+use crate::gate::StoredConsent;
 use crate::paths;
 use crate::sync::{self, SyncOptions, SyncProgress, SyncReport};
 
@@ -35,8 +36,14 @@ pub struct SessionConfig {
     pub token_file: Option<PathBuf>,
     /// Restrict report data to public repositories.
     pub public_only: bool,
-    /// GitHub API transport settings.
+    /// GitHub API transport settings. Requests are sent only when
+    /// `allow_requests` is set, which [`crate::gate::authorize`] does.
     pub client: ClientConfig,
+    /// Credentials already resolved; resolved from the environment when
+    /// `None`.
+    pub credentials: Option<Credentials>,
+    /// Stored consent whose account the first `GET /user` confirms.
+    pub consent: Option<StoredConsent>,
 }
 
 /// Active application session containing cache, identity, and API access.
@@ -232,11 +239,21 @@ pub(crate) fn open_store(cfg: &SessionConfig) -> Result<(Store, Option<PathBuf>)
     Ok((store, Some(dir)))
 }
 
-/// Builds client settings from the process environment.
+/// The credentials of `cfg`, resolved from the environment when not given.
+pub fn session_credentials(cfg: &SessionConfig) -> Result<Credentials> {
+    match &cfg.credentials {
+        Some(creds) => Ok(creds.clone()),
+        None => credentials(cfg.token_file.as_deref()),
+    }
+}
+
+/// Builds client settings from the process environment. Requests are not
+/// allowed until [`crate::gate::authorize`] allows them.
 #[must_use]
 pub fn client_config(concurrency: usize) -> ClientConfig {
     let mut config = ClientConfig {
         concurrency,
+        allow_requests: false,
         ..ClientConfig::default()
     };
     if let Some(url) = std::env::var("GHUSAGE_API_URL")
@@ -289,33 +306,42 @@ impl Session {
                 unconfirmed: false,
             });
         }
-        let creds = credentials(cfg.token_file.as_deref())?;
+        let creds = session_credentials(&cfg)?;
         let source = creds.source.clone();
         let client = GitHubClient::new(Some(creds), cfg.client.clone())?;
         // Loaded before `GET /user`, so that it is asked conditionally.
         sync::reuse_viewer_response(&client, &store);
-        let (subject, viewer) =
-            match sync::resolve_subject(&client, &mut store, cfg.user.as_deref()).await {
-                Ok(s) => s,
-                // Without a connection, fall back to cached data. Rejected
-                // credentials are still an error.
-                Err(AppError::Api(e)) if is_connectivity(&e) => {
-                    let (subject, viewer) = sync::cached_subject(&store, cfg.user.as_deref())
-                        .map_err(|_| AppError::Api(e.clone()))?;
-                    return Ok(Self {
-                        store,
-                        data_dir,
-                        subject,
-                        subject_is_viewer: viewer,
-                        client: None,
-                        token_source: Some(source),
-                        config: cfg,
-                        offline_reason: Some(e.to_string()),
-                        unconfirmed: false,
-                    });
-                }
-                Err(e) => return Err(e),
-            };
+        let confirm =
+            |v: &ghusage_github::Viewer| cfg.consent.as_ref().map_or(Ok(()), |c| c.confirm(v));
+        let resolved = sync::resolve_subject(
+            &client,
+            &mut store,
+            cfg.user.as_deref(),
+            cfg.consent.is_some(),
+            &confirm,
+        )
+        .await;
+        let (subject, viewer) = match resolved {
+            Ok(s) => s,
+            // Without a connection, fall back to cached data. Rejected
+            // credentials are still an error.
+            Err(AppError::Api(e)) if is_connectivity(&e) => {
+                let (subject, viewer) = sync::cached_subject(&store, cfg.user.as_deref())
+                    .map_err(|_| AppError::Api(e.clone()))?;
+                return Ok(Self {
+                    store,
+                    data_dir,
+                    subject,
+                    subject_is_viewer: viewer,
+                    client: None,
+                    token_source: Some(source),
+                    config: cfg,
+                    offline_reason: Some(e.to_string()),
+                    unconfirmed: false,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         Ok(Self {
             store,
             data_dir,
@@ -341,14 +367,24 @@ impl Session {
             return Self::open(cfg).await;
         }
         let (store, data_dir) = open_store(&cfg)?;
+        // When the consent's account differs from the remembered viewer,
+        // it is checked before anything else is sent.
+        let consent_account = cfg.consent.as_ref().and_then(StoredConsent::account);
         let cached = match sync::cached_subject(&store, None) {
-            Ok((subject, true)) if subject.id.is_some() => subject,
+            Ok((subject, true))
+                if subject.id.is_some()
+                    && consent_account
+                        .as_ref()
+                        .is_none_or(|a| subject.id.as_ref() == Some(&a.id)) =>
+            {
+                subject
+            }
             _ => {
                 drop(store);
                 return Self::open(cfg).await;
             }
         };
-        let creds = credentials(cfg.token_file.as_deref())?;
+        let creds = session_credentials(&cfg)?;
         let source = creds.source.clone();
         let client = GitHubClient::new(Some(creds), cfg.client.clone())?;
         sync::reuse_viewer_response(&client, &store);
@@ -390,6 +426,7 @@ impl Session {
     ) -> Result<bool> {
         match viewer {
             Ok(v) => {
+                self.confirm_consent(&v)?;
                 let switched = !sync::is_viewer(&self.subject, &v);
                 if switched {
                     self.store.set_meta(sync::META_VIEWER_LOGIN, &v.login)?;
@@ -409,6 +446,13 @@ impl Session {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    fn confirm_consent(&self, viewer: &ghusage_github::Viewer) -> Result<()> {
+        self.config
+            .consent
+            .as_ref()
+            .map_or(Ok(()), |c| c.confirm(viewer))
     }
 
     /// Whether the subject still has to be checked against `GET /user`
@@ -680,10 +724,12 @@ impl Session {
             ));
             let viewer = match futures::future::select(check.clone(), run).await {
                 Either::Left((viewer, run)) => {
-                    if viewer
-                        .as_ref()
-                        .is_ok_and(|v| sync::is_viewer(&self.subject, v))
+                    if let Ok(v) = &viewer
+                        && sync::is_viewer(&self.subject, v)
                     {
+                        if let Some(c) = &self.config.consent {
+                            c.confirm(v)?;
+                        }
                         let report = run.await;
                         self.unconfirmed = false;
                         return report;
@@ -693,10 +739,12 @@ impl Session {
                 }
                 Either::Right((report, _)) => {
                     let viewer = check.clone().await;
-                    if viewer
-                        .as_ref()
-                        .is_ok_and(|v| sync::is_viewer(&self.subject, v))
+                    if let Ok(v) = &viewer
+                        && sync::is_viewer(&self.subject, v)
                     {
+                        if let Some(c) = &self.config.consent {
+                            c.confirm(v)?;
+                        }
                         self.unconfirmed = false;
                         return report;
                     }

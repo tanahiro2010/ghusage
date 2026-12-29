@@ -1,6 +1,6 @@
 use crate::commands::open_cache::open;
 use crate::error::Result;
-use crate::session::{SessionConfig, credentials};
+use crate::session::{SessionConfig, session_credentials};
 use ghusage_core::time::Zone;
 use ghusage_github::GitHubClient;
 
@@ -93,7 +93,17 @@ pub async fn doctor(cfg: &SessionConfig, zone: Zone) -> Result<DoctorReport> {
             message: "offline: GitHub checks skipped".into(),
         });
     } else {
-        match credentials(cfg.token_file.as_deref()) {
+        match session_credentials(cfg) {
+            Ok(credentials) if !cfg.client.allow_requests => {
+                checks.push(DoctorCheck {
+                    state: DoctorState::Passed,
+                    message: format!("credentials found: {}", credentials.source.describe()),
+                });
+                checks.push(DoctorCheck {
+                    state: DoctorState::Skipped,
+                    message: format!("GitHub checks skipped: {}", crate::gate::not_contacted("")),
+                });
+            }
             Ok(credentials) => {
                 checks.push(DoctorCheck {
                     state: DoctorState::Passed,
@@ -101,18 +111,44 @@ pub async fn doctor(cfg: &SessionConfig, zone: Zone) -> Result<DoctorReport> {
                 });
                 match GitHubClient::new(Some(credentials), cfg.client.clone()) {
                     Ok(client) => {
-                        match client.viewer().await {
-                            Ok(viewer) => checks.push(DoctorCheck {
-                                state: DoctorState::Passed,
-                                message: format!("authenticated as {}", viewer.login),
-                            }),
-                            Err(error) => checks.push(DoctorCheck {
-                                state: DoctorState::Failed,
-                                message: format!("authentication: {error}"),
-                            }),
-                        }
-                        match client.rate_limit().await {
-                            Ok(rate) => checks.push(DoctorCheck {
+                        let confirmed = match client.viewer().await {
+                            Ok(viewer) => {
+                                match cfg.consent.as_ref().map_or(Ok(()), |c| c.confirm(&viewer)) {
+                                    Ok(()) => {
+                                        checks.push(DoctorCheck {
+                                            state: DoctorState::Passed,
+                                            message: format!("authenticated as {}", viewer.login),
+                                        });
+                                        true
+                                    }
+                                    Err(error) => {
+                                        checks.push(DoctorCheck {
+                                        state: DoctorState::Failed,
+                                        message: format!(
+                                            "{error}; run ghusage in a terminal to confirm the account"
+                                        ),
+                                    });
+                                        false
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                checks.push(DoctorCheck {
+                                    state: DoctorState::Failed,
+                                    message: format!("authentication: {error}"),
+                                });
+                                true
+                            }
+                        };
+                        // Nothing more is sent for an account without consent.
+                        let rate = if confirmed {
+                            Some(client.rate_limit().await)
+                        } else {
+                            None
+                        };
+                        match rate {
+                            None => {}
+                            Some(Ok(rate)) => checks.push(DoctorCheck {
                                 state: if rate.core_remaining > 0 {
                                     DoctorState::Passed
                                 } else {
@@ -128,7 +164,7 @@ pub async fn doctor(cfg: &SessionConfig, zone: Zone) -> Result<DoctorReport> {
                                     rate.graphql_limit
                                 ),
                             }),
-                            Err(error) => checks.push(DoctorCheck {
+                            Some(Err(error)) => checks.push(DoctorCheck {
                                 state: DoctorState::Failed,
                                 message: format!("rate limit: {error}"),
                             }),

@@ -104,13 +104,22 @@ pub struct ConsentStore {
 
 impl ConsentStore {
     /// Reads the consents in `data_dir`. A missing file means no consent; an
-    /// unreadable or corrupt file is treated as no consent with a warning.
+    /// unreadable or corrupt file, or one of an unknown format, is treated as
+    /// no consent with a warning.
     #[must_use]
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join(FILE_NAME);
         let (entries, warning) = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<ConsentFile>(&bytes) {
-                Ok(file) => (file.entries, None),
+                Ok(file) if file.format == FILE_FORMAT => (file.entries, None),
+                Ok(file) => (
+                    Vec::new(),
+                    Some(format!(
+                        "ignoring consent file {} of unknown format {}",
+                        path.display(),
+                        file.format
+                    )),
+                ),
                 Err(e) => (
                     Vec::new(),
                     Some(format!(
@@ -593,6 +602,30 @@ mod tests {
 
         let k = key("https://api.github.com", &TokenSource::GhCli);
         store.record_consent(&k, Timestamp::UNIX_EPOCH).unwrap();
+        let store = ConsentStore::load(dir.path());
+        assert!(store.warning().is_none());
+        assert!(store.entry(&k).is_some());
+    }
+
+    #[test]
+    fn unknown_or_missing_format_is_no_consent_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = r#"[{"api_base":"https://api.github.com","source":"gh","policy_version":1,"consented_at":"2024-01-01T00:00:00Z","account":null}]"#;
+        let k = key("https://api.github.com", &TokenSource::GhCli);
+        for (text, warning) in [
+            (format!(r#"{{"format":2,"entries":{entries}}}"#), "format 2"),
+            (format!(r#"{{"entries":{entries}}}"#), "corrupt"),
+        ] {
+            std::fs::write(dir.path().join(FILE_NAME), text).unwrap();
+            let store = ConsentStore::load(dir.path());
+            assert!(store.entry(&k).is_none());
+            assert!(store.warning().is_some_and(|w| w.contains(warning)));
+        }
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            format!(r#"{{"format":1,"entries":{entries}}}"#),
+        )
+        .unwrap();
         let store = ConsentStore::load(dir.path());
         assert!(store.warning().is_none());
         assert!(store.entry(&k).is_some());

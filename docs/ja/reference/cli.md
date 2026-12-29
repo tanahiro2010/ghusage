@@ -144,6 +144,10 @@ ok   offline: GitHub checks skipped
 
 ログイン名、認証情報の取得元、トークンのスコープ(GitHub が返した場合)、レート制限を表示します。認証情報が見つからないとき、または GitHub が拒否したときは、終了コード 3 で失敗します。
 
+### `consent` / `consent revoke` {#consent}
+
+`consent` は、GitHub API を使うことへの同意の保存場所、今の API ホストと認証情報の取得元に同意があるかどうか、保存されているすべての同意と、それぞれで確認したアカウントを表示します。`consent revoke` は今の API ホストと認証情報の取得元への同意を取り消し、次の実行で改めて確認します。`consent revoke --all` は保存されているすべての同意を取り消します。[同意](../guide/syncing.md#consent-before-the-first-request)を参照してください。
+
 ### `cache status` / `cache clear`
 
 `cache status` は、データベースのパスとサイズ、スキーマのバージョン、リポジトリ・プルリクエスト・Issue・イベントの件数、最後の同期、直近 30 日のカバレッジを表示します。`cache clear` は、キャッシュしたデータをすべて削除します。
@@ -170,6 +174,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `--user <USER>` | ほかのユーザーの活動を分析します(自分のトークンで見える範囲に限られます) |
 | `--format <table\|json\|csv\|markdown>` | 出力形式(既定は `table`)。`csv` を使えるのはレポートと `pr` だけです。`sync`、`doctor`、`auth`、`cache`、`tui` に指定すると、終了コード 2 でエラーになります。`markdown` を使えるのは `overview`、`daily`、`weekly`、`monthly`、`yearly`、`repos` だけです([プロフィール README](../guide/profile-readme.md)を参照)。JSON や CSV と同じく、`--include-private` を付けない限りプライベートリポジトリの名前を隠します |
 | `--offline` | キャッシュのデータだけを使い、GitHub には接続しません |
+| `-y`、`--yes` | 確認せずに、この実行で GitHub API を使うことを許可します。同意は保存しません(`GHUSAGE_ALLOW_SYNC=1` と同じ)。`--offline` を指定したときは `--offline` が優先されます |
 | `--no-cache` | ローカルのキャッシュではなく、一時的なキャッシュに最新のデータを取得します |
 | `--require-complete` | 期間内に不完全なデータが1つでもあれば、終了コード 6 で終わります |
 | `--no-color` | 色を付けません(`NO_COLOR` も参照します) |
@@ -208,6 +213,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `4` | GitHub API のエラー(ネットワーク、レート制限、サーバーエラー)。`sync` で一部のデータを最後まで取得できなかったときも、このコードになります。レポートのコマンドは、GitHub に接続できなくてもアカウントがキャッシュにあれば失敗せず、警告を出してキャッシュのデータを表示します |
 | `5` | キャッシュのエラー(データベースを作成できない・開けない、データベースが壊れている・新しすぎる、別の同期が実行中) |
 | `6` | `--require-complete` を指定していて、データが不完全(レポートは出力されます) |
+| `7` | GitHub API を使う同意がないので GitHub に接続せず、表示できるキャッシュもない。同意がないときの `sync` と `auth status`、同意したときとは別のアカウントのトークンになっている場合も含む |
 
 `--help` と `--version` は終了コード 0 で終わります。
 
@@ -238,7 +244,8 @@ error: the argument '--offline' cannot be used with '--no-cache'
 | `GHUSAGE_DATA_DIR` | キャッシュを置くデータディレクトリ(`--data-dir` が優先します) |
 | `GHUSAGE_MAX_AGE` | `--max-age` の既定値 |
 | `GHUSAGE_JOBS` | `--jobs` の既定値 |
-| `CI` | 設定されていると(空、`false`、`0` 以外)、アカウントの最初の同期と同じように、すべての同期で行数も取得します。`--no-diff-stats` で止められます |
+| `GHUSAGE_ALLOW_SYNC` | `1` にすると、`--yes` と同じように、確認せずにこの実行で GitHub API を使います |
+| `CI` | 設定されていると(空、`false`、`0` 以外)、確認せずに GitHub API を使い、アカウントの最初の同期と同じように、すべての同期で行数も取得します。行数は `--no-diff-stats` で止められます |
 | `GHUSAGE_API_URL` | GitHub Enterprise Server 向けの REST API のベース URL(既定は `https://api.github.com`)。GraphQL のエンドポイントもこれに合わせて変わり、URL が `/api/v3` で終わるときは `https://HOST/api/graphql`、それ以外は `<GHUSAGE_API_URL>/graphql` になります |
 | `GHUSAGE_GRAPHQL_URL` | GraphQL のエンドポイントの URL(`GHUSAGE_API_URL` から決まる URL より優先します) |
 | `GHUSAGE_LOG` | stderr に出す診断用ログのフィルター。`tracing` のフィルター構文で、`debug` や `ghusage_github=debug` のように書きます(既定は `warn`)。debug では GitHub へのリクエストを、GraphQL の操作名と、403/429 の応答ではレート制限のヘッダーとエラーメッセージと合わせて出力します。トークンは出力しません |

@@ -12,8 +12,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     long_about = "Analyze your GitHub activity: commits, pull requests, reviews, comments, issues \
 and everything that happens inside pull requests. Data is cached locally in SQLite.",
     after_help = "Exit codes: 0 success, 1 general error, 2 invalid arguments, 3 authentication \
-error, 4 API error, 5 cache error, 6 incomplete data with --require-complete.\n\nGlobal options \
-that a command does not use are ignored with a warning."
+error, 4 API error, 5 cache error, 6 incomplete data with --require-complete, 7 GitHub not \
+contacted without consent and nothing cached.\n\nBefore the first GitHub API request, ghusage asks \
+for consent in the terminal and remembers the answer per API host and credential source. Without \
+a terminal, pass --yes or set GHUSAGE_ALLOW_SYNC=1 (CI=true also allows it); otherwise only \
+cached data is shown.\n\nGlobal options that a command does not use are ignored with a warning."
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -58,6 +61,10 @@ pub(crate) struct GlobalArgs {
     /// Use only cached data; never contact GitHub.
     #[arg(long, global = true, conflicts_with = "no_cache")]
     pub offline: bool,
+    /// Allow this run to use the GitHub API without asking. The consent is
+    /// not remembered (also `GHUSAGE_ALLOW_SYNC=1`).
+    #[arg(short = 'y', long, global = true)]
+    pub yes: bool,
     /// Fetch fresh data into a temporary cache instead of the local cache.
     #[arg(long, global = true)]
     pub no_cache: bool,
@@ -185,6 +192,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: CacheCommand,
     },
+    /// Show the consent to use the GitHub API, or revoke it.
+    Consent {
+        #[command(subcommand)]
+        command: Option<ConsentCommand>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -240,6 +252,16 @@ pub(crate) struct SyncArgs {
 pub(crate) enum AuthCommand {
     /// Show which credentials are used and whether they work.
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ConsentCommand {
+    /// Withdraw the consent for the current API host and credential source.
+    Revoke {
+        /// Withdraw every stored consent.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
