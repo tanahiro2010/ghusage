@@ -1,5 +1,5 @@
-//! Only one search request is in flight at a time, while REST and GraphQL
-//! requests still run concurrently beside it.
+//! Only one search request is in flight at a time, retries included, while
+//! REST and GraphQL requests still run concurrently beside it.
 
 mod common;
 
@@ -126,4 +126,85 @@ async fn one_search_at_a_time_beside_concurrent_rest_and_graphql() {
         );
     }
     assert_eq!(client.stats().requests, (REQUESTS * 4) as u64);
+}
+
+/// Answers the first [`REQUESTS`] searches with a used-up `core` limit,
+/// then like [`Recorded`]; records the arrivals of the answered ones.
+struct LimitedAsCore {
+    ok: ResponseTemplate,
+    limited: Arc<Mutex<usize>>,
+    arrivals: Arc<Mutex<Vec<(Instant, String)>>>,
+}
+
+impl Respond for LimitedAsCore {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let mut limited = self.limited.lock().unwrap();
+        if *limited < REQUESTS {
+            *limited += 1;
+            let reset = jiff::Timestamp::now().as_second() + 1;
+            return ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+                .insert_header("x-ratelimit-resource", "core")
+                .set_body_json(json!({ "message": "API rate limit exceeded for user ID 1." }));
+        }
+        drop(limited);
+        self.arrivals
+            .lock()
+            .unwrap()
+            .push((Instant::now(), req.url.path().to_string()));
+        self.ok.clone().set_delay(DELAY)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn searches_retried_after_a_core_limit_stay_one_at_a_time() {
+    let server = MockServer::start().await;
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(path_regex("^/search/issues$"))
+        .respond_with(LimitedAsCore {
+            ok: ResponseTemplate::new(200).set_body_json(search_page(0, false, Vec::new())),
+            limited: Arc::new(Mutex::new(0)),
+            arrivals: arrivals.clone(),
+        })
+        .mount(&server)
+        .await;
+    let client = Arc::new(client_with(&server, |c| {
+        c.concurrency = 16;
+        c.max_attempts = 5;
+        c.backoff_base = Duration::from_millis(20);
+    }));
+    let jan1 = period("2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z");
+
+    let mut tasks = Vec::new();
+    for _ in 0..REQUESTS {
+        let c = client.clone();
+        tasks.push(tokio::spawn(async move {
+            c.search_issues(
+                &format!("involves:{LOGIN}"),
+                IssueKind::PullRequest,
+                jan1.start,
+                false,
+            )
+            .await
+            .map(|_| ())
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+
+    // The retries waited at the core gate, and still went out one at a time.
+    let arrivals = arrivals.lock().unwrap().clone();
+    let searches = arrivals_of(&arrivals, "/search/");
+    assert_eq!(searches.len(), REQUESTS);
+    for pair in searches.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= DELAY,
+            "a retried search was sent while another was in flight: {:?}",
+            pair[1] - pair[0]
+        );
+    }
+    assert_eq!(client.stats().rate_limit_waits, REQUESTS as u64);
 }

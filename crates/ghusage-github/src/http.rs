@@ -815,12 +815,14 @@ impl Transport {
         let graphql = operation.is_some();
         let max_attempts = self.config.max_attempts.max(1);
         let mut resource = self.resource(url, graphql);
+        // Fixed by the URL: a retry may wait at another resource's gate.
+        let search = resource == Resource::Search;
         let spacing = self.config.backoff_base.saturating_mul(2);
         let mut attempt: u32 = 0;
         let mut limited_in_a_row: u32 = 0;
         loop {
             attempt += 1;
-            let (permits, held, wave) = self.slot(resource, spacing).await?;
+            let (permits, held, wave) = self.slot(resource, search, spacing).await?;
             // Boxed to keep the futures of every request small.
             let decision = match Box::pin(
                 self.attempt(permits, &method, url, body, operation, held, validators),
@@ -965,11 +967,12 @@ impl Transport {
     /// wave the request is sent in. Fails without sending when the gate is
     /// stopped.
     ///
-    /// A search also takes the search slot, before the request slot, so
+    /// A `search` also takes the search slot, before the request slot, so
     /// that searches waiting for their turn hold no request slot.
     async fn slot(
         &self,
         resource: Resource,
+        search: bool,
         spacing: Duration,
     ) -> Result<(Permits<'_>, Duration, u64), ApiError> {
         let gate = self.gate(resource);
@@ -978,9 +981,10 @@ impl Transport {
         let mut waited = false;
         loop {
             waited |= gate.ready(spacing, &mut paced).await?;
-            let search = match resource {
-                Resource::Search => Some(self.search.acquire().await.map_err(shutting_down)?),
-                Resource::Core | Resource::Graphql => None,
+            let search_permit = if search {
+                Some(self.search.acquire().await.map_err(shutting_down)?)
+            } else {
+                None
             };
             let permit = self.semaphore.acquire().await.map_err(shutting_down)?;
             let turn = gate.take_turn(spacing, &mut paced)?;
@@ -990,11 +994,11 @@ impl Transport {
                 } else {
                     Duration::ZERO
                 };
-                return Ok((Permits(permit, search), held, wave));
+                return Ok((Permits(permit, search_permit), held, wave));
             }
             // Another request took the turn while this one waited for the
             // slot; give the slots back and wait for the next turn.
-            drop((permit, search));
+            drop((permit, search_permit));
         }
     }
 
