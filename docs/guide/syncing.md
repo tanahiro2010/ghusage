@@ -484,7 +484,9 @@ deleting a repository that was already in the account's cache.
 - A tenth of each rate limit is kept for the other tools that use the same
   token. Once a response reports that only that much is left (counting the
   requests still in flight, each GraphQL query at the highest cost of a
-  query seen so far), `ghusage` sends nothing more of that kind: if
+  query seen so far; the cost of a query is known only once it is
+  answered, so before the first answer it is taken as one point),
+  `ghusage` sends nothing more of that kind: if
   the reset is at most a minute away it waits for it, otherwise the
   remaining requests of that kind fail without being sent, and the data
   they would fetch is marked `partial` with a reason that names the rate

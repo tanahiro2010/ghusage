@@ -372,15 +372,6 @@ impl GateState {
 /// A request in flight, counted by its gate until it is answered.
 struct Sent<'a>(&'a RateLimitGate);
 
-impl Sent<'_> {
-    /// Answers a GraphQL query that cost `cost` points. The cost counts
-    /// before the query stops counting as in flight, so a request woken by
-    /// the answer already sees it.
-    fn answer(self, cost: u64) {
-        self.0.charge(cost);
-    }
-}
-
 impl Drop for Sent<'_> {
     fn drop(&mut self) {
         let mut s = self.0.state();
@@ -834,18 +825,14 @@ impl Transport {
         .map_err(|_| ApiError::InvalidResponse("failed to encode GraphQL request".into()))?;
         let url = self.graphql_url.clone();
         let operation = Some(graphql_operation(query).unwrap_or("anonymous"));
-        let (resp, sent) = self
-            .exchange(Method::POST, &url, Some(&body), operation, None)
+        let resp = self
+            .send(Method::POST, &url, Some(&body), operation, None)
             .await?;
         let value = parse_json(&resp.body, &url)?;
         if !value.is_object() {
             return Err(ApiError::InvalidResponse(
                 "GraphQL response is not an object".into(),
             ));
-        }
-        if let Some(cost) = graphql_cost(&value) {
-            self.with_stats(|s| s.graphql_points += cost);
-            sent.answer(cost);
         }
         serde_json::from_value::<GraphqlResponse>(value)
             .map_err(|e| ApiError::InvalidResponse(format!("GraphQL response: {e}")))
@@ -904,21 +891,6 @@ impl Transport {
         operation: Option<&str>,
         validators: Option<&Validators>,
     ) -> Result<RawResponse, ApiError> {
-        let (resp, _sent) = self
-            .exchange(method, url, body, operation, validators)
-            .await?;
-        Ok(resp)
-    }
-
-    /// [`Self::send`], returning the request still counted as in flight.
-    async fn exchange(
-        &self,
-        method: Method,
-        url: &Url,
-        body: Option<&[u8]>,
-        operation: Option<&str>,
-        validators: Option<&Validators>,
-    ) -> Result<(RawResponse, Sent<'_>), ApiError> {
         if !self.config.allow_requests {
             return Err(ApiError::NotAllowed);
         }
@@ -968,13 +940,18 @@ impl Transport {
                 if r.not_modified {
                     self.gate(resource).refund();
                 }
+                if let Some(cost) = graphql.then(|| body_graphql_cost(&r.body)).flatten() {
+                    self.with_stats(|s| s.graphql_points += cost);
+                    self.gate(Resource::Graphql).charge(cost);
+                }
             }
-            // The request stops counting as in flight once the quota it
-            // reports is known, and a GraphQL query once its cost is.
+            // Answered, once the quota it reports and the cost of a GraphQL
+            // query are known.
+            drop(sent);
             match decision {
                 Decision::Done(r) => {
                     self.gate(resource).succeeded(wave);
-                    return Ok((r, sent));
+                    return Ok(r);
                 }
                 Decision::Fail(e) => return Err(e),
                 Decision::GiveUp {
@@ -988,7 +965,6 @@ impl Transport {
                     error,
                     rate_limit: None,
                 } => {
-                    drop(sent);
                     limited_in_a_row = 0;
                     if attempt >= max_attempts {
                         return Err(error);
@@ -1002,7 +978,6 @@ impl Transport {
                     error,
                     rate_limit: Some(wait),
                 } => {
-                    drop(sent);
                     limited_in_a_row += 1;
                     // The wave counts only at the gate it was taken from.
                     let wave = (wait.resource == resource).then_some(wave);
@@ -1517,6 +1492,28 @@ fn graphql_cost(response: &Value) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
+/// [`graphql_cost`] read from a response body, without the rest of it.
+fn body_graphql_cost(body: &[u8]) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Response {
+        data: Option<Data>,
+    }
+    #[derive(Deserialize)]
+    struct Data {
+        #[serde(rename = "rateLimit")]
+        rate_limit: Option<RateLimit>,
+    }
+    #[derive(Deserialize)]
+    struct RateLimit {
+        cost: Option<u64>,
+    }
+    serde_json::from_slice::<Response>(body)
+        .ok()?
+        .data?
+        .rate_limit?
+        .cost
+}
+
 /// The `type` and `code` of each error in a GraphQL response, for the
 /// debug log: `NOT_FOUND`, or `RATE_LIMIT/graphql_rate_limit` with a code.
 /// Messages are left out, as they can name private repositories.
@@ -1611,7 +1608,6 @@ pub(crate) fn parse_time(s: &str) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::task::Poll;
 
     #[test]
     fn next_link_is_found_among_others() {
@@ -1890,23 +1886,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_woken_by_an_answer_sees_the_cost_of_the_query() {
-        let g = RateLimitGate::new(Resource::Graphql, None);
-        // 100 points above the reserve of 500.
-        g.observe(&quota_headers(600, 600));
-        let mut paced = false;
-        let mut take = || g.take_turn(Duration::ZERO, &mut paced).unwrap().unwrap().1;
-        take().answer(50);
-        let first = take();
-        let _second = take();
-        let mut paced = false;
-        let ready = g.ready(Duration::ZERO, &mut paced);
-        tokio::pin!(ready);
-        assert!(futures::poll!(ready.as_mut()).is_pending());
-        first.answer(200);
+    async fn a_request_after_a_graphql_response_sees_the_cost_of_the_query() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let reset = Timestamp::now().as_second() + 600;
+        // 150 points above the reserve of 500, less than the query cost.
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-ratelimit-limit", "5000")
+                    .insert_header("x-ratelimit-remaining", "650")
+                    .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+                    .set_body_json(serde_json::json!({"data": {"rateLimit": {"cost": 200}}})),
+            )
+            .mount(&server)
+            .await;
+        let config = ClientConfig {
+            graphql_url: format!("{}/graphql", server.uri()),
+            ..ClientConfig::default()
+        };
+        let t = Transport::new(None, config).unwrap();
+        let url = t.graphql_url.clone();
+        t.send(Method::POST, &url, Some(b"{}"), Some("q"), None)
+            .await
+            .unwrap();
+        // Before the caller reads the response, a new query is held back.
         assert!(matches!(
-            futures::poll!(ready),
-            Poll::Ready(Err(ApiError::QuotaReserve { .. }))
+            turn(t.gate(Resource::Graphql)),
+            Err(ApiError::QuotaReserve { .. })
         ));
     }
 
