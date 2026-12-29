@@ -82,7 +82,10 @@ jobs:
       matrix:
         include:
           - { os: macos-15, target: aarch64-apple-darwin, bin: ghusage }
-          - { os: macos-15-intel, target: x86_64-apple-darwin, bin: ghusage }
+          # Cross-compiled on Apple Silicon, which builds faster than the
+          # Intel runner; the smoke test runs it under Rosetta and the npm
+          # install job below runs it on Intel.
+          - { os: macos-15, target: x86_64-apple-darwin, bin: ghusage }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, bin: ghusage }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, bin: ghusage }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, bin: ghusage.exe }
