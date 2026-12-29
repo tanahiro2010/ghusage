@@ -122,7 +122,7 @@ ghusage auth status
 ```text
 Logged in as octocat (credentials from gh auth token)
   token scopes: gist, read:org, repo
-  rate limit: core 4998/5000 (resets 2026-11-21T11:02:13+00:00), search 30/30, graphql 4990/5000
+  rate limit: core 4998/5000 (resets 2026-11-21T11:02:13+00:00), search 30/30, graphql 4990/5000 (resets 2026-11-21T10:48:52+00:00, from GraphQL)
 ```
 
 `auth status` は GitHub に接続するので、初めて実行したときは、その前に GitHub API を使ってよいかを確認します([最初の同期](#first-sync)を参照)。

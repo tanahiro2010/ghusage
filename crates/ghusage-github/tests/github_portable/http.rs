@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::common::*;
-use ghusage_github::{ApiError, ClientConfig, GitHubClient};
+use ghusage_github::{ApiError, ClientConfig, GitHubClient, GraphqlQuotaSource};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use wiremock::matchers::{bearer_token, header, header_exists, method, path};
+use wiremock::matchers::{bearer_token, body_string_contains, header, header_exists, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 fn user_body() -> serde_json::Value {
@@ -603,7 +603,99 @@ async fn rate_limit_resources_are_reported() {
     assert_eq!(r.core_limit, 5000);
     assert_eq!(r.core_reset.as_second(), 1_700_000_000);
     assert_eq!(r.search_limit, 30);
+    // Without an answer to the GraphQL query, `/rate_limit` is all there is.
     assert_eq!(r.graphql_remaining, 4993);
+    assert_eq!(r.graphql_source, GraphqlQuotaSource::RateLimit);
+}
+
+/// `/rate_limit` with far more GraphQL points left than GraphQL reports.
+async fn mount_rate_limit_endpoint(server: &MockServer) {
+    Mock::given(path("/rate_limit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resources": {
+                "core": { "limit": 5000, "remaining": 4999, "reset": 1_700_000_000 },
+                "search": { "limit": 30, "remaining": 30, "reset": 1_700_000_060 },
+                "graphql": { "limit": 5000, "remaining": 3687, "reset": 1_700_000_000 }
+            }
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn rate_limit_queries(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| String::from_utf8_lossy(&r.body).contains("query RateLimit"))
+        .count()
+}
+
+#[tokio::test]
+async fn graphql_quota_comes_from_a_graphql_rate_limit_query() {
+    let server = MockServer::start().await;
+    mount_rate_limit_endpoint(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query RateLimit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(gql_data(json!({
+            "rateLimit": {
+                "cost": 1, "limit": 5000, "remaining": 1004, "resetAt": "2023-11-14T22:13:20Z"
+            }
+        }))))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let r = client(&server).rate_limit().await.unwrap();
+    assert_eq!(r.core_remaining, 4999);
+    assert_eq!(r.search_remaining, 30);
+    assert_eq!(r.graphql_remaining, 1004);
+    assert_eq!(r.graphql_limit, 5000);
+    assert_eq!(r.graphql_reset.as_second(), 1_700_000_000);
+    assert_eq!(r.graphql_source, GraphqlQuotaSource::Graphql);
+}
+
+#[tokio::test]
+async fn graphql_quota_reuses_the_latest_graphql_response_without_a_query() {
+    let server = MockServer::start().await;
+    mount_rate_limit_endpoint(&server).await;
+    let repo = gql_repo("R_widget", user("acme"), "widget", "PUBLIC", false);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-remaining", "1004")
+                .insert_header("x-ratelimit-reset", "1700000000")
+                .set_body_json(gql_data(json!({ "repository": repo }))),
+        )
+        .mount(&server)
+        .await;
+    let c = client(&server);
+    c.repository("acme", "widget").await.unwrap();
+    let r = c.rate_limit().await.unwrap();
+    assert_eq!(r.graphql_remaining, 1004);
+    assert_eq!(r.graphql_reset.as_second(), 1_700_000_000);
+    assert_eq!(r.graphql_source, GraphqlQuotaSource::Graphql);
+    assert_eq!(rate_limit_queries(&server).await, 0);
+}
+
+#[tokio::test]
+async fn graphql_quota_falls_back_to_rate_limit_when_the_query_fails() {
+    let server = MockServer::start().await;
+    mount_rate_limit_endpoint(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "errors": [{ "message": "Something went wrong" }]
+        })))
+        .mount(&server)
+        .await;
+    let r = client(&server).rate_limit().await.unwrap();
+    assert_eq!(r.graphql_remaining, 3687);
+    assert_eq!(r.graphql_source, GraphqlQuotaSource::RateLimit);
+    assert_eq!(rate_limit_queries(&server).await, 1);
 }
 
 /// The answer GitHub gives once the hourly GraphQL limit is used up: 200

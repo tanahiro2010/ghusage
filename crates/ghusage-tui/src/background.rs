@@ -109,12 +109,13 @@ fn sync_blocking(
             .map_err(|e| e.to_string())?;
         if let Some(r) = session.rate_limit().await.map_err(|e| e.to_string())? {
             drop(tx.send(SyncMsg::RateLimit(format!(
-                "core {}/{} (resets {}), graphql {}/{}, search {}/{}",
+                "core {}/{} (resets {}), graphql {}/{} ({}), search {}/{}",
                 r.core_remaining,
                 r.core_limit,
                 r.core_reset.strftime("%Y-%m-%d %H:%M UTC"),
                 r.graphql_remaining,
                 r.graphql_limit,
+                r.graphql_source.describe(),
                 r.search_remaining,
                 r.search_limit
             ))));

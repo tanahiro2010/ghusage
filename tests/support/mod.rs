@@ -1621,6 +1621,17 @@ pub(crate) async fn mount_accounts(server: &MockServer, worlds: &[World]) {
         })))
         .mount(server)
         .await;
+    // GraphQL reports fewer points left than `/rate_limit`, as GitHub can.
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query RateLimit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "rateLimit": {
+                "cost": 1, "limit": 5000, "remaining": 1004, "resetAt": "2100-01-01T00:00:00Z"
+            } }
+        })))
+        .mount(server)
+        .await;
     for w in worlds {
         Mock::given(method("GET"))
             .and(path("/search/commits"))

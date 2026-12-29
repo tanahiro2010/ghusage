@@ -2,7 +2,7 @@ use jiff::Timestamp;
 
 use crate::error::Result;
 use crate::session::{SessionConfig, session_credentials};
-use ghusage_github::GitHubClient;
+use ghusage_github::{GitHubClient, GraphqlQuotaSource};
 
 /// Rate limit data included in authentication status output.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -21,6 +21,10 @@ pub struct RateLimit {
     pub graphql_remaining: u64,
     /// GraphQL point limit.
     pub graphql_limit: u64,
+    /// GraphQL reset time.
+    pub graphql_reset: Timestamp,
+    /// Where the GraphQL quota comes from.
+    pub graphql_source: GraphqlQuotaSource,
 }
 
 /// Authenticated user information and optional rate limit details.
@@ -55,6 +59,8 @@ pub async fn auth_status(cfg: &SessionConfig) -> Result<AuthStatus> {
         search_limit: r.search_limit,
         graphql_remaining: r.graphql_remaining,
         graphql_limit: r.graphql_limit,
+        graphql_reset: r.graphql_reset,
+        graphql_source: r.graphql_source,
     });
     Ok(AuthStatus {
         source,

@@ -318,6 +318,33 @@ pub struct RateLimitInfo {
     pub graphql_remaining: u64,
     /// GraphQL point limit.
     pub graphql_limit: u64,
+    /// Time the GraphQL quota resets.
+    pub graphql_reset: Timestamp,
+    /// Where the GraphQL quota comes from.
+    pub graphql_source: GraphqlQuotaSource,
+}
+
+/// Where [`RateLimitInfo`] reads the GraphQL quota from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphqlQuotaSource {
+    /// A GraphQL response: the latest one this client received, or a
+    /// `rateLimit` query.
+    Graphql,
+    /// `GET /rate_limit`, used only when the GraphQL query failed. It can
+    /// report far more points left than GraphQL responses do.
+    RateLimit,
+}
+
+impl GraphqlQuotaSource {
+    /// A short note for text output.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Graphql => "from GraphQL",
+            Self::RateLimit => "from /rate_limit",
+        }
+    }
 }
 
 /// What is left of one rate limit, as the latest response of this client
@@ -463,6 +490,14 @@ struct RateResource {
     reset: Option<i64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct GqlRateLimit {
+    limit: Option<u64>,
+    remaining: Option<u64>,
+    reset_at: Option<String>,
+}
+
 impl GitHubClient {
     /// `credentials` is `None` only for unauthenticated public access.
     /// `config.concurrency` is clamped to 1..=16 and `config.max_attempts`
@@ -571,7 +606,12 @@ impl GitHubClient {
         })
     }
 
-    /// Fetches current rate-limit information for the API resources.
+    /// Fetches current rate-limit information for the API resources: core
+    /// and search from `GET /rate_limit`, GraphQL from the latest GraphQL
+    /// response of this client or, when there was none, a `rateLimit`
+    /// query. `/rate_limit` can report far more GraphQL points left than
+    /// GraphQL responses do, so it is used for GraphQL only when the query
+    /// fails.
     pub async fn rate_limit(&self) -> Result<RateLimitInfo, ApiError> {
         let url = self.transport.rest_url(&["rate_limit"], &[]);
         let (value, _) = self.transport.get_json(&url).await?;
@@ -581,18 +621,62 @@ impl GitHubClient {
         let get = |name: &str| -> RateResource { gql::from_value(resources.get(name)) };
         let core = get("core");
         let search = get("search");
-        let graphql = get("graphql");
+        let reset = |r: &RateResource| {
+            r.reset
+                .and_then(|r| Timestamp::from_second(r).ok())
+                .unwrap_or_else(Timestamp::now)
+        };
+        let (graphql, graphql_source) = match self.graphql_quota().await {
+            Ok(quota) => (quota, GraphqlQuotaSource::Graphql),
+            Err(e @ (ApiError::Unauthorized | ApiError::NotAllowed)) => return Err(e),
+            Err(_) => {
+                let graphql = get("graphql");
+                let quota = RateLimitSnapshot {
+                    resource: "graphql",
+                    remaining: graphql.remaining.unwrap_or(0),
+                    limit: graphql.limit.unwrap_or(0),
+                    reset_at: reset(&graphql),
+                };
+                (quota, GraphqlQuotaSource::RateLimit)
+            }
+        };
         Ok(RateLimitInfo {
             core_remaining: core.remaining.unwrap_or(0),
             core_limit: core.limit.unwrap_or(0),
-            core_reset: core
-                .reset
-                .and_then(|r| Timestamp::from_second(r).ok())
-                .unwrap_or_else(Timestamp::now),
+            core_reset: reset(&core),
             search_remaining: search.remaining.unwrap_or(0),
             search_limit: search.limit.unwrap_or(0),
-            graphql_remaining: graphql.remaining.unwrap_or(0),
-            graphql_limit: graphql.limit.unwrap_or(0),
+            graphql_remaining: graphql.remaining,
+            graphql_limit: graphql.limit,
+            graphql_reset: graphql.reset_at,
+            graphql_source,
+        })
+    }
+
+    /// What is left of the GraphQL rate limit: as the latest GraphQL
+    /// response reported it, or else from a `rateLimit` query.
+    async fn graphql_quota(&self) -> Result<RateLimitSnapshot, ApiError> {
+        if let Some(seen) = self
+            .rate_limits()
+            .into_iter()
+            .find(|r| r.resource == "graphql")
+        {
+            return Ok(seen);
+        }
+        let resp = self
+            .transport
+            .graphql(queries::RATE_LIMIT, serde_json::json!({}))
+            .await?;
+        let Some(rate) = resp.data.as_ref().and_then(|d| d.get("rateLimit")) else {
+            return Err(gql::failure(&resp.errors, "rateLimit"));
+        };
+        let rate: GqlRateLimit = gql::from_value(Some(rate));
+        let missing = |f: &str| ApiError::InvalidResponse(format!("rateLimit is missing `{f}`"));
+        Ok(RateLimitSnapshot {
+            resource: "graphql",
+            remaining: rate.remaining.ok_or_else(|| missing("remaining"))?,
+            limit: rate.limit.ok_or_else(|| missing("limit"))?,
+            reset_at: gql::time(&rate.reset_at).ok_or_else(|| missing("resetAt"))?,
         })
     }
 

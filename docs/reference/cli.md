@@ -218,7 +218,13 @@ ok   offline: GitHub checks skipped
 ### `auth status`
 
 Shows the login, the credential source, token scopes (when reported) and rate
-limits. Fails with exit code 3 if no credentials are found or GitHub rejects
+limits. The core and search limits come from `GET /rate_limit`. The GraphQL
+limit comes from a GraphQL `rateLimit` query, which costs one point, because
+`GET /rate_limit` can report far more GraphQL points left than GraphQL
+requests get; only when that query fails does it come from `/rate_limit`, and
+the output says which (`from GraphQL` or `from /rate_limit`). `doctor` and the
+terminal UI show the GraphQL limit the same way; after a sync the terminal UI
+uses what the last GraphQL response reported, without another query. Fails with exit code 3 if no credentials are found or GitHub rejects
 them, with exit code 7 without consent to use the GitHub API, and with exit
 code 2 with `--offline`.
 
