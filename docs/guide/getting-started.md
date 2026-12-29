@@ -158,7 +158,7 @@ ghusage auth status
 ```text
 Logged in as octocat (credentials from gh auth token)
   token scopes: gist, read:org, repo
-  rate limit: core 4998/5000 (resets 2026-11-21T11:02:13+00:00), search 30/30, graphql 4990/5000
+  rate limit: core 4998/5000 (resets 2026-11-21T11:02:13+00:00), search 30/30, graphql 4990/5000 (resets 2026-11-21T10:48:52+00:00, from GraphQL)
 ```
 
 `auth status` contacts GitHub, so on the first run it first asks whether

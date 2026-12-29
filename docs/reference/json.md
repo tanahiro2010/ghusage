@@ -367,8 +367,11 @@ request's life (opened, commits, force pushes, ..., merged, closed, reopened).
 
 `authenticated`, `source`, `login`, `id`, `scopes` (array or `null`),
 `rate_limit` (`core_remaining`, `core_limit`, `core_reset`,
-`search_remaining`, `search_limit`, `graphql_remaining`, `graphql_limit`, or
-`null`).
+`search_remaining`, `search_limit`, `graphql_remaining`, `graphql_limit`,
+`graphql_reset`, `graphql_source`, or `null`). `graphql_source` is `graphql`
+when the GraphQL values come from GraphQL (a `rateLimit` query) and
+`rate_limit` when that query failed and they come from `GET /rate_limit`
+instead.
 
 ### cache status
 

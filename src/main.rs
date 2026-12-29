@@ -1132,14 +1132,16 @@ async fn auth_status_cmd(g: &GlobalArgs) -> Result<i32> {
         if let Some(r) = status.rate_limit {
             let _ = writeln!(
                 o,
-                "  rate limit: core {}/{} (resets {}), search {}/{}, graphql {}/{}",
+                "  rate limit: core {}/{} (resets {}), search {}/{}, graphql {}/{} (resets {}, {})",
                 r.core_remaining,
                 r.core_limit,
                 r.core_reset.strftime("%Y-%m-%dT%H:%M:%S%.f%:z"),
                 r.search_remaining,
                 r.search_limit,
                 r.graphql_remaining,
-                r.graphql_limit
+                r.graphql_limit,
+                r.graphql_reset.strftime("%Y-%m-%dT%H:%M:%S%.f%:z"),
+                r.graphql_source.describe()
             );
         }
         print_stdout(&o)?;
