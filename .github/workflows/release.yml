@@ -135,13 +135,32 @@ jobs:
             npm publish "./$f" --access public
           }
           platforms=()
+          files=()
           for f in tgz/*.tgz; do
             case "$f" in "tgz/ghusage-$v.tgz") continue ;; esac
             platforms+=("$(field "$f" name)")
-            publish "$f"
+            files+=("$f")
           done
           if [ "${#platforms[@]}" -ne 6 ]; then
             echo "expected 6 platform packages, found ${#platforms[@]}: ${platforms[*]}" >&2
+            exit 1
+          fi
+          # The platform packages do not depend on each other, so publish them
+          # at the same time and fail if any of them failed.
+          pids=()
+          for f in "${files[@]}"; do
+            publish "$f" &
+            pids+=("$!")
+          done
+          failed=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "Publishing ${platforms[$i]}@$v failed." >&2
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "Not publishing ghusage@$v." >&2
             exit 1
           fi
 
