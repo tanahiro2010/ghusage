@@ -201,12 +201,20 @@ the API does not keep cannot be recovered later:
 - With `--user`, another user's activity is limited to repositories your
   token can see. Ownership for other users is based on the repository owner
   only.
+- [Consent](../guide/syncing.md#consent-before-the-first-request) is stored
+  per API host and credential source, not per token. A new token in the
+  same place uses the stored consent; a token of another account is asked
+  about again, unless `--yes`, `GHUSAGE_ALLOW_SYNC=1` or `CI` allows the run.
 
 ## Rate limits and network
 
 - GitHub's REST, search and GraphQL rate limits apply. Search is limited to
   30 requests per minute for authenticated users, so large first syncs
-  over long periods take time.
+  over long periods take time. Search requests are sent one at a time.
+- The request estimate shown before a
+  [large sync](../guide/syncing.md#large-syncs) is rough. The real number
+  depends on how active you were and how many repositories you have, and
+  the requests count against the rate limits shared with your other tools.
 - When the primary rate limit is exhausted, `ghusage` waits for the reset if
   it is at most 15 minutes away; otherwise the search or request fails with
   an API error. A data kind (pull requests, commits or issues) whose search

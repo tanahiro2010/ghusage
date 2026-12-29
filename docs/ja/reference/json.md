@@ -334,6 +334,10 @@ ghusage prs --format csv > prs.csv
 
 `path`、`file_size_bytes`、`schema_version`、`account`、`repositories`、`pull_requests`、`issues`、`events`、`last_sync`(`started_at`、`finished_at`、`status`、`message`、または `null`。`status` は `running`、`success`、`partial`(終わったが一部のデータが足りない)、`incomplete`(1 つの種類のデータが丸ごと失敗し、ほかは終わった)、`failed` のどれか)、`coverage_last_30_days`([CoverageSummary](#coveragesummary) の配列)。
 
+### consent
+
+`path`(同意のファイル)、`current`(今の API ホストと認証情報の取得元についての `api_base`、`source`、`consented`。`--offline` のときと認証情報が見つからないときは `null`)、`entries`(保存されている同意ごとに 1 つ。`api_base`、`source`(`gh`、`GH_TOKEN`、`GITHUB_TOKEN`、`token-file:<パス>` のどれか)、`policy_version`、`consented_at`、`account`(`login` とノードの `id`。最初のリクエストで確かめる前は `null`))。`consent revoke` はテキストだけを出力します。
+
 ## CSV
 
 CSV の出力は、コマンドごとにヘッダー行付きの平らな表が1つです。不明な値は空のセルになり、ゼロは `0` と書きます。タイムスタンプは UTC の RFC 3339 形式です。真偽値は `true` / `false` です。自由記述のテキスト(タイトル、詳細)からは制御文字を取り除きます。また、先頭が `=`、`+`、`-`、`@` のときは前に `'` を付け、表計算ソフトが数式として評価しないようにします。

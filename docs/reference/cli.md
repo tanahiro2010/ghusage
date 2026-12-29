@@ -31,6 +31,8 @@ before or after the command (`ghusage --since 30d daily` and
 | `auth status` | Show which credentials are used and whether they work | |
 | `cache status` | Show cache location, size, last sync and coverage | |
 | `cache clear` | Delete all cached GitHub data (credentials are not affected) | |
+| `consent` | Show the stored consents to use the GitHub API | |
+| `consent revoke` | Withdraw the consent for the current API host and credential source (`--all`: every consent) | |
 
 "Last 7 days" means today and the 6 days before it, starting at local
 midnight and ending now. "Last 8 weeks" starts on the Monday 7 weeks before
@@ -41,8 +43,9 @@ months before the current one. See [Periods and time zones](./time.md).
 
 `overview`, `daily`, `weekly`, `monthly`, `yearly`, `repos`, `prs`, `reviews`,
 `comments`, `issues` and `commits` sync missing ranges of the period (unless
-`--offline`), then print the report followed by its coverage. See the
-[metric definitions](./metrics.md) for what each number means.
+`--offline`, or there is no [consent](../guide/syncing.md#consent-before-the-first-request)
+to use the GitHub API), then print the report followed by its coverage. See
+the [metric definitions](./metrics.md) for what each number means.
 
 - `overview`: the summary of the period and the top 5 repositories.
 - `daily` / `weekly` / `monthly` / `yearly`: one row per calendar bucket and a total
@@ -176,6 +179,11 @@ Fetches the period into the cache. Without `--full`, only ranges that are not
 yet complete are fetched; `--full` refetches the whole period. Cannot be
 combined with `--offline`. See [Syncing and the cache](../guide/syncing.md).
 
+Without consent, or when a [large sync](../guide/syncing.md#large-syncs) is
+not allowed, `sync` sends nothing and exits with code 7. After every sync,
+and after a failed one that sent requests, an `API usage:` line on stderr
+shows the requests per rate limit and what is left of each.
+
 | Option | Description |
 |---|---|
 | `--full` | Refetch the whole period instead of only missing ranges |
@@ -197,6 +205,8 @@ Opens the interactive terminal UI. See [Terminal UI](../guide/tui.md).
 Checks that the cache can be opened and passes an integrity check, shows the
 last sync, and (unless `--offline`) that credentials are found, accepted by
 GitHub, and that rate limit is left. Exits with 1 if any check fails.
+Without consent to use the GitHub API, it only checks that credentials are
+found and skips the checks that contact GitHub.
 
 ```text
 $ ghusage doctor --offline
@@ -209,7 +219,8 @@ ok   offline: GitHub checks skipped
 
 Shows the login, the credential source, token scopes (when reported) and rate
 limits. Fails with exit code 3 if no credentials are found or GitHub rejects
-them.
+them, with exit code 7 without consent to use the GitHub API, and with exit
+code 2 with `--offline`.
 
 ### `consent` / `consent revoke`
 
@@ -219,7 +230,9 @@ with the account it was confirmed for. `consent revoke` withdraws the consent
 for the current API host and credential source, so the next run asks again;
 `consent revoke --all` withdraws every stored consent. With `--offline`,
 `consent` does not mark the current credentials and `consent revoke` needs
-`--all`, because finding the current credentials may run `gh`. See
+`--all`, because finding the current credentials may run `gh`; without it
+`consent revoke --offline` exits with code 2. `consent --format json` prints
+the same as JSON (see [JSON output](./json.md#consent)). See
 [Consent](../guide/syncing.md#consent-before-the-first-request).
 
 ### `cache status` / `cache clear`
@@ -249,7 +262,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `--ownership <owned\|external>` | Only repositories you own, or only other repositories |
 | `--user <USER>` | Analyze another user's activity (limited to what your token can see) |
 | `--format <table\|json\|csv\|markdown>` | Output format (default `table`). `csv` is only available for reports and `pr`; `sync`, `doctor`, `auth`, `cache` and `tui` reject it with exit code 2. `markdown` is only available for `overview`, `daily`, `weekly`, `monthly`, `yearly` and `repos` (see [Profile README](../guide/profile-readme.md)); like JSON and CSV it hides private repository names unless `--include-private` is given |
-| `--offline` | Use only cached data; never contact GitHub |
+| `--offline` | Use only cached data; never contact GitHub, even with `--yes`, `GHUSAGE_ALLOW_SYNC=1` or `CI` |
 | `-y`, `--yes` | Allow this run to use the GitHub API without asking, also for a [large sync](../guide/syncing.md#large-syncs); the consent is not remembered (also `GHUSAGE_ALLOW_SYNC=1`). `--offline` still wins |
 | `--no-cache` | Fetch fresh data into a temporary cache instead of the local cache |
 | `--require-complete` | Exit with code 6 if any data for the period is incomplete |
@@ -302,12 +315,12 @@ continues.
 |---|---|
 | `0` | Success |
 | `1` | General error (for example: no cached account in offline mode, pull request not in the cache, a failed `doctor` check, terminal error) |
-| `2` | Invalid arguments (unknown option or value, invalid date or time zone, empty period, invalid pull request URL, unknown event type, `sync --offline`, `--format csv` or `--format markdown` on a command without that output) |
+| `2` | Invalid arguments (unknown option or value, invalid date or time zone, empty period, invalid pull request URL, unknown event type, `sync --offline`, `auth status --offline`, `consent revoke --offline` without `--all`, an invalid `--api-budget`, `--format csv` or `--format markdown` on a command without that output) |
 | `3` | Authentication error (no credentials, unusable token file, token rejected by GitHub) |
 | `4` | GitHub API error (network, rate limit, server errors); also `sync` when some data could not be fetched completely. Report commands do not fail when GitHub is unreachable and an account is cached: they warn and show cached data |
 | `5` | Cache error (cannot create or open the database, corrupt or too-new database, another sync is running) |
 | `6` | Incomplete data with `--require-complete` (the report is still printed) |
-| `7` | GitHub was not contacted because there is no consent to use the GitHub API, and nothing to show is cached; also `sync` and `auth status` without consent, a token that now belongs to another account than the one consent was given for, an account that cannot be recorded with the consent, and a [large sync](../guide/syncing.md#large-syncs) that was not allowed |
+| `7` | GitHub was not contacted because there is no consent to use the GitHub API, and nothing to show is cached; also `sync` and `auth status` without consent, a token that now belongs to another account than the one consent was given for, an account that cannot be recorded with the consent, and a [large sync](../guide/syncing.md#large-syncs) that was not allowed. See [Scripts, cron and CI](../guide/syncing.md#scripts-cron-and-ci) |
 
 `--help` and `--version` exit with 0.
 

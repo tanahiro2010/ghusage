@@ -18,6 +18,18 @@ On the very first run with an empty cache, `ghusage tui` contacts GitHub once
 to find out who you are before the UI opens. With `--offline` and an empty
 cache it fails unless `--user` is given.
 
+Inside the UI, ghusage cannot ask questions, so it asks before the screen
+opens: for [consent](./syncing.md#consent-before-the-first-request) on the
+first run, and for a [large sync](./syncing.md#large-syncs) when more than
+90 days of the starting period are not cached yet. The periods you can pick
+inside the UI never exceed 90 days. With a stored consent it also checks
+before the screen opens that the token still belongs to the same account.
+Without consent (refused, or no terminal and none of `--yes`,
+`GHUSAGE_ALLOW_SYNC=1` or `CI=true`), or when a large sync is refused, the UI
+opens on the cache with a note: there is no background sync, `r` only
+reloads from the cache, and commits that are not cached cannot be shown.
+When nothing is cached, `ghusage tui` exits with code 7 instead.
+
 The global options `--since`, `--until`, `--timezone`, `--repo`, `--owner`,
 `--visibility`, `--ownership`, `--user`, `--public-only`, `--commit-date`,
 `--data-dir` and `--jobs` apply. Unlike JSON and CSV output, the UI

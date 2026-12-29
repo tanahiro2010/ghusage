@@ -12,6 +12,9 @@
   rejected so the token cannot be forwarded elsewhere.
 - Opening a link from the terminal UI (`o`) hands a `https://github.com` URL
   to your browser.
+- Nothing is sent until you have allowed ghusage to use the GitHub API,
+  either in the terminal or with `--yes`, `GHUSAGE_ALLOW_SYNC=1` or `CI`
+  (see [Consent](../guide/syncing.md#consent-before-the-first-request)).
 - With `--offline`, nothing is sent at all.
 
 ## What is stored locally
@@ -42,6 +45,17 @@ they are stored under a hash of the token, never the token itself.
   file remains). Deleting the data directory removes everything.
 - `--no-cache` keeps fetched data in memory only for the duration of one
   command.
+
+### Consent file
+
+Your answer to the consent question is stored in `consent.json` in the data
+directory, with the same permissions as the database. Each entry holds the
+API URL, the credential source (`gh`, `GH_TOKEN`, `GITHUB_TOKEN`, or the path
+of the token file), the version of the consent text you agreed to, when you
+agreed, and the login and node ID of the account the first request
+confirmed. The token is not stored. `--yes`, `GHUSAGE_ALLOW_SYNC=1` and `CI`
+store nothing. `ghusage consent` shows the entries and
+`ghusage consent revoke` removes them.
 
 ## Exports
 

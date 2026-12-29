@@ -161,6 +161,9 @@ Logged in as octocat (credentials from gh auth token)
   rate limit: core 4998/5000 (resets 2026-11-21T11:02:13+00:00), search 30/30, graphql 4990/5000
 ```
 
+`auth status` contacts GitHub, so on the first run it first asks whether
+ghusage may use the GitHub API (see [First sync](#first-sync)).
+
 ## First sync
 
 ```sh
@@ -175,15 +178,23 @@ ghusage sync --since 2026-01-01
 ```
 
 Before the first request, ghusage asks in the terminal whether it may use the
-GitHub API, and remembers the answer. In scripts and CI, pass `--yes` or set
-`GHUSAGE_ALLOW_SYNC=1` (`CI=true` also allows it). See
-[Consent](./syncing.md#consent-before-the-first-request).
+GitHub API, and remembers the answer. Only `y` or `yes` allows it. In scripts
+and CI, pass `--yes` or set `GHUSAGE_ALLOW_SYNC=1` (`CI=true` also allows
+it). See [Consent](./syncing.md#consent-before-the-first-request).
+
+When more than 90 days of the period are not cached yet, as with
+`--since 2026-01-01` above or the first `monthly` and `yearly` reports,
+ghusage asks again with an estimate of the requests before it starts. See
+[Large syncs](./syncing.md#large-syncs).
 
 The first sync of a busy account can take a while; later syncs only fetch
 what is missing or changed. See [Syncing and the cache](./syncing.md).
 
-You do not have to run `sync` first: report commands fetch missing ranges
-automatically. Running it explicitly lets you see progress and the result.
+You do not have to run `sync` first: once you have allowed it, report
+commands fetch missing ranges automatically. Running it explicitly lets you
+see progress and the result. Every sync ends with an `API usage:` line on
+stderr that shows how many requests it sent and what is left of each rate
+limit.
 
 ## Reports
 
@@ -247,6 +258,17 @@ ghusage overview --format json --require-complete || echo "data incomplete"
 
 JSON and CSV hide private repository names and titles unless you pass
 `--include-private`. See [JSON and CSV output](../reference/json.md).
+
+A script or cron job has no terminal to answer the consent question, so it
+does not contact GitHub unless it passes `--yes` or sets
+`GHUSAGE_ALLOW_SYNC=1`:
+
+```sh
+ghusage weekly --format json --yes > weekly.json
+```
+
+See [Scripts, cron and CI](./syncing.md#scripts-cron-and-ci), also for
+upgrading scripts from an earlier version.
 
 ## Offline use
 

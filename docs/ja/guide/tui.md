@@ -11,6 +11,8 @@ ghusage tui --owner my-org  # start with a repository filter
 
 キャッシュが空の状態で初めて実行したときは、UI を開く前に一度だけ GitHub に接続し、自分のアカウントを確認します。キャッシュが空で `--offline` を指定した場合は、`--user` を指定しない限り失敗します。
 
+UI の中では質問できないので、確認は画面を開く前に行います。初めての実行では[同意](./syncing.md#consent-before-the-first-request)を、開くときの期間のうちまだキャッシュにない日が 90 日を超えるときは[大きな同期](./syncing.md#large-syncs)を確認します。UI の中で選べる期間は 90 日を超えません。同意を保存しているときは、トークンが同じアカウントのものかどうかも、画面を開く前に確かめます。同意がないとき(拒否したとき、またはターミナルがなく `--yes`、`GHUSAGE_ALLOW_SYNC=1`、`CI=true` のどれもないとき)や、大きな同期を拒否したときは、案内を表示してキャッシュだけで UI を開きます。このときはバックグラウンドの同期をせず、`r` はキャッシュから読み込み直すだけで、キャッシュにないコミットは表示できません。キャッシュに何もなければ、`ghusage tui` は UI を開かずに終了コード 7 で終了します。
+
 グローバルオプションのうち、`--since`、`--until`、`--timezone`、`--repo`、`--owner`、`--visibility`、`--ownership`、`--user`、`--public-only`、`--commit-date`、`--data-dir`、`--jobs` が使えます。JSON や CSV の出力と違い、UI では表形式の出力と同じようにプライベートリポジトリの名前を表示します。
 
 ## 画面 {#screens}
