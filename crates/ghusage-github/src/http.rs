@@ -17,7 +17,7 @@ use reqwest::header::{
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 
 use crate::activity::{self, Activity};
 use crate::conditional::{self, ResponseStore, Validators};
@@ -499,11 +499,23 @@ impl RateLimitGate {
     }
 }
 
+fn shutting_down(_: AcquireError) -> ApiError {
+    ApiError::Network("client is shutting down".into())
+}
+
+/// The slots a request holds while it is sent: a request slot and, for a
+/// search, the search slot.
+#[expect(dead_code, reason = "the slots are held until the request is done")]
+struct Permits<'a>(SemaphorePermit<'a>, Option<SemaphorePermit<'a>>);
+
 pub(crate) struct Transport {
     http: reqwest::Client,
     token: Option<Secret>,
     pub config: ClientConfig,
     semaphore: Semaphore,
+    /// Lets one search at a time be in flight: GitHub answers searches
+    /// sent together with secondary rate limits.
+    search: Semaphore,
     pub activity: Arc<Activity>,
     stats: Mutex<ApiStats>,
     api_base: Url,
@@ -541,6 +553,7 @@ impl Transport {
             http,
             token: credentials.map(|c| c.token),
             semaphore: Semaphore::new(config.concurrency),
+            search: Semaphore::new(1),
             activity: Arc::new(Activity::new(config.concurrency)),
             config,
             stats: Mutex::new(ApiStats::default()),
@@ -802,15 +815,19 @@ impl Transport {
         let graphql = operation.is_some();
         let max_attempts = self.config.max_attempts.max(1);
         let mut resource = self.resource(url, graphql);
+        // Fixed by the URL: a retry may wait at another resource's gate.
+        let search = resource == Resource::Search;
         let spacing = self.config.backoff_base.saturating_mul(2);
         let mut attempt: u32 = 0;
         let mut limited_in_a_row: u32 = 0;
         loop {
             attempt += 1;
-            let (permit, held, wave) = self.slot(resource, spacing).await?;
-            let decision = match self
-                .attempt(permit, &method, url, body, operation, held, validators)
-                .await
+            let (permits, held, wave) = self.slot(resource, search, spacing).await?;
+            // Boxed to keep the futures of every request small.
+            let decision = match Box::pin(
+                self.attempt(permits, &method, url, body, operation, held, validators),
+            )
+            .await
             {
                 Ok(resp) => self.decide(
                     resp,
@@ -949,22 +966,27 @@ impl Transport {
     /// request (zero when it was not paced), for the debug log, and the
     /// wave the request is sent in. Fails without sending when the gate is
     /// stopped.
+    ///
+    /// A `search` also takes the search slot, before the request slot, so
+    /// that searches waiting for their turn hold no request slot.
     async fn slot(
         &self,
         resource: Resource,
+        search: bool,
         spacing: Duration,
-    ) -> Result<(SemaphorePermit<'_>, Duration, u64), ApiError> {
+    ) -> Result<(Permits<'_>, Duration, u64), ApiError> {
         let gate = self.gate(resource);
         let start = Instant::now();
         let mut paced = false;
         let mut waited = false;
         loop {
             waited |= gate.ready(spacing, &mut paced).await?;
-            let permit = self
-                .semaphore
-                .acquire()
-                .await
-                .map_err(|_| ApiError::Network("client is shutting down".into()))?;
+            let search_permit = if search {
+                Some(self.search.acquire().await.map_err(shutting_down)?)
+            } else {
+                None
+            };
+            let permit = self.semaphore.acquire().await.map_err(shutting_down)?;
             let turn = gate.take_turn(spacing, &mut paced)?;
             if let Some(wave) = turn {
                 let held = if paced || waited {
@@ -972,19 +994,19 @@ impl Transport {
                 } else {
                     Duration::ZERO
                 };
-                return Ok((permit, held, wave));
+                return Ok((Permits(permit, search_permit), held, wave));
             }
             // Another request took the turn while this one waited for the
-            // slot; give the slot back and wait for the next turn.
-            drop(permit);
+            // slot; give the slots back and wait for the next turn.
+            drop((permit, search_permit));
         }
     }
 
-    /// One attempt, holding `_permit`. `held` is how long the rate-limit
+    /// One attempt, holding `_permits`. `held` is how long the rate-limit
     /// gate held it, for the debug log.
     async fn attempt(
         &self,
-        _permit: SemaphorePermit<'_>,
+        _permits: Permits<'_>,
         method: &Method,
         url: &Url,
         body: Option<&[u8]>,

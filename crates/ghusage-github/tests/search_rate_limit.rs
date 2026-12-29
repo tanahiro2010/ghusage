@@ -24,6 +24,13 @@ const MINUTE: Duration = Duration::from_millis(1800);
 const SPACING: Duration = Duration::from_millis(60);
 /// How long `/users/slow` takes to answer.
 const SLOW: Duration = Duration::from_millis(800);
+/// A longer backoff base, for tests that tell pages sent one after another
+/// from paced ones: searches go out one at a time, so the time between
+/// unpaced pages is how long a page takes, which may be close to [`SPACING`]
+/// on a slow machine.
+const LONG_BASE: Duration = Duration::from_millis(60);
+const LONG_MINUTE: Duration = Duration::from_millis(3600);
+const LONG_SPACING: Duration = Duration::from_millis(120);
 
 fn jan1() -> ghusage_core::time::Period {
     period("2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z")
@@ -155,12 +162,17 @@ impl Setup {
 }
 
 async fn setup(commit_count: usize, limit: Limit) -> Setup {
-    setup_with(commit_count, limit, 8).await
+    setup_with(commit_count, limit, 8, BASE).await
 }
 
-/// Like [`setup`], with `concurrency` requests at a time. `/users/slow`
-/// answers after [`SLOW`].
-async fn setup_with(commit_count: usize, limit: Limit, concurrency: usize) -> Setup {
+/// Like [`setup`], with `concurrency` requests at a time and the backoff
+/// base `base`. `/users/slow` answers after [`SLOW`].
+async fn setup_with(
+    commit_count: usize,
+    limit: Limit,
+    concurrency: usize,
+    base: Duration,
+) -> Setup {
     let server = MockServer::start().await;
     let arrivals = Arc::new(Mutex::new(Vec::new()));
     Mock::given(path_regex("^/search/(commits|issues)$"))
@@ -188,7 +200,7 @@ async fn setup_with(commit_count: usize, limit: Limit, concurrency: usize) -> Se
     let client = Arc::new(client_with(&server, move |c| {
         c.concurrency = concurrency;
         c.max_attempts = 5;
-        c.backoff_base = BASE;
+        c.backoff_base = base;
     }));
     Setup {
         server,
@@ -206,14 +218,17 @@ fn spread(arrivals: &[Arrival]) -> Duration {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pages_limited_together_wait_once_and_come_back_one_at_a_time() {
-    // The eight pages after the first are requested at once; GitHub limits
-    // four or more searches within 100 ms.
-    let s = setup(
+    // The eight pages after the first are requested one after another;
+    // GitHub limits three or more searches within 200 ms, which paced
+    // searches never reach.
+    let s = setup_with(
         900,
         Limit::Burst {
-            burst: 4,
-            window: Duration::from_millis(100),
+            burst: 3,
+            window: Duration::from_millis(200),
         },
+        8,
+        LONG_BASE,
     )
     .await;
     let r = s.client.search_commits(LOGIN, jan1(), false).await.unwrap();
@@ -224,7 +239,7 @@ async fn pages_limited_together_wait_once_and_come_back_one_at_a_time() {
     // Every limit came from the first burst: the retries did not hit it
     // again after the wait.
     assert!(
-        spread(&limited) < MINUTE / 2,
+        spread(&limited) < LONG_MINUTE / 2,
         "the limit was hit again after the wait: {limited:?}"
     );
     // No search reached the server during the wait. The retries, and any
@@ -232,16 +247,19 @@ async fn pages_limited_together_wait_once_and_come_back_one_at_a_time() {
     let first_limit = limited.iter().map(|a| a.at).min().unwrap();
     let after: Vec<_> = arrivals
         .iter()
-        .filter(|a| a.at - first_limit > MINUTE / 2)
+        .filter(|a| a.at - first_limit > LONG_MINUTE / 2)
         .collect();
     assert!(after.len() >= limited.len(), "{arrivals:?}");
     for a in &after {
-        assert!(a.at - first_limit >= MINUTE, "sent during the wait: {a:?}");
+        assert!(
+            a.at - first_limit >= LONG_MINUTE,
+            "sent during the wait: {a:?}"
+        );
     }
     let last = after.iter().map(|a| a.at).max().unwrap();
     let slots = u32::try_from(after.len() - 1).unwrap();
     assert!(
-        last - first_limit >= MINUTE + SPACING * slots,
+        last - first_limit >= LONG_MINUTE + LONG_SPACING * slots,
         "retries were not spaced: {after:?}"
     );
     let stats = s.client.stats();
@@ -351,19 +369,19 @@ async fn an_exhausted_search_limit_holds_searches_until_the_reset() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn searches_are_not_paced_without_a_limit() {
-    let s = setup(700, Limit::None).await;
+    let s = setup_with(700, Limit::None, 8, LONG_BASE).await;
     let r = s.client.search_commits(LOGIN, jan1(), false).await.unwrap();
     assert_eq!(r.items.len(), 700);
     let later: Vec<_> = s.arrivals().into_iter().filter(|a| a.page > 1).collect();
     assert_eq!(later.len(), 6);
     // Paced, the six pages would take at least five slots.
-    assert!(spread(&later) < SPACING * 4, "{later:?}");
+    assert!(spread(&later) < LONG_SPACING * 4, "{later:?}");
     assert_eq!(s.client.stats().rate_limit_waits, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pacing_ends_a_minute_after_the_wait() {
-    let s = setup(700, Limit::First(secondary_limit)).await;
+    let s = setup_with(700, Limit::First(secondary_limit), 8, LONG_BASE).await;
     let r = s.client.search_commits(LOGIN, jan1(), false).await.unwrap();
     assert_eq!(r.items.len(), 700);
     let limited_at = s.arrivals()[0].at;
@@ -372,9 +390,9 @@ async fn pacing_ends_a_minute_after_the_wait() {
     // left its slot.
     let paced: Vec<_> = s.arrivals().into_iter().skip(1).collect();
     assert_eq!(paced.len(), 7);
-    assert!(spread(&paced) >= SPACING * 5, "{paced:?}");
-    // A minute after the wait ends, pages are requested at once again.
-    let resume = limited_at + MINUTE * 2 + Duration::from_millis(250);
+    assert!(spread(&paced) >= LONG_SPACING * 5, "{paced:?}");
+    // A minute after the wait ends, pages are no longer spaced.
+    let resume = limited_at + LONG_MINUTE * 2 + Duration::from_millis(250);
     tokio::time::sleep_until(resume.into()).await;
     let before = s.arrivals().len();
     s.client.search_commits(LOGIN, jan1(), false).await.unwrap();
@@ -385,7 +403,7 @@ async fn pacing_ends_a_minute_after_the_wait() {
         .filter(|a| a.page > 1)
         .collect();
     assert_eq!(later.len(), 6);
-    assert!(spread(&later) < SPACING * 4, "{later:?}");
+    assert!(spread(&later) < LONG_SPACING * 4, "{later:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -522,7 +540,7 @@ async fn paced_searches_stay_spaced_while_they_wait_for_a_request_slot() {
     // it ends, a slow request that is not a search takes the only slot and
     // keeps it for several slots of the pacing.
     const SEARCHES: usize = 5;
-    let s = setup_with(1, Limit::First(secondary_limit), 1).await;
+    let s = setup_with(1, Limit::First(secondary_limit), 1, BASE).await;
     let c = s.client.clone();
     let commits = tokio::spawn(async move { c.search_commits(LOGIN, jan1(), false).await });
     let limited_at = limited(&s).await;
