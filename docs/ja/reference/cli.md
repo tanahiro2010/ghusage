@@ -29,12 +29,14 @@ ghusage [OPTIONS] [COMMAND]
 | `auth status` | どの認証情報を使っているか、それが有効かを表示する | |
 | `cache status` | キャッシュの場所、サイズ、最後の同期、カバレッジを表示する | |
 | `cache clear` | キャッシュした GitHub のデータをすべて削除する(認証情報は消えません) | |
+| `consent` | 保存されている、GitHub API を使うことへの同意を表示する | |
+| `consent revoke` | 今の API ホストと認証情報の取得元への同意を取り消す(`--all` ではすべての同意) | |
 
 「直近 7 日」は、今日とその前の 6 日間です。ローカル時刻の午前0時から始まり、現在時刻で終わります。「直近 8 週」は今週の 7 週前の月曜日から、「直近 6 か月」は今月の 5 か月前の月の1日から始まります。詳しくは[期間とタイムゾーン](./time.md)を参照してください。
 
 ### レポートのコマンド {#report-commands}
 
-`overview`、`daily`、`weekly`、`monthly`、`yearly`、`repos`、`prs`、`reviews`、`comments`、`issues`、`commits` は、期間のうちまだ取得していない範囲を同期してから(`--offline` のときを除く)、レポートとそのカバレッジを表示します。それぞれの数値の意味は[指標の定義](./metrics.md)を参照してください。
+`overview`、`daily`、`weekly`、`monthly`、`yearly`、`repos`、`prs`、`reviews`、`comments`、`issues`、`commits` は、期間のうちまだ取得していない範囲を同期してから(`--offline` のときと、GitHub API を使う[同意](../guide/syncing.md#consent-before-the-first-request)がないときを除く)、レポートとそのカバレッジを表示します。それぞれの数値の意味は[指標の定義](./metrics.md)を参照してください。
 
 - `overview`: 期間の概要と、上位 5 つのリポジトリ。
 - `daily` / `weekly` / `monthly` / `yearly`: 暦の区切りごとに1行と、合計の行。週は ISO 週番号(`2026-W47`)、月は `2026-11` の形で表示します。
@@ -116,6 +118,8 @@ ghusage sync [--full] [--diff-stats]
 
 期間のデータを取得してキャッシュに入れます。`--full` を付けないと、まだ取得し終えていない範囲だけを取得します。`--full` を付けると、期間全体を取得し直します。`--offline` とは併用できません。[同期とキャッシュ](../guide/syncing.md)も参照してください。
 
+同意がないときや、[大きな同期](../guide/syncing.md#large-syncs)が許可されなかったときは、何も送らずに終了コード 7 で終了します。同期のあとには(失敗したときは、リクエストを送っていれば)、レート制限ごとのリクエスト数と各制限の残りを示す `API usage:` の行を stderr に出します。
+
 | オプション | 説明 |
 |---|---|
 | `--full` | まだ取得していない範囲だけでなく、期間全体を取得し直します |
@@ -131,7 +135,7 @@ ghusage sync [--full] [--diff-stats]
 
 ### `doctor`
 
-キャッシュを開けるか、整合性チェックに通るかを確かめ、最後の同期を表示します。`--offline` でなければ、認証情報が見つかるか、GitHub が受け付けるか、レート制限が残っているかも確かめます。いずれかのチェックに失敗すると、終了コード 1 で終わります。
+キャッシュを開けるか、整合性チェックに通るかを確かめ、最後の同期を表示します。`--offline` でなければ、認証情報が見つかるか、GitHub が受け付けるか、レート制限が残っているかも確かめます。いずれかのチェックに失敗すると、終了コード 1 で終わります。GitHub API を使う同意がないときは、認証情報が見つかるかだけを確かめ、GitHub に接続する確認は省きます。
 
 ```text
 $ ghusage doctor --offline
@@ -142,11 +146,11 @@ ok   offline: GitHub checks skipped
 
 ### `auth status`
 
-ログイン名、認証情報の取得元、トークンのスコープ(GitHub が返した場合)、レート制限を表示します。認証情報が見つからないとき、または GitHub が拒否したときは、終了コード 3 で失敗します。
+ログイン名、認証情報の取得元、トークンのスコープ(GitHub が返した場合)、レート制限を表示します。認証情報が見つからないとき、または GitHub が拒否したときは、終了コード 3 で失敗します。GitHub API を使う同意がないときは終了コード 7、`--offline` を指定したときは終了コード 2 で失敗します。
 
 ### `consent` / `consent revoke` {#consent}
 
-`consent` は、GitHub API を使うことへの同意の保存場所、今の API ホストと認証情報の取得元に同意があるかどうか、保存されているすべての同意と、それぞれで確認したアカウントを表示します。`consent revoke` は今の API ホストと認証情報の取得元への同意を取り消し、次の実行で改めて確認します。`consent revoke --all` は保存されているすべての同意を取り消します。`--offline` のときは、今の認証情報を調べると `gh` を実行することがあるので、`consent` は今の認証情報を示さず、`consent revoke` には `--all` が必要です。[同意](../guide/syncing.md#consent-before-the-first-request)を参照してください。
+`consent` は、GitHub API を使うことへの同意の保存場所、今の API ホストと認証情報の取得元に同意があるかどうか、保存されているすべての同意と、それぞれで確認したアカウントを表示します。`consent revoke` は今の API ホストと認証情報の取得元への同意を取り消し、次の実行で改めて確認します。`consent revoke --all` は保存されているすべての同意を取り消します。`--offline` のときは、今の認証情報を調べると `gh` を実行することがあるので、`consent` は今の認証情報を示さず、`consent revoke` には `--all` が必要です。`--all` のない `consent revoke --offline` は終了コード 2 で失敗します。`consent --format json` は同じ内容を JSON で出力します([JSON の出力](./json.md#consent)を参照)。[同意](../guide/syncing.md#consent-before-the-first-request)を参照してください。
 
 ### `cache status` / `cache clear`
 
@@ -173,7 +177,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `--ownership <owned\|external>` | 自分が所有するリポジトリだけ、またはそれ以外のリポジトリだけ |
 | `--user <USER>` | ほかのユーザーの活動を分析します(自分のトークンで見える範囲に限られます) |
 | `--format <table\|json\|csv\|markdown>` | 出力形式(既定は `table`)。`csv` を使えるのはレポートと `pr` だけです。`sync`、`doctor`、`auth`、`cache`、`tui` に指定すると、終了コード 2 でエラーになります。`markdown` を使えるのは `overview`、`daily`、`weekly`、`monthly`、`yearly`、`repos` だけです([プロフィール README](../guide/profile-readme.md)を参照)。JSON や CSV と同じく、`--include-private` を付けない限りプライベートリポジトリの名前を隠します |
-| `--offline` | キャッシュのデータだけを使い、GitHub には接続しません |
+| `--offline` | キャッシュのデータだけを使い、GitHub には接続しません。`--yes`、`GHUSAGE_ALLOW_SYNC=1`、`CI` があっても同じです |
 | `-y`、`--yes` | 確認せずに、この実行で GitHub API を使うことを許可します。[大きな同期](../guide/syncing.md#large-syncs)も確認しません。同意は保存しません(`GHUSAGE_ALLOW_SYNC=1` と同じ)。`--offline` を指定したときは `--offline` が優先されます |
 | `--no-cache` | ローカルのキャッシュではなく、一時的なキャッシュに最新のデータを取得します |
 | `--require-complete` | 期間内に不完全なデータが1つでもあれば、終了コード 6 で終わります |
@@ -209,12 +213,12 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 |---|---|
 | `0` | 成功 |
 | `1` | 一般的なエラー(例: オフラインモードでキャッシュにアカウントがない、プルリクエストがキャッシュにない、`doctor` のチェックに失敗した、ターミナルのエラー) |
-| `2` | 引数が無効(不明なオプションや値、無効な日付やタイムゾーン、空の期間、無効なプルリクエストの URL、不明なイベントの種類、`sync --offline`、CSV 出力のないコマンドへの `--format csv`、Markdown 出力のないコマンドへの `--format markdown`) |
+| `2` | 引数が無効(不明なオプションや値、無効な日付やタイムゾーン、空の期間、無効なプルリクエストの URL、不明なイベントの種類、`sync --offline`、`auth status --offline`、`--all` のない `consent revoke --offline`、無効な `--api-budget`、CSV 出力のないコマンドへの `--format csv`、Markdown 出力のないコマンドへの `--format markdown`) |
 | `3` | 認証エラー(認証情報がない、トークンファイルが使えない、GitHub がトークンを拒否した) |
 | `4` | GitHub API のエラー(ネットワーク、レート制限、サーバーエラー)。`sync` で一部のデータを最後まで取得できなかったときも、このコードになります。レポートのコマンドは、GitHub に接続できなくてもアカウントがキャッシュにあれば失敗せず、警告を出してキャッシュのデータを表示します |
 | `5` | キャッシュのエラー(データベースを作成できない・開けない、データベースが壊れている・新しすぎる、別の同期が実行中) |
 | `6` | `--require-complete` を指定していて、データが不完全(レポートは出力されます) |
-| `7` | GitHub API を使う同意がないので GitHub に接続せず、表示できるキャッシュもない。同意がないときの `sync` と `auth status`、同意したときとは別のアカウントのトークンになっている場合、同意にアカウントを記録できない場合、[大きな同期](../guide/syncing.md#large-syncs)が許可されなかった場合も含む |
+| `7` | GitHub API を使う同意がないので GitHub に接続せず、表示できるキャッシュもない。同意がないときの `sync` と `auth status`、同意したときとは別のアカウントのトークンになっている場合、同意にアカウントを記録できない場合、[大きな同期](../guide/syncing.md#large-syncs)が許可されなかった場合も含む。[スクリプト、cron、CI](../guide/syncing.md#scripts-cron-and-ci)を参照 |
 
 `--help` と `--version` は終了コード 0 で終わります。
 

@@ -206,6 +206,12 @@ them. With `--offline`, `ghusage consent` does not mark the current
 credentials and `ghusage consent revoke` needs `--all`, because finding the
 current credentials may run `gh`.
 
+The consent belongs to the credential source, not to one token: a new token
+in the same environment variable or file uses it too. The account check
+still catches a token of another account. `--yes`, `GHUSAGE_ALLOW_SYNC=1`
+and `CI=true` allow the run without that check, so with them a token of
+another account is used without asking.
+
 ### Large syncs
 
 When more than 90 days of the period are not cached yet (counting the dates
@@ -236,11 +242,66 @@ nothing is cached). Report commands sync more than 90 days only for a longer
 never exceed 90 days, so only the period `ghusage tui` starts with can ask,
 and it asks before the screen opens.
 
+## Scripts, cron and CI
+
+Runs without a terminal never ask. One of these lets such a run use the
+GitHub API:
+
+| Permission | What it allows |
+|---|---|
+| `--yes` (`-y`) | This run, including a [large sync](#large-syncs). Nothing is stored |
+| `GHUSAGE_ALLOW_SYNC=1` | The same as `--yes`, for every run with it in the environment. Other values do not allow anything |
+| `CI` set to anything but empty, `false` or `0` | The same as `--yes`. GitHub Actions and most CI services set `CI=true` |
+| A stored consent | Syncs of up to 90 days that are not cached yet. A larger sync is not started without a terminal |
+
+A consent is stored in the data directory, so answering the question once in
+a terminal, with the same data directory, API host and credential source,
+also covers a cron job that uses them. `--offline` wins over all of these.
+
+Without permission, nothing is sent: report commands show what is cached
+with a `note:` on stderr, and exit with code 7 when nothing is cached; `sync`
+and `auth status` exit with code 7. Add `--require-complete` to a report when
+a script must not use data that is out of date or missing.
+
+### Upgrading from v0.4 or earlier
+
+Earlier versions contacted GitHub whenever a report needed data. Check
+scripts and scheduled jobs for these changes:
+
+- **Runs without a terminal** (scripts, cron, git hooks, editor
+  integrations) no longer contact GitHub unless they have a permission from
+  the table above. Add `--yes` or set `GHUSAGE_ALLOW_SYNC=1`. Otherwise a
+  report keeps working from the cache but no longer updates it.
+- **CI** that sets `CI=true`, such as GitHub Actions, needs no change.
+- **Exit code 7** is new. It means that ghusage did not contact GitHub
+  because it was not allowed to; it is not a GitHub error.
+- **Long first syncs.** The first `monthly` run (6 months by default),
+  the first `yearly` run (3 years), and any period with more than 90 days
+  that are not cached yet are [large syncs](#large-syncs). On a
+  terminal they ask even with a stored consent; without a terminal, a stored
+  consent alone does not start them (`sync` exits with code 7, reports show
+  the cache). Pass `--yes` or set `GHUSAGE_ALLOW_SYNC=1` for these runs, or
+  run them once in a terminal. Later runs only fetch what is missing.
+- **Rate limit reserve.** A tenth of each rate limit is left for other
+  tools, so a sync on a token that is nearly used up stops sooner than
+  before. The rest is marked `partial`, `sync` exits with code 4 (6 with
+  `--require-complete`), and the next sync after the reset continues. See
+  [Network behavior](#network-behavior).
+- **stderr.** Every sync prints an [`API usage:` line](#running-a-sync) on
+  stderr. Read results from stdout (for example `--format json`), not from
+  stderr.
+- **`auth status --offline`** now fails with exit code 2, because checking
+  credentials needs GitHub.
+- People who run ghusage in a terminal are asked once, the first time it
+  would contact GitHub. Caches from earlier versions are kept.
+
 ## Automatic sync in report commands
 
 Report commands (`overview`, `daily`, `prs`, ...) check the coverage of the
-requested period first. If any data kind has a gap, they sync the missing
-ranges and then show the report. If that sync fails for a reason other than
+requested period first. If any data kind has a gap and ghusage may use the
+GitHub API (see [Consent](#consent-before-the-first-request)), they sync the
+missing ranges and then show the report. Without consent they show what is
+cached, with a note on how to allow syncing. If that sync fails for a reason other than
 authentication, they print a warning and show what is in the cache:
 
 ```text
@@ -511,7 +572,10 @@ deleting a repository that was already in the account's cache.
 
 ## Network behavior
 
-- Up to `--jobs` requests run in parallel (default 8, maximum 16).
+- Up to `--jobs` requests run in parallel (default 8, maximum 16). Search
+  requests are sent one at a time, because several searches at once soon
+  hit GitHub's secondary rate limits; REST and GraphQL requests are not
+  held up by them.
 - Each request times out after 30 seconds and is retried up to 5 attempts in
   total with exponential backoff for timeouts, network errors and HTTP
   500/502/503/504.

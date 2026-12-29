@@ -380,6 +380,16 @@ data kind failed as a whole, the others finished) or `failed`),
 `coverage_last_30_days`
 (array of [CoverageSummary](#coveragesummary)).
 
+### consent
+
+`path` (the consent file), `current` (`api_base`, `source` and `consented`
+for the current API host and credential source; `null` with `--offline` or
+when no credentials are found), and `entries`, one per stored consent:
+`api_base`, `source` (`gh`, `GH_TOKEN`, `GITHUB_TOKEN` or
+`token-file:<path>`), `policy_version`, `consented_at`, and `account`
+(`login` and node `id`, or `null` before the first request confirmed it).
+`consent revoke` prints only text.
+
 ## CSV
 
 CSV output is one flat table per command, with a header row. Unknown values

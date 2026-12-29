@@ -132,6 +132,11 @@ runs every day.
 - **First run.** The first run has no cache and syncs the whole period,
   which takes longer; later runs only fetch what changed. See
   [Syncing and the cache](./syncing.md).
+- **Consent.** GitHub Actions sets `CI=true`, which allows ghusage to use
+  the GitHub API without asking, also for a
+  [large sync](./syncing.md#large-syncs) such as `monthly --since 12m`. On a
+  CI service that does not set `CI`, add `--yes`. See
+  [Scripts, cron and CI](./syncing.md#scripts-cron-and-ci).
 - **Line counts.** GitHub Actions sets `CI`, so the report's sync also
   fetches the line counts of your commits, and "Lines changed" is complete
   without an extra step. Add `--no-diff-stats` to skip them.

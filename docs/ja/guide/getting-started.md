@@ -125,6 +125,8 @@ Logged in as octocat (credentials from gh auth token)
   rate limit: core 4998/5000 (resets 2026-11-21T11:02:13+00:00), search 30/30, graphql 4990/5000
 ```
 
+`auth status` は GitHub に接続するので、初めて実行したときは、その前に GitHub API を使ってよいかを確認します([最初の同期](#first-sync)を参照)。
+
 ## 最初の同期 {#first-sync}
 
 ```sh
@@ -137,11 +139,13 @@ ghusage sync
 ghusage sync --since 2026-01-01
 ```
 
-ghusage は最初のリクエストの前に、GitHub API を使ってよいかをターミナルで確認し、その答えを保存します。スクリプトや CI では、`--yes` を付けるか `GHUSAGE_ALLOW_SYNC=1` を設定してください(`CI=true` でも許可されます)。[同意](./syncing.md#consent-before-the-first-request)を参照してください。
+ghusage は最初のリクエストの前に、GitHub API を使ってよいかをターミナルで確認し、その答えを保存します。許可になるのは `y` か `yes` と答えたときだけです。スクリプトや CI では、`--yes` を付けるか `GHUSAGE_ALLOW_SYNC=1` を設定してください(`CI=true` でも許可されます)。[同意](./syncing.md#consent-before-the-first-request)を参照してください。
+
+上の `--since 2026-01-01` や、最初の `monthly` と `yearly` のレポートのように、期間のうちまだキャッシュにない日が 90 日を超えるときは、始める前にリクエスト数の見積もりを示して改めて確認します。[大きな同期](./syncing.md#large-syncs)を参照してください。
 
 活動の多いアカウントでは、最初の同期に時間がかかることがあります。2 回目以降の同期では、足りない部分と変更された部分だけを取得します。詳しくは[同期とキャッシュ](./syncing.md)を参照してください。
 
-先に `sync` を実行しておく必要はありません。レポートのコマンドは、足りない範囲を自動で取得します。明示的に `sync` を実行すると、進み具合と結果を確認できます。
+先に `sync` を実行しておく必要はありません。一度許可すれば、レポートのコマンドが足りない範囲を自動で取得します。明示的に `sync` を実行すると、進み具合と結果を確認できます。同期の最後には、送ったリクエスト数と各レート制限の残りを示す `API usage:` の行を stderr に出します。
 
 ## レポート {#reports}
 
@@ -201,6 +205,14 @@ ghusage overview --format json --require-complete || echo "data incomplete"
 ```
 
 JSON と CSV では、`--include-private` を指定しない限り、プライベートリポジトリの名前とタイトルを伏せます。詳しくは[JSON と CSV の出力](../reference/json.md)を参照してください。
+
+スクリプトや cron のジョブには同意の確認に答えるターミナルがないので、`--yes` を付けるか `GHUSAGE_ALLOW_SYNC=1` を設定しない限り、GitHub に接続しません。
+
+```sh
+ghusage weekly --format json --yes > weekly.json
+```
+
+以前のバージョンからスクリプトを移すときの注意も含めて、[スクリプト、cron、CI](./syncing.md#scripts-cron-and-ci)を参照してください。
 
 ## オフラインでの利用 {#offline-use}
 

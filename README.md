@@ -49,6 +49,10 @@ Coverage: complete  (last sync: 2026-11-21 19:20)
   incomplete data into a non-zero exit code for scripts.
 - **Local cache**: data is stored in a local SQLite database and synced
   incrementally. Reports can run fully offline with `--offline`.
+- **Careful with your rate limit**: `ghusage` asks before its first GitHub
+  API request and before a sync of more than 90 days, leaves a tenth of
+  each rate limit for your other tools, sends search requests one at a
+  time, and `--api-budget` caps what one run may use.
 - **Machine-readable output**: `--format json` (versioned schema) and
   `--format csv`.
 - **Interactive TUI**: `ghusage tui` browses the same reports with keyboard
@@ -121,7 +125,7 @@ details.
 ## Quick start
 
 ```sh
-# Fetch the last 30 days into the local cache
+# Fetch the last 30 days into the local cache (asks first on the first run)
 ghusage sync
 
 # Overview of the last 7 days (the default command)
@@ -146,18 +150,28 @@ ghusage weekly --format json --require-complete
 
 # Interactive terminal UI
 ghusage tui
-```
 
-Report commands sync missing ranges automatically before showing results
-(unless `--offline` is given). If GitHub cannot be reached, they warn and
-show the cached data.
+# Scripts and cron jobs: allow this run to use the GitHub API
+ghusage weekly --format json --yes
+```
 
 Before its first GitHub API request, ghusage asks in the terminal whether it
 may use the API, because a first sync can use much of your rate limit, and
-remembers the answer per API host and credential source. In scripts and CI,
-pass `--yes` or set `GHUSAGE_ALLOW_SYNC=1` (`CI=true` also allows it);
-without any of these, only cached data is shown. `ghusage consent revoke`
-withdraws a stored consent.
+remembers the answer per API host and credential source. `ghusage consent`
+shows stored consents and `ghusage consent revoke` withdraws one.
+
+Once allowed, report commands sync missing ranges automatically before
+showing results (unless `--offline` is given). If GitHub cannot be reached,
+they warn and show the cached data. A sync of more than 90 days that are not
+cached yet, such as the first `monthly` or `yearly` run, asks again with an
+estimate of the requests. After each sync, one `API usage:` line on stderr
+says how many requests it sent and what is left of each rate limit.
+
+In scripts and CI, pass `--yes` or set `GHUSAGE_ALLOW_SYNC=1` (`CI=true`
+also allows it). Without any of these, only cached data is shown; `sync`,
+and a report with nothing cached, exit with code 7. Upgrading scripts
+from an earlier version? See
+[Scripts, cron and CI](docs/guide/syncing.md#scripts-cron-and-ci).
 
 ## Commands
 
