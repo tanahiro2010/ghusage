@@ -2,6 +2,7 @@
 //!
 //! These helpers sanitize untrusted text and restrict URLs to GitHub hosts.
 
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 /// Removes terminal control sequences from untrusted text.
@@ -111,15 +112,17 @@ pub fn truncate_width(input: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
+    // Measure whole grapheme clusters: a character followed by U+FE0F is
+    // two columns wide although each character alone is narrower.
     let mut out = String::new();
     let mut w = 0;
-    for c in s.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if w + cw > max_width - 1 {
+    for g in s.graphemes(true) {
+        let gw = g.width();
+        if w + gw > max_width - 1 {
             break;
         }
-        out.push(c);
-        w += cw;
+        out.push_str(g);
+        w += gw;
     }
     out.push('…');
     out
@@ -212,6 +215,51 @@ mod tests {
         assert_eq!(truncate_width("日本語テキスト", 7), "日本語…");
         assert_eq!(truncate_width("abc", 3), "abc");
         assert_eq!(truncate_width("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn truncated_emoji_presentation_sequence_fits_the_width() {
+        let out = truncate_width("a\u{2764}\u{fe0f}bcd", 3);
+        assert!(
+            display_width(&out) <= 3,
+            "{out:?} is {} wide",
+            display_width(&out)
+        );
+        assert_eq!(
+            truncate_width("a\u{2764}\u{fe0f}bcd", 4),
+            "a\u{2764}\u{fe0f}…"
+        );
+    }
+
+    /// Text mixing wide characters, emoji sequences (U+FE0F, ZWJ, skin tones,
+    /// flags, keycaps), combining marks and control characters.
+    fn mixed_text() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let chars: Vec<char> =
+            "aZ 1日\t\u{1b}\u{2764}\u{fe0f}\u{fe0e}\u{1f680}\u{1f468}\u{200d}\u{1f3fb}\
+             \u{1f1ef}\u{1f1f5}\u{20e3}\u{301}\u{200b}\u{644}\u{627}"
+                .chars()
+                .collect();
+        prop::collection::vec(prop::sample::select(chars), 0..24)
+            .prop_map(|v| v.into_iter().collect())
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn truncated_text_fits_its_width(s in mixed_text(), max_width in 0usize..12) {
+            let out = truncate_width(&s, max_width);
+            proptest::prop_assert!(
+                display_width(&out) <= max_width,
+                "{:?} is {} wide", out, display_width(&out)
+            );
+            let clean = sanitize_line(&s);
+            if display_width(&clean) <= max_width {
+                proptest::prop_assert_eq!(out, clean);
+            } else if max_width > 0 {
+                let kept = out.strip_suffix('…').expect("cut text ends with an ellipsis");
+                proptest::prop_assert!(clean.starts_with(kept));
+            }
+        }
     }
 
     #[test]
