@@ -87,7 +87,10 @@ fn session_config(g: &GlobalArgs) -> SessionConfig {
         user: g.user.clone(),
         token_file: g.token_file.clone(),
         public_only: g.public_only,
-        client: ghusage_app::session::client_config(g.jobs as usize),
+        client: ghusage_github::ClientConfig {
+            api_budget: g.api_budget.unwrap_or_default(),
+            ..ghusage_app::session::client_config(g.jobs as usize)
+        },
         ..SessionConfig::default()
     }
 }

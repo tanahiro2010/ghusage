@@ -145,7 +145,7 @@ pub(crate) fn failure(errors: &[GraphqlError], what: &str) -> ApiError {
 
 /// Errors that make further requests pointless.
 pub(crate) const fn is_fatal(e: &ApiError) -> bool {
-    matches!(e, ApiError::Unauthorized | ApiError::RateLimited { .. })
+    matches!(e, ApiError::Unauthorized | ApiError::RateLimited { .. }) || e.is_quota_stop()
 }
 
 /// Splits the errors of a batched query by alias (`r<i>`), with each path

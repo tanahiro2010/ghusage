@@ -2,7 +2,7 @@
 //! limited, the ones already waiting and the ones started during the wait.
 //! After the wait, searches are sent one at a time for a while, so the
 //! retries do not arrive together and hit the limit again. Other requests
-//! are never held.
+//! are held only by a secondary limit, which applies to every request.
 
 mod common;
 
@@ -302,7 +302,7 @@ async fn search_started_during_a_wait(
             .await;
         (r, Instant::now())
     });
-    // A request that is not a search goes out while the searches wait.
+    // A request that is not a search, started while the searches wait.
     s.client.user("octocat").await.unwrap();
     let other_done = Instant::now();
     let (r, issues_done) = issues.await.unwrap();
@@ -311,7 +311,16 @@ async fn search_started_during_a_wait(
     (s, limited_at, issues_done, other_done)
 }
 
-fn assert_held(s: &Setup, limited_at: Instant, other_done: Instant, wait: Duration) {
+/// Asserts that the search started during the wait was held for `wait`,
+/// and the other request too if `all_held` (a secondary limit) or not at
+/// all otherwise.
+fn assert_held(
+    s: &Setup,
+    limited_at: Instant,
+    other_done: Instant,
+    wait: Duration,
+    all_held: bool,
+) {
     let issues: Vec<_> = s
         .arrivals()
         .into_iter()
@@ -323,31 +332,38 @@ fn assert_held(s: &Setup, limited_at: Instant, other_done: Instant, wait: Durati
         "a search started during the wait was sent after {:?}",
         issues[0].at - limited_at
     );
-    assert!(
-        other_done - limited_at < wait / 2,
-        "a request that is not a search was held for {:?}",
-        other_done - limited_at
-    );
+    if all_held {
+        assert!(
+            other_done - limited_at >= wait,
+            "a request that is not a search was sent during a secondary limit"
+        );
+    } else {
+        assert!(
+            other_done - limited_at < wait / 2,
+            "a request that is not a search was held for {:?}",
+            other_done - limited_at
+        );
+    }
     let stats = s.client.stats();
     assert_eq!(stats.requests, 4);
     assert_eq!(stats.rate_limit_waits, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_secondary_limit_holds_searches_started_during_the_wait() {
+async fn a_secondary_limit_holds_every_request_started_during_the_wait() {
     let (s, limited_at, _, other_done) = search_started_during_a_wait(secondary_limit).await;
-    assert_held(&s, limited_at, other_done, MINUTE);
+    assert_held(&s, limited_at, other_done, MINUTE, true);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn retry_after_holds_searches_started_during_the_wait() {
+async fn retry_after_holds_every_request_started_during_the_wait() {
     fn limited() -> ResponseTemplate {
         ResponseTemplate::new(403)
             .insert_header("retry-after", "1")
             .set_body_json(json!({ "message": "You have triggered an abuse detection mechanism." }))
     }
     let (s, limited_at, _, other_done) = search_started_during_a_wait(limited).await;
-    assert_held(&s, limited_at, other_done, Duration::from_millis(950));
+    assert_held(&s, limited_at, other_done, Duration::from_millis(950), true);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -364,7 +380,13 @@ async fn an_exhausted_search_limit_holds_searches_until_the_reset() {
     }
     // The wait lasts until one second after the reset, at least a second.
     let (s, limited_at, _, other_done) = search_started_during_a_wait(limited).await;
-    assert_held(&s, limited_at, other_done, Duration::from_millis(950));
+    assert_held(
+        &s,
+        limited_at,
+        other_done,
+        Duration::from_millis(950),
+        false,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -478,16 +478,27 @@ deleting a repository that was already in the account's cache.
 - When the primary rate limit is exhausted, `ghusage` waits for the reset if
   it is at most 15 minutes away; otherwise the request fails with a
   rate-limit error. Secondary rate limits and `Retry-After` are honored.
-  A rate limit holds every request of the same kind (REST, search or
-  GraphQL), and a request gives up after three rate limits in a row.
-- Once a response reports that a kind's rate limit is nearly used up (at most
-  a hundredth of it or twice `--jobs` requests left, whichever is more, but
-  never more than a tenth), `ghusage` spreads the last requests of that kind
-  evenly until the reset instead of running into the limit. Until then no
-  request is held, so a sync that does not use up the rate limit is not
-  slowed down. The rate limit is shared with every other tool that uses the
-  same token, so a sync that uses up what another tool left can take until
-  the reset.
+  An exhausted limit holds every request of the same kind (REST, search or
+  GraphQL); a secondary limit holds every request. A request gives up after
+  three rate limits in a row.
+- A tenth of each rate limit is kept for the other tools that use the same
+  token. Once a response reports that only that much is left (counting the
+  requests still in flight, each GraphQL query at the highest cost of a
+  query seen so far; the cost of a query is known only once it is
+  answered, so before the first answer it is taken as one point),
+  `ghusage` sends nothing more of that kind: if
+  the reset is at most a minute away it waits for it, otherwise the
+  remaining requests of that kind fail without being sent, and the data
+  they would fetch is marked `partial` with a reason that names the rate
+  limit (`core`, `search` or `graphql`) and its reset time. Until then no
+  request is held, so a sync that does not get near the limit is not slowed
+  down.
+- `--api-budget core=N,search=N,graphql=N` (any of them) caps what one run
+  may use of each rate limit: requests for `core` and `search`, points for
+  `graphql`. Once a budget is used up, requests of that kind stop the same
+  way. Responses `304 Not Modified` are not counted. A GraphQL query's cost
+  is known only once it is answered, so the queries in flight when the
+  budget runs out can go a little past it.
 - Pull requests, commits and issues are synced at the same time. If one of
   them fails as a whole, for example because its search keeps failing (a
   rate limit too far away, or an error that persists after the retries),
@@ -500,7 +511,7 @@ deleting a repository that was already in the account's cache.
   those fails, commits coverage is `partial` as well and says which
   repositories are unknown. The next sync fetches what is missing. A
   rejected token (HTTP 401) stops the whole sync with exit code 3.
-- While a search waits for the secondary rate limit, work that does not need
+- While a search waits for the search rate limit, work that does not need
   its results goes on. For example, the default branches of the repositories
   from step 1 of [How commits are found](#how-commits-are-found) are listed
   without waiting for the commit, pull request and issue searches, and the

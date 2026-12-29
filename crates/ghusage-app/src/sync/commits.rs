@@ -144,7 +144,7 @@ async fn persist_commit_range(
                     returned_id = %full.id,
                     "repository lookup answered with another repository; keeping the one found by search"
                 ),
-                Err(e @ ApiError::Unauthorized) => return Err(e.into()),
+                Err(e) if e.is_auth() || e.is_quota_stop() => return Err(e.into()),
                 // The repository is gone or not visible: there is nothing
                 // more to learn about it.
                 Err(ApiError::NotFound(_)) => {}
@@ -295,11 +295,12 @@ async fn resolve_pr_repositories(
         .into_iter()
         .zip(repository_details(client, opts, lookups).await)
         .collect();
-    if details
+    let fatal = details
         .values()
-        .any(|d| matches!(d, Err(ApiError::Unauthorized)))
-    {
-        return Err(ApiError::Unauthorized.into());
+        .filter_map(|d| d.as_ref().err())
+        .find(|e| e.is_auth() || e.is_quota_stop());
+    if let Some(e) = fatal {
+        return Err(e.clone().into());
     }
     let mut unresolved = Vec::new();
     for (reference, key) in remote {
@@ -403,7 +404,7 @@ async fn sync_listed_commits(
     let pushed_listings = async {
         let (pushed, listing_failure) = match client.pushed_repositories(user, earliest).await {
             Ok(list) => (list, None),
-            Err(e @ ApiError::Unauthorized) => return Err(e.into()),
+            Err(e) if e.is_auth() || e.is_quota_stop() => return Err(e.into()),
             Err(e) => (Vec::new(), Some(format!("repository list failed: {e}"))),
         };
         let mut listings = Vec::with_capacity(ranges.len());
@@ -737,7 +738,7 @@ async fn list_default_branches(
                 listed.reasons.extend(found.reason);
                 listed.found.extend(found.items);
             }
-            Err(e @ ApiError::Unauthorized) => return Err(e.into()),
+            Err(e) if e.is_auth() || e.is_quota_stop() => return Err(e.into()),
             Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => {
                 listed
                     .inaccessible

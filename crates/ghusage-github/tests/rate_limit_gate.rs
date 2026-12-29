@@ -1,12 +1,14 @@
-//! A rate limit holds every request of the limited resource (REST `core`,
-//! `graphql` or `search`), not only the request that was limited. Waits for
+//! A primary rate limit holds every request of the limited resource (REST
+//! `core`, `graphql` or `search`), not only the request that was limited;
+//! a secondary limit holds the requests of every resource. Waits for
 //! secondary limits grow when the limit is hit again before a request
 //! succeeds, a request gives up after three limits in a row, and once a
-//! request gives up on a rate limit, nothing more of that resource is sent.
-//! Requests of the other resources are never held. Once a response
-//! reports that a resource's quota is nearly used up, its last requests
-//! are spread until the reset instead of running into the limit. A quota
-//! that is low but lasts the requests holds nothing.
+//! request gives up on a rate limit, nothing more of that resource (every
+//! resource, after a secondary limit) is sent. Once a response reports
+//! that a resource's quota is down to a tenth of its limit, nothing more
+//! of it is sent: the requests wait for a reset within a minute, and fail
+//! without being sent otherwise. The run's budget per resource stops it
+//! the same way. A quota above the reserve holds nothing.
 
 mod common;
 
@@ -87,7 +89,7 @@ impl Respond for Scripted {
 }
 
 struct Setup {
-    _server: MockServer,
+    server: MockServer,
     client: Arc<GitHubClient>,
     arrivals: Arc<Mutex<Vec<Arrival>>>,
     graphql: Arc<Mutex<VecDeque<ResponseTemplate>>>,
@@ -173,7 +175,7 @@ async fn setup() -> Setup {
         c.backoff_base = BASE;
     }));
     Setup {
-        _server: server,
+        server,
         client,
         arrivals,
         graphql,
@@ -184,8 +186,14 @@ async fn setup() -> Setup {
 /// Request `first` is limited with `response`. While it waits, request
 /// `second` of the same resource starts, and so does a request of the
 /// other resource. Asserts that `second` reached the server only after
-/// `wait`, and the other request at once.
-async fn held_during_the_wait(graphql_limited: bool, response: ResponseTemplate, wait: Duration) {
+/// `wait`, and the other request at once, or after `wait` too when
+/// `all_held` (a secondary limit).
+async fn held_during_the_wait(
+    graphql_limited: bool,
+    response: ResponseTemplate,
+    wait: Duration,
+    all_held: bool,
+) {
     let s = setup().await;
     let (same, other) = if graphql_limited {
         s.queue_graphql(vec![response]);
@@ -210,11 +218,20 @@ async fn held_during_the_wait(graphql_limited: bool, response: ResponseTemplate,
     r.unwrap();
     first.await.unwrap().0.unwrap();
     second.await.unwrap().0.unwrap();
-    assert!(
-        other_done - limited_at < wait / 2,
-        "a request of another resource was held for {:?}",
-        other_done - limited_at
-    );
+    if all_held {
+        let other_sent = s.arrivals(other)[0].at;
+        assert!(
+            other_sent - limited_at >= wait,
+            "a request of another resource was sent {:?} after a secondary limit",
+            other_sent - limited_at
+        );
+    } else {
+        assert!(
+            other_done - limited_at < wait / 2,
+            "a request of another resource was held for {:?}",
+            other_done - limited_at
+        );
+    }
     assert_eq!(s.arrivals(other).len(), 1);
     let arrivals = s.arrivals(same);
     assert_eq!(arrivals.len(), 3, "{arrivals:?}");
@@ -229,28 +246,53 @@ async fn held_during_the_wait(graphql_limited: bool, response: ResponseTemplate,
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_secondary_limit_on_graphql_holds_the_other_graphql_requests() {
-    held_during_the_wait(true, secondary_limit(), MINUTE).await;
+async fn a_secondary_limit_on_graphql_holds_the_requests_of_every_resource() {
+    held_during_the_wait(true, secondary_limit(), MINUTE, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_secondary_limit_on_rest_holds_the_other_rest_requests() {
-    held_during_the_wait(false, secondary_limit(), MINUTE).await;
+async fn a_secondary_limit_on_rest_holds_the_requests_of_every_resource() {
+    held_during_the_wait(false, secondary_limit(), MINUTE, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_after_holds_the_requests_of_every_resource() {
+    let limited = secondary_limit().insert_header("retry-after", "1");
+    held_during_the_wait(false, limited, Duration::from_millis(950), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_after_with_nothing_left_holds_the_requests_of_every_resource() {
+    // Retry-After decides, not the reset an hour away.
+    let reset = jiff::Timestamp::now().as_second() + 3600;
+    let limited = ResponseTemplate::new(403)
+        .insert_header("x-ratelimit-limit", "5000")
+        .insert_header("x-ratelimit-remaining", "0")
+        .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+        .insert_header("retry-after", "1")
+        .set_body_json(json!({ "message": "API rate limit exceeded for user ID 1." }));
+    held_during_the_wait(false, limited, Duration::from_millis(950), true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_exhausted_graphql_limit_holds_the_other_graphql_requests_until_the_reset() {
     // The wait lasts until one second after the reset, at least a second.
-    held_during_the_wait(true, graphql_exhausted(1), Duration::from_millis(950)).await;
+    held_during_the_wait(
+        true,
+        graphql_exhausted(1),
+        Duration::from_millis(950),
+        false,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn too_many_requests_without_retry_after_waits_at_least_a_minute() {
-    held_during_the_wait(false, too_many_requests(), MINUTE).await;
+    held_during_the_wait(false, too_many_requests(), MINUTE, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn secondary_waits_grow_and_three_limits_in_a_row_give_up_on_the_resource() {
+async fn secondary_waits_grow_and_three_limits_in_a_row_give_up_on_every_resource() {
     let s = setup().await;
     s.queue_graphql(vec![
         secondary_limit(),
@@ -270,12 +312,13 @@ async fn secondary_waits_grow_and_three_limits_in_a_row_give_up_on_the_resource(
     assert_eq!(stats.rate_limit_waits, 2);
     assert_eq!(stats.requests, 3);
 
-    // Nothing more of the resource is sent.
+    // Nothing more of the resource is sent, nor of the other resources.
     let (r, _) = s.repository("b").await.unwrap();
     assert!(matches!(r, Err(ApiError::RateLimited { .. })), "{r:?}");
     assert_eq!(s.arrivals("/graphql").len(), 3);
-    // The other resources are not affected.
-    s.user("octocat").await.unwrap().0.unwrap();
+    let (r, _) = s.user("octocat").await.unwrap();
+    assert!(matches!(r, Err(ApiError::RateLimited { .. })), "{r:?}");
+    assert!(s.arrivals("/users/").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -362,10 +405,9 @@ fn spread(arrivals: &[Arrival]) -> Duration {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_low_quota_spreads_the_requests_until_the_reset() {
+async fn a_quota_down_to_the_reserve_holds_the_requests_until_a_near_reset() {
     let s = setup().await;
-    // Three of 5000 left, reset in two to three seconds: one request about
-    // every second.
+    // Three of 5000 left, reset in two to three seconds.
     s.queue_rest(vec![core_quota(3, 5000, 3)]);
     s.user("a").await.unwrap().0.unwrap();
     let tasks = [s.user("b"), s.user("c"), s.user("d")];
@@ -376,33 +418,24 @@ async fn a_low_quota_spreads_the_requests_until_the_reset() {
     for t in tasks {
         t.await.unwrap().0.unwrap();
     }
-    let mut arrivals = s.arrivals("/users/");
-    arrivals.sort_by_key(|a| a.at);
+    let arrivals = s.arrivals("/users/");
     assert_eq!(arrivals.len(), 4);
-    for pair in arrivals.windows(2) {
-        assert!(
-            pair[1].at - pair[0].at >= Duration::from_millis(600),
-            "requests were not spread: {arrivals:?}"
-        );
-    }
-    assert_eq!(s.client.stats().rate_limit_waits, 0);
-
-    // After the reset, requests go out at once again.
-    tokio::time::sleep_until((arrivals[0].at + Duration::from_secs(3)).into()).await;
-    let tasks = [s.user("e"), s.user("f"), s.user("g"), s.user("h")];
-    for t in tasks {
-        t.await.unwrap().0.unwrap();
-    }
-    let later = &s.arrivals("/users/")[4..];
-    assert_eq!(later.len(), 4);
+    // After the reset, the requests go out at once.
+    let later = &arrivals[1..];
+    assert!(
+        later
+            .iter()
+            .all(|a| a.at - arrivals[0].at >= Duration::from_millis(1900)),
+        "sent before the reset: {arrivals:?}"
+    );
     assert!(spread(later) < Duration::from_millis(300), "{later:?}");
+    assert_eq!(s.client.stats().rate_limit_waits, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plentiful_quota_adds_no_delay() {
     let s = setup().await;
-    // 12% left, far above the last 50 that are spread. Spread over the
-    // minute to the reset, the requests would go out 100 ms apart.
+    // 12% left, above the tenth kept in reserve.
     s.queue_rest(vec![core_quota(600, 5000, 60)]);
     s.user("a").await.unwrap().0.unwrap();
     let tasks: Vec<_> = (0..8).map(|_| s.user("b")).collect();
@@ -415,36 +448,83 @@ async fn a_plentiful_quota_adds_no_delay() {
     assert_eq!(s.client.stats().rate_limit_waits, 0);
 }
 
+fn expect_reserve(r: Result<(), ApiError>, resource: &str) {
+    match r {
+        Err(ApiError::QuotaReserve {
+            resource: r,
+            reserve: 500,
+            ..
+        }) if r == resource => {}
+        other => panic!("expected QuotaReserve for {resource}, got {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_low_quota_that_lasts_the_sync_adds_no_delay() {
+async fn a_quota_down_to_the_reserve_with_a_distant_reset_stops_the_resource() {
     let s = setup().await;
-    // 8% left, ten minutes to the reset: far more than these requests need.
-    // Spread until the reset, they would go out 1.5 s apart.
+    // 8% left, ten minutes to the reset.
     s.queue_rest(vec![core_quota(400, 5000, 600)]);
     s.user("a").await.unwrap().0.unwrap();
-    let tasks: Vec<_> = (0..8).map(|_| s.user("b")).collect();
+    let started = Instant::now();
+    let tasks: Vec<_> = (0..4).map(|_| s.user("b")).collect();
     for t in tasks {
-        t.await.unwrap().0.unwrap();
+        expect_reserve(t.await.unwrap().0, "core");
     }
-    let later = &s.arrivals("/users/")[1..];
-    assert_eq!(later.len(), 8);
-    assert!(spread(later) < Duration::from_millis(300), "{later:?}");
+    assert!(started.elapsed() < Duration::from_millis(300));
+    // Nothing more was sent, and GraphQL is a separate limit.
+    assert_eq!(s.arrivals("/users/").len(), 1);
+    s.repository("a").await.unwrap().0.unwrap();
     assert_eq!(s.client.stats().rate_limit_waits, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn nothing_left_with_a_distant_reset_does_not_wait_ahead() {
+async fn requests_in_flight_count_against_the_reserve() {
     let s = setup().await;
-    // The reset is two minutes away, longer than the gate holds a request
-    // for a low quota: the next request goes out at once and the limit is
-    // handled if GitHub reports it.
-    s.queue_rest(vec![core_quota(0, 5000, 120)]);
+    // Four requests above the reserve. Eight start at once: four are sent,
+    // and once their answers report the reserve, the others are not.
+    s.queue_rest(vec![core_quota(504, 5000, 600)]);
     s.user("a").await.unwrap().0.unwrap();
-    s.user("b").await.unwrap().0.unwrap();
-    let arrivals = s.arrivals("/users/");
-    assert_eq!(arrivals.len(), 2);
-    let gap = arrivals[1].at - arrivals[0].at;
-    assert!(gap < Duration::from_millis(300), "{gap:?}");
+    s.queue_rest((0..4).map(|i| core_quota(503 - i, 5000, 600)).collect());
+    let tasks: Vec<_> = (0..8).map(|_| s.user("b")).collect();
+    let mut sent = 0;
+    for t in tasks {
+        match t.await.unwrap().0 {
+            Ok(()) => sent += 1,
+            r => expect_reserve(r, "core"),
+        }
+    }
+    assert_eq!(sent, 4);
+    assert_eq!(s.arrivals("/users/").len(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_budget_of_a_resource_stops_it_without_holding_the_others() {
+    let s = setup().await;
+    let client = Arc::new(client_with(&s.server, |c| {
+        c.concurrency = 8;
+        c.backoff_base = BASE;
+        c.api_budget = "core=3,graphql=100".parse().unwrap();
+    }));
+    let tasks: Vec<_> = (0..5)
+        .map(|_| {
+            let c = client.clone();
+            tokio::spawn(async move { c.user("a").await.map(|_| ()) })
+        })
+        .collect();
+    let mut sent = 0;
+    for t in tasks {
+        match t.await.unwrap() {
+            Ok(()) => sent += 1,
+            Err(ApiError::BudgetSpent {
+                resource: "core",
+                budget: 3,
+            }) => {}
+            other => panic!("expected BudgetSpent, got {other:?}"),
+        }
+    }
+    assert_eq!(sent, 3);
+    assert_eq!(s.arrivals("/users/").len(), 3);
+    client.repository("acme", "widget").await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
