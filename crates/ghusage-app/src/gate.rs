@@ -282,12 +282,41 @@ pub fn current_key(cfg: &SessionConfig) -> Result<ConsentKey> {
 /// follows the explanation, e.g. "; showing cached data".
 #[must_use]
 pub fn not_contacted(what: &str) -> String {
-    format!(
-        "GitHub was not contacted because ghusage has no consent to use the GitHub API{what}. \
-        To allow it, run ghusage once in a terminal and answer the prompt, pass --yes, \
-        or set {}=1",
-        consent::ALLOW_SYNC_ENV
-    )
+    Withheld::NoConsent.message(what)
+}
+
+/// Why a run shows the cache instead of syncing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Withheld {
+    /// There is no consent to use the GitHub API.
+    NoConsent,
+    /// `GET /user` showed another account, and the user did not allow it.
+    AccountRefused(AccountChange),
+}
+
+impl Withheld {
+    /// Explains what happened and how to allow syncing; `what` follows the
+    /// explanation, e.g. "; showing cached data".
+    #[must_use]
+    pub fn message(&self, what: &str) -> String {
+        let allow = format!(
+            "run ghusage once in a terminal and answer the prompt, pass --yes, or set {}=1",
+            consent::ALLOW_SYNC_ENV
+        );
+        match self {
+            Self::NoConsent => format!(
+                "GitHub was not contacted because ghusage has no consent to use the GitHub API\
+                {what}. To allow it, {allow}"
+            ),
+            Self::AccountRefused(change) => format!(
+                "ghusage checked the GitHub account with one request and stopped before syncing: \
+                the token now belongs to {}, but consent to use the GitHub API was given for {}\
+                {what}. To allow this account, {allow}",
+                sanitize_line(&change.current),
+                sanitize_line(&change.consented)
+            ),
+        }
+    }
 }
 
 fn resolve_credentials(
@@ -395,6 +424,27 @@ mod tests {
         let text = notice.text();
         assert!(text.contains("given for me"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text}");
+    }
+
+    #[test]
+    fn a_refused_account_says_that_github_was_asked_once() {
+        let refused = Withheld::AccountRefused(AccountChange {
+            consented: "me".into(),
+            current: "evil\u{1b}[2J".into(),
+        });
+        let text = refused.message("; showing cached data");
+        assert!(text.contains("one request"), "{text}");
+        assert!(text.contains("stopped before syncing"), "{text}");
+        assert!(
+            text.contains("given for me; showing cached data."),
+            "{text}"
+        );
+        assert!(!text.contains("not contacted"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+
+        let text = Withheld::NoConsent.message("; showing cached data");
+        assert!(text.contains("GitHub was not contacted"), "{text}");
+        assert!(text.contains("GitHub API; showing cached data."), "{text}");
     }
 
     #[test]

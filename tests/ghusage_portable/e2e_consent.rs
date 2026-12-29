@@ -243,7 +243,52 @@ async fn reports_check_the_account_of_a_stored_consent() {
     r.expect_code(0).assert_clean();
     assert_eq!(r.json()["account"]["login"], ME);
     assert!(r.stderr.contains("given for someone"), "{}", r.stderr);
+    assert!(r.stderr.contains("with one request"), "{}", r.stderr);
     assert!(r.stderr.contains("showing cached data"), "{}", r.stderr);
+    assert!(!r.stderr.contains("not contacted"), "{}", r.stderr);
+    assert_eq!(r.stderr.matches("note:").count(), 1, "{}", r.stderr);
     let after = requests(&server).await;
     assert!(after[before..].iter().all(|r| r.url.path() == "/user"));
+
+    let uncached = "https://github.com/acme/widget/pull/999";
+    let r = run_without_permission(&env, &["pr", uncached]).await;
+    r.expect_code(7).assert_clean();
+    assert!(r.stderr.contains("with one request"), "{}", r.stderr);
+    assert!(r.stderr.contains("is not cached"), "{}", r.stderr);
+    assert!(!r.stderr.contains("not contacted"), "{}", r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_without_consent_prints_one_note() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    env.run(&["sync", "--since", SINCE, "--until", "2024-03-06"])
+        .await
+        .expect_code(0)
+        .assert_clean();
+    let before = requests(&server).await.len();
+
+    // The cache covers only part of the period.
+    let report = [
+        "daily",
+        "--since",
+        SINCE,
+        "--until",
+        UNTIL,
+        "--max-age",
+        "0",
+    ];
+    let r = run_without_permission(&env, &report).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.stderr.matches("note:").count(), 1, "{}", r.stderr);
+    assert!(r.stderr.contains("showing cached data"), "{}", r.stderr);
+    assert!(!r.stderr.contains("offline mode"), "{}", r.stderr);
+    assert_eq!(requests(&server).await.len(), before);
+
+    let mut offline = report.to_vec();
+    offline.push("--offline");
+    let r = run_without_permission(&env, &offline).await;
+    r.expect_code(0).assert_clean();
+    assert!(r.stderr.contains("offline mode"), "{}", r.stderr);
+    assert!(!r.stderr.contains("consent"), "{}", r.stderr);
 }

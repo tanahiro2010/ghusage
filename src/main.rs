@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use ghusage_app::consent::NoNetworkReason;
-use ghusage_app::gate::{self, Access, AccountChange};
+use ghusage_app::gate::{self, Access, AccountChange, Withheld};
 use ghusage_app::report::{self, QueryContext, ReportKind};
 use ghusage_app::session::{Session, SessionConfig};
 use ghusage_app::sync::SyncReport;
@@ -144,29 +144,26 @@ fn ask_again(cfg: &mut SessionConfig, change: AccountChange) -> Result<bool> {
     Ok(access == Access::Granted)
 }
 
-/// Opens a session like [`Session::open`]; `None` when the token's account
-/// changed and the user did not allow the new one.
-async fn open_session(cfg: &mut SessionConfig) -> Result<Option<Session>> {
+/// Opens a session like [`Session::open`]; `Err(Withheld)` when the token's
+/// account changed and the user did not allow the new one.
+async fn open_session(cfg: &mut SessionConfig) -> Result<std::result::Result<Session, Withheld>> {
     loop {
         match Session::open(cfg.clone()).await {
             Err(e) => match account_change(&e) {
                 Some(change) if ask_again(cfg, change.clone())? => {}
-                Some(_) => {
-                    eprintln!("note: {}", clean(&e));
-                    return Ok(None);
-                }
+                Some(change) => return Ok(Err(Withheld::AccountRefused(change))),
                 None => return Err(e),
             },
-            Ok(s) => return Ok(Some(s)),
+            Ok(s) => return Ok(Ok(s)),
         }
     }
 }
 
-/// Opens the cache without contacting GitHub, because there is no consent.
+/// Opens the cache without syncing, for the reason in `withheld`.
 /// Fails with [`exit::NO_CONSENT`] when nothing is cached.
-async fn cached_session(mut cfg: SessionConfig) -> Result<Session> {
+async fn cached_session(mut cfg: SessionConfig, withheld: &Withheld) -> Result<Session> {
     cfg.offline = true;
-    let nothing_cached = || AppError::NoConsent(gate::not_contacted(" and nothing is cached"));
+    let nothing_cached = || AppError::NoConsent(withheld.message(" and nothing is cached"));
     let s = match Session::open(cfg).await {
         Ok(s) => s,
         Err(AppError::Other(_)) => return Err(nothing_cached()),
@@ -175,7 +172,7 @@ async fn cached_session(mut cfg: SessionConfig) -> Result<Session> {
     if s.coverage()?.is_empty() {
         return Err(nothing_cached());
     }
-    eprintln!("note: {}", gate::not_contacted("; showing cached data"));
+    eprintln!("note: {}", withheld.message("; showing cached data"));
     Ok(s)
 }
 
@@ -447,27 +444,30 @@ async fn run(cli: Cli) -> Result<i32> {
 /// Opens a session and fills gaps for `period` unless offline. Returns the
 /// period to report: when the cache was synced within `--max-age`, it ends
 /// at that sync instead of fetching the last few minutes again.
-/// Without consent, it shows the cache without contacting GitHub.
-async fn prepared_session(g: &GlobalArgs, period: Period, zone: Zone) -> Result<(Session, Period)> {
+/// Without consent, it shows the cache without syncing, and the third value
+/// says why.
+async fn prepared_session(
+    g: &GlobalArgs,
+    period: Period,
+    zone: Zone,
+) -> Result<(Session, Period, Option<Withheld>)> {
     let mut cfg = session_config(g);
-    let mut access = authorize(g, &mut cfg)?;
+    let mut withheld = match authorize(g, &mut cfg)? {
+        Access::Denied(NoNetworkReason::NoConsent) => Some(Withheld::NoConsent),
+        _ => None,
+    };
     loop {
-        if access == Access::Denied(NoNetworkReason::NoConsent) {
-            return Ok((cached_session(cfg).await?, period));
+        if let Some(withheld) = withheld {
+            let s = cached_session(cfg, &withheld).await?;
+            return Ok((s, period, Some(withheld)));
         }
         match Box::pin(synced_session(g, cfg.clone(), period, &zone)).await {
             Err(e) => match account_change(&e) {
-                Some(change) => {
-                    access = if ask_again(&mut cfg, change)? {
-                        Access::Granted
-                    } else {
-                        eprintln!("note: {}", clean(&e));
-                        Access::Denied(NoNetworkReason::NoConsent)
-                    };
-                }
+                Some(change) if ask_again(&mut cfg, change.clone())? => {}
+                Some(change) => withheld = Some(Withheld::AccountRefused(change)),
                 None => return Err(e),
             },
-            ok => return ok,
+            Ok((s, shown)) => return Ok((s, shown, None)),
         }
     }
 }
@@ -612,7 +612,7 @@ async fn report_cmd(
     kind: ReportKind,
     details: bool,
 ) -> Result<i32> {
-    let (s, period) = prepared_session(g, period(g, cmd, &zone)?, zone.clone()).await?;
+    let (s, period, withheld) = prepared_session(g, period(g, cmd, &zone)?, zone.clone()).await?;
     let ds = s.dataset(Some(period))?;
     let ctx = QueryContext {
         period,
@@ -636,7 +636,12 @@ async fn report_cmd(
         })?,
     };
     print_stdout(&out)?;
-    if s.is_offline() && !r.overall_coverage().is_complete() && g.format == Format::Table {
+    // Without consent, the note printed when opening the cache says enough.
+    if s.is_offline()
+        && withheld.is_none()
+        && !r.overall_coverage().is_complete()
+        && g.format == Format::Table
+    {
         eprintln!("note: offline mode; some of the period has not been synced");
     }
     Ok(require_complete(g, r.overall_coverage()))
@@ -661,7 +666,7 @@ async fn pr_cmd(g: &GlobalArgs, a: &cli::PrArgs, zone: Zone) -> Result<i32> {
             )));
         }
     }
-    let (mut s, refused) = single_item_session(g).await?;
+    let (mut s, withheld) = single_item_session(g).await?;
     if let Some(reason) = &s.offline_state().reason {
         eprintln!(
             "warning: GitHub is not reachable ({}); showing cached data",
@@ -683,8 +688,8 @@ async fn pr_cmd(g: &GlobalArgs, a: &cli::PrArgs, zone: Zone) -> Result<i32> {
     };
     let pr_id = loaded.pr_id;
     let Some(pr_id) = pr_id else {
-        if refused {
-            return Err(AppError::NoConsent(gate::not_contacted(&format!(
+        if let Some(withheld) = withheld {
+            return Err(AppError::NoConsent(withheld.message(&format!(
                 " and pull request {owner}/{name}#{number} is not cached"
             ))));
         }
@@ -711,29 +716,31 @@ async fn pr_cmd(g: &GlobalArgs, a: &cli::PrArgs, zone: Zone) -> Result<i32> {
     Ok(require_complete(g, r.coverage))
 }
 
-/// Opens a session for `pr` and `commit`, and whether GitHub was left out
-/// for lack of consent; the cache is then read without contacting it.
-async fn single_item_session(g: &GlobalArgs) -> Result<(Session, bool)> {
+/// Opens a session for `pr` and `commit`, and why GitHub was left out when
+/// it was; the cache is then read without contacting it.
+async fn single_item_session(g: &GlobalArgs) -> Result<(Session, Option<Withheld>)> {
     let mut cfg = session_config(g);
-    if authorize(g, &mut cfg)? == Access::Granted
-        && let Some(s) = open_session(&mut cfg).await?
-    {
-        return Ok((s, false));
-    }
-    let offline = cfg.offline;
-    cfg.offline = true;
-    let s = match Session::open(cfg).await {
-        Err(AppError::Other(_)) if !offline => {
-            return Err(AppError::NoConsent(gate::not_contacted(
-                " and nothing is cached",
-            )));
-        }
-        s => s?,
+    let withheld = match authorize(g, &mut cfg)? {
+        Access::Granted => match open_session(&mut cfg).await? {
+            Ok(s) => return Ok((s, None)),
+            Err(withheld) => Some(withheld),
+        },
+        Access::Denied(NoNetworkReason::NoConsent) => Some(Withheld::NoConsent),
+        Access::Denied(_) => None,
     };
-    if !offline {
-        eprintln!("note: {}", gate::not_contacted("; showing cached data"));
+    cfg.offline = true;
+    let s = match (Session::open(cfg).await, &withheld) {
+        (Err(AppError::Other(_)), Some(withheld)) => {
+            return Err(AppError::NoConsent(
+                withheld.message(" and nothing is cached"),
+            ));
+        }
+        (s, _) => s?,
+    };
+    if let Some(withheld) = &withheld {
+        eprintln!("note: {}", withheld.message("; showing cached data"));
     }
-    Ok((s, !offline))
+    Ok((s, withheld))
 }
 
 async fn commit_cmd(g: &GlobalArgs, a: &cli::CommitArgs, zone: Zone) -> Result<i32> {
@@ -743,21 +750,21 @@ async fn commit_cmd(g: &GlobalArgs, a: &cli::CommitArgs, zone: Zone) -> Result<i
             ghusage_core::sanitize::sanitize_line(&a.reference)
         )));
     };
-    let (mut s, refused) = single_item_session(g).await?;
+    let (mut s, withheld) = single_item_session(g).await?;
     if let Some(reason) = &s.offline_state().reason {
         eprintln!(
             "warning: GitHub is not reachable ({}); showing cached data",
             clean(reason)
         );
     }
-    let loaded = match ghusage_app::commit::load(&mut s, &target).await {
-        Err(e) if refused && e.is_offline() => {
-            return Err(AppError::NoConsent(gate::not_contacted(&format!(
+    let loaded = match (ghusage_app::commit::load(&mut s, &target).await, &withheld) {
+        (Err(e), Some(withheld)) if e.is_offline() => {
+            return Err(AppError::NoConsent(withheld.message(&format!(
                 " and commit {} is not cached",
                 ghusage_core::sanitize::sanitize_line(&a.reference)
             ))));
         }
-        loaded => loaded?,
+        (loaded, _) => loaded?,
     };
     let redact = g.format != Format::Table && !g.include_private;
     let r = ghusage_app::commit::report(&loaded, a.patch, redact);
@@ -928,8 +935,7 @@ async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {
             let opened = open_session(&mut online_cfg).await?;
             cfg.client.allow_requests = online_cfg.client.allow_requests;
             cfg.consent = online_cfg.consent;
-            opened
-                .ok_or_else(|| AppError::NoConsent(gate::not_contacted(" and nothing is cached")))?
+            opened.map_err(|w| AppError::NoConsent(w.message(" and nothing is cached")))?
         }
         Err(AppError::Other(_)) if access == Access::Denied(NoNetworkReason::NoConsent) => {
             return Err(AppError::NoConsent(gate::not_contacted(

@@ -50,7 +50,7 @@ pub enum AppError {
     /// The token belongs to another account than the one consent was given
     /// for.
     #[error(
-        "the GitHub token now belongs to {current}, but consent to use the GitHub API was given for {consented}"
+        "ghusage checked the GitHub account with one request and stopped: the token now belongs to {current}, but consent to use the GitHub API was given for {consented}"
     )]
     AccountChanged {
         /// Login recorded with the consent.
