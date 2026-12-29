@@ -3,8 +3,10 @@ name: Release
 # Publishes a release to npm.
 #
 # - Publishing the GitHub Release of a tag `vX.Y.Z` (tagpr creates it as a
-#   draft) builds the tag again (release-build.yml) and publishes it. The tag
-#   must be on `dev` and match the version in Cargo.toml.
+#   draft) publishes the npm packages that the tagpr run built and verified
+#   from the tag. When they are no longer available (artifacts expire), it
+#   builds the tag again (release-build.yml) and publishes that. The tag must
+#   be on `dev` and match the version in Cargo.toml.
 # - Running the workflow manually builds and verifies; it publishes only
 #   when the `publish` input is checked and the run is on a release tag, for
 #   example to retry a failed publish.
@@ -23,8 +25,50 @@ permissions:
   contents: read
 
 jobs:
+  # A successful tagpr run on `dev` for the tag's commit passed the same
+  # release-build.yml checks, so its packages are the ones to publish.
+  prebuilt:
+    name: find the packages built for the tag
+    if: github.event_name == 'release' || inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run-id: ${{ steps.find.outputs.run-id }}
+      version: ${{ steps.find.outputs.version }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" != tag ] || ! printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "Not a release tag; building instead."
+            exit 0
+          fi
+          SHA=$(gh api "repos/$REPO/commits/refs/tags/$TAG" --jq .sha)
+          export SHA
+          runs=$(gh api "repos/$REPO/actions/workflows/tagpr.yml/runs?head_sha=$SHA&status=success&per_page=100" \
+            --jq '.workflow_runs[] | select(.head_sha == env.SHA and .head_branch == "dev" and .head_repository.full_name == env.REPO and (.event == "push" or .event == "workflow_dispatch")) | .id')
+          for id in $runs; do
+            if [ -n "$(gh api "repos/$REPO/actions/runs/$id/artifacts?name=npm-packages" --jq '.artifacts[] | select(.expired | not) | .id')" ]; then
+              echo "Publishing npm-packages from tagpr run $id ($SHA)."
+              echo "run-id=$id" >> "$GITHUB_OUTPUT"
+              echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "No tagpr run of $SHA has npm-packages; building the tag again."
+
   build:
     name: build
+    needs: prebuilt
+    if: >-
+      !cancelled() && needs.prebuilt.result != 'failure'
+      && needs.prebuilt.outputs.run-id == ''
     uses: ./.github/workflows/release-build.yml
     with:
       tag: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
@@ -32,14 +76,19 @@ jobs:
 
   publish:
     name: publish to npm
-    needs: build
-    if: github.event_name == 'release' || inputs.publish
+    needs: [prebuilt, build]
+    if: >-
+      !cancelled() && (github.event_name == 'release' || inputs.publish)
+      && needs.prebuilt.result == 'success'
+      && (needs.build.result == 'success'
+          || (needs.build.result == 'skipped' && needs.prebuilt.outputs.run-id != ''))
     runs-on: ubuntu-latest
     # npm trusted publishing: each package on npmjs.com trusts this
     # repository, this workflow file and this environment. Configure required
     # reviewers for the environment so every publish is approved.
     environment: npm
     permissions:
+      actions: read
       contents: read
       id-token: write
     steps:
@@ -53,13 +102,22 @@ jobs:
         with:
           name: npm-packages
           path: tgz
+          # Empty when this run built the packages.
+          run-id: ${{ needs.prebuilt.outputs.run-id }}
+          github-token: ${{ needs.prebuilt.outputs.run-id && github.token || '' }}
       - name: Publish platform packages, wait until they are served, then the main package
         shell: bash
         run: |
-          v="${{ needs.build.outputs.version }}"
+          v="${{ needs.build.outputs.version || needs.prebuilt.outputs.version }}"
           field() {
             tar -xOzf "$1" package/package.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s)[process.argv[1]]))' "$2"
           }
+          for f in tgz/*.tgz; do
+            if [ "$(field "$f" version)" != "$v" ]; then
+              echo "$f is not version $v; refusing to publish." >&2
+              exit 1
+            fi
+          done
           if [ "$(field "tgz/ghusage-$v.tgz" license)" = "UNLICENSED" ]; then
             echo "The package license is not set; refusing to publish." >&2
             exit 1
