@@ -329,7 +329,7 @@ The period then ends at that sync. `--max-age` (default `5m`, or the
 ### Progress
 
 While a sync runs and stderr is a terminal, `ghusage` shows a spinner with
-how many requests run in parallel (out of `--jobs`), how many have
+how many requests run in parallel (out of `--jobs` plus one search), how many have
 finished, and the state of pull requests, commits and issues. Below it are
 the requests in flight with how long each has been running (up to four, the
 rest counted), and the latest step (the repository or pull request just
@@ -572,10 +572,13 @@ deleting a repository that was already in the account's cache.
 
 ## Network behavior
 
-- Up to `--jobs` requests run in parallel (default 8, maximum 16). Search
-  requests are sent one at a time, because several searches at once soon
-  hit GitHub's secondary rate limits; REST and GraphQL requests are not
-  held up by them.
+- Up to `--jobs` REST and GraphQL requests run in parallel (default 8,
+  maximum 16), plus one search request. Search requests are sent one at a
+  time, because several searches at once soon hit GitHub's secondary rate
+  limits; searches and the other requests do not hold each other up. Of
+  the searches waiting, pull request searches go first, then issue
+  searches, then commit searches, and the next page of a search goes
+  before a new search.
 - Each request times out after 30 seconds and is retried up to 5 attempts in
   total with exponential backoff for timeouts, network errors and HTTP
   500/502/503/504.

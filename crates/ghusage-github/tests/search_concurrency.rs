@@ -208,3 +208,125 @@ async fn searches_retried_after_a_core_limit_stay_one_at_a_time() {
     }
     assert_eq!(client.stats().rate_limit_waits, REQUESTS as u64);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_is_not_held_up_by_other_requests() {
+    let server = MockServer::start().await;
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(path_regex("^/search/issues$"))
+        .respond_with(Recorded {
+            response: ResponseTemplate::new(200).set_body_json(search_page(0, false, Vec::new())),
+            arrivals: arrivals.clone(),
+        })
+        .mount(&server)
+        .await;
+    let slow = DELAY * 4;
+    Mock::given(path_regex("^/users/[a-z]+$"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(rest_user("octocat", "U_octo", "User"))
+                .set_delay(slow),
+        )
+        .mount(&server)
+        .await;
+    let client = Arc::new(client_with(&server, |c| c.concurrency = 2));
+    let jan1 = period("2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z");
+
+    let start = Instant::now();
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let c = client.clone();
+        tasks.push(tokio::spawn(
+            async move { c.user("octocat").await.map(|_| ()) },
+        ));
+    }
+    tokio::time::sleep(DELAY / 3).await;
+    client
+        .search_issues(
+            &format!("involves:{LOGIN}"),
+            IssueKind::PullRequest,
+            jan1.start,
+            false,
+        )
+        .await
+        .unwrap();
+    let searched = start.elapsed();
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+
+    assert!(
+        searched < slow,
+        "the search waited for the other requests: {searched:?}"
+    );
+    assert_eq!(arrivals.lock().unwrap().len(), 1);
+}
+
+/// Records the query of each search when it arrives, then answers with an
+/// empty page after [`DELAY`].
+struct RecordedQueries(Arc<Mutex<Vec<String>>>);
+
+impl Respond for RecordedQueries {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let q = req
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        self.0.lock().unwrap().push(q);
+        ResponseTemplate::new(200)
+            .set_body_json(search_page(0, false, Vec::new()))
+            .set_delay(DELAY)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_request_searches_go_before_waiting_issue_and_commit_searches() {
+    let server = MockServer::start().await;
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(path_regex("^/search/(commits|issues)$"))
+        .respond_with(RecordedQueries(queries.clone()))
+        .mount(&server)
+        .await;
+    let client = Arc::new(client_with(&server, |c| c.concurrency = 16));
+    let jan1 = period("2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z");
+
+    let search = |q: &'static str, kind| {
+        let c = client.clone();
+        tokio::spawn(async move {
+            c.search_issues(q, kind, jan1.start, false)
+                .await
+                .map(|_| ())
+        })
+    };
+    let mut tasks = vec![search("first", IssueKind::Issue)];
+    // Each waits behind the first search, in this order.
+    tokio::time::sleep(DELAY / 6).await;
+    let c = client.clone();
+    tasks.push(tokio::spawn(async move {
+        c.search_commits(LOGIN, jan1, false).await.map(|_| ())
+    }));
+    tokio::time::sleep(DELAY / 6).await;
+    tasks.push(search("involves:alice", IssueKind::Issue));
+    tokio::time::sleep(DELAY / 6).await;
+    tasks.push(search("involves:alice", IssueKind::PullRequest));
+    tokio::time::sleep(DELAY / 6).await;
+    tasks.push(search("reviewed-by:alice", IssueKind::PullRequest));
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+
+    let order: Vec<String> = queries
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|q| q.split(" updated:").next().unwrap().to_string())
+        .collect();
+    assert_eq!(order.len(), 5);
+    assert_eq!(order[0], "first is:issue");
+    assert_eq!(order[1], "involves:alice is:pr");
+    assert_eq!(order[2], "reviewed-by:alice is:pr");
+    assert_eq!(order[3], "involves:alice is:issue");
+    assert!(order[4].starts_with("author:alice"), "{order:?}");
+}
