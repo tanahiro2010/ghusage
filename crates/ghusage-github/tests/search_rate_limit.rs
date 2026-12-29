@@ -429,6 +429,64 @@ async fn pacing_ends_a_minute_after_the_wait() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn after_a_secondary_limit_on_a_search_only_searches_are_paced() {
+    const SEARCHES: usize = 4;
+    const OTHERS: usize = 6;
+    let s = setup_with(1, Limit::First(secondary_limit), 16, LONG_BASE).await;
+    let c = s.client.clone();
+    let commits = tokio::spawn(async move { c.search_commits(LOGIN, jan1(), false).await });
+    let limited_at = limited(&s).await;
+    // Searches and requests that are not searches start during the wait.
+    let mut searches = Vec::new();
+    for _ in 0..SEARCHES {
+        let c = s.client.clone();
+        searches.push(tokio::spawn(async move {
+            c.search_issues(
+                &format!("involves:{LOGIN}"),
+                IssueKind::PullRequest,
+                jan1().start,
+                false,
+            )
+            .await
+        }));
+    }
+    let mut others = Vec::new();
+    for _ in 0..OTHERS {
+        let c = s.client.clone();
+        others.push(tokio::spawn(async move {
+            c.user("octocat").await.map(|_| Instant::now())
+        }));
+    }
+    let mut done = Vec::new();
+    for task in others {
+        done.push(task.await.unwrap().unwrap());
+    }
+    for task in searches {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(commits.await.unwrap().unwrap().items.len(), 1);
+    // The other requests were held for the wait, then went out together.
+    let first = *done.iter().min().unwrap();
+    let last = *done.iter().max().unwrap();
+    assert!(
+        first - limited_at >= LONG_MINUTE,
+        "{:?}",
+        first - limited_at
+    );
+    assert!(
+        last - first < LONG_SPACING,
+        "requests that are not searches were paced after the wait: {:?}",
+        last - first
+    );
+    // The retried search and the searches that piled up stay spaced.
+    let paced: Vec<_> = s.arrivals().into_iter().skip(1).collect();
+    assert_eq!(paced.len(), SEARCHES + 1);
+    let slots = u32::try_from(SEARCHES - 1).unwrap();
+    assert!(spread(&paced) >= LONG_SPACING * slots, "{paced:?}");
+    drop(s.server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn searches_dropped_while_waiting_do_not_hold_later_ones() {
     let s = setup(1, Limit::First(secondary_limit)).await;
     let c = s.client.clone();
