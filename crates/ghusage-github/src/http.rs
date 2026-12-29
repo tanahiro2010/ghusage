@@ -218,9 +218,11 @@ impl Resource {
 /// limited requests and the ones that piled up during the wait would
 /// otherwise all go out at the same moment and be limited again. A request
 /// that started waiting before `recover_until` keeps to the spacing after
-/// it too. While no request of the resource was limited, the gate lets
-/// every request through at once. A secondary limit holds the gates of
-/// every resource this way (see [`Transport::send`]).
+/// it too, counted from the paced requests only, so that requests started
+/// later, which are not paced, do not hold it back. While no request of
+/// the resource was limited, the gate lets every request through at once.
+/// A secondary limit holds the gates of every resource for the wait, and
+/// paces only the resource that was limited (see [`Transport::send`]).
 ///
 /// A request takes its turn only when it is sent, once it also holds a
 /// request slot, so a request dropped while waiting leaves nothing behind
@@ -328,8 +330,8 @@ struct GateState {
     paused_until: Option<Instant>,
     /// Requests are paced until this (never before `paused_until`).
     recover_until: Option<Instant>,
-    /// When the last request was sent.
-    last_sent: Option<Instant>,
+    /// When the last paced request was sent.
+    last_paced: Option<Instant>,
     /// Secondary limits in a row, with no request succeeding in between.
     strikes: u32,
     /// Counts the secondary limits that made a wait longer. A request sent
@@ -441,14 +443,17 @@ impl RateLimitGate {
     }
 
     /// Holds every request for at least `delay` from now, then paces them
-    /// for `pacing` after the wait. Returns how long the requests are held
-    /// from now.
+    /// for `pacing` after the wait; with no `pacing`, the requests go at
+    /// once after the wait. Returns how long the requests are held from
+    /// now.
     fn pause(&self, delay: Duration, pacing: Duration) -> Duration {
         let now = Instant::now();
         let mut s = self.state();
         let until = s.paused_until.map_or(now + delay, |p| p.max(now + delay));
         s.paused_until = Some(until);
-        s.recover_until = Some(until + pacing);
+        if !pacing.is_zero() {
+            s.recover_until = Some(until + pacing);
+        }
         drop(s);
         until - now
     }
@@ -505,21 +510,19 @@ impl RateLimitGate {
     }
 
     /// What the next request waits for, or `None` when it may go at once.
-    /// While recovering from a limit, that is at least `spacing` after the
-    /// previous request; `paced` stays set once a request has been paced,
-    /// so a request that started waiting during the pacing keeps to the
-    /// spacing after it too. A quota down to its reserve holds the request
+    /// Nothing goes during a pause. While recovering from a limit, a
+    /// request goes at least `spacing` after the previous paced request;
+    /// `paced` stays set once a request has been paced, so a request that
+    /// started waiting during the pacing keeps to the spacing after it too.
+    /// A quota down to its reserve holds the request
     /// until the reset; one that would come down to it with the requests in
     /// flight, until one of them is answered.
     fn next(s: &GateState, now: Instant, spacing: Duration, paced: &mut bool) -> Option<Wait> {
         *paced |= s.recover_until.is_some_and(|t| t > now);
-        let recovery = paced
-            .then(|| [s.paused_until, s.last_sent.map(|t| t + spacing)])
-            .into_iter()
-            .flatten();
+        let spaced = s.last_paced.filter(|_| *paced).map(|t| t + spacing);
         let reserve = s.quota.filter(|_| s.reached(now, 0)).map(|q| q.resumes());
-        let until = recovery
-            .chain([reserve])
+        let until = [s.paused_until, spaced, reserve]
+            .into_iter()
             .flatten()
             .reduce(Instant::max)
             .filter(|t| *t > now);
@@ -571,7 +574,9 @@ impl RateLimitGate {
         if Self::next(&s, now, spacing, paced).is_some() {
             return Ok(None);
         }
-        s.last_sent = Some(now);
+        if *paced {
+            s.last_paced = Some(now);
+        }
         s.pending += 1;
         s.used = s.used.saturating_add(1);
         Ok(Some((s.wave, Sent(self))))
@@ -959,8 +964,9 @@ impl Transport {
     /// at once when the reset is not near. A primary rate limit on one
     /// request holds all requests of the resource; a secondary limit holds
     /// the requests of every resource. After the
-    /// wait they are paced two backoff bases apart (two seconds by default,
-    /// the search limit's 30 requests a minute) for a minute. A request
+    /// wait the requests of the limited resource are paced two backoff
+    /// bases apart (two seconds by default, the search limit's 30 requests
+    /// a minute) for a minute; the other resources go at once. A request
     /// gives up after [`MAX_LIMITS_IN_A_ROW`] rate limits in a row, or when
     /// the wait would be longer than `max_rate_limit_wait`; then nothing
     /// more of the resource (every resource, after a secondary limit) is
@@ -1089,11 +1095,19 @@ impl Transport {
                     }
                     // The limit holds the other requests of the resource
                     // too, even when this one gives up. A secondary limit
-                    // counts every request, so it holds every resource.
+                    // counts every request, so it holds every resource;
+                    // only the limited one is paced after the wait.
                     let pause = if secondary {
                         self.gates
                             .iter()
-                            .map(|g| g.pause(delay, self.minute()))
+                            .map(|g| {
+                                let pacing = if g.resource == resource {
+                                    self.minute()
+                                } else {
+                                    Duration::ZERO
+                                };
+                                g.pause(delay, pacing)
+                            })
                             .fold(Duration::ZERO, Duration::max)
                     } else {
                         gate.pause(delay, self.minute())
@@ -2028,6 +2042,46 @@ mod tests {
         assert!(turn(&g).unwrap());
         // A fourth query of 30 points could spend the reserve.
         assert!(!turn(&g).unwrap());
+    }
+
+    /// Waits at `gate` like [`Transport::slot`], with no request slots,
+    /// and returns when the request was sent.
+    async fn send_through(gate: &RateLimitGate, spacing: Duration) -> Instant {
+        let mut paced = false;
+        loop {
+            gate.ready(spacing, &mut paced).await.unwrap();
+            if let Some((_, sent)) = gate.take_turn(spacing, &mut paced).unwrap() {
+                drop(sent);
+                return Instant::now();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_paced_during_the_recovery_is_not_overtaken_after_it() {
+        const SPACING: Duration = Duration::from_millis(100);
+        const PACING: Duration = Duration::from_millis(300);
+        let gate = Arc::new(RateLimitGate::new(Resource::Graphql, None));
+        let start = Instant::now();
+        gate.pause(Duration::ZERO, PACING);
+        // 50 ms before the pacing ends, one request goes and the next one
+        // has to wait for the spacing, past the end.
+        tokio::time::sleep_until((start + Duration::from_millis(250)).into()).await;
+        send_through(&gate, SPACING).await;
+        let g = gate.clone();
+        let late = tokio::spawn(async move { send_through(&g, SPACING).await });
+        // After the pacing, requests started later go one after another.
+        tokio::time::sleep_until((start + PACING + Duration::from_millis(30)).into()).await;
+        while start.elapsed() < PACING * 3 {
+            send_through(&gate, SPACING).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let sent = late.await.unwrap();
+        assert!(
+            sent - start < PACING + SPACING + Duration::from_millis(50),
+            "a request paced during the recovery was sent {:?} after it began",
+            sent - start
+        );
     }
 
     #[test]
