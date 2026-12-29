@@ -404,3 +404,29 @@ fn relative_years_start_on_january_first() {
     assert_eq!(p.end, now);
     assert!(resolve_period(Some("0y"), None, "7d", &utc_zone, now).is_err());
 }
+
+// St. John's ended DST at 00:01 on 2010-11-07: 00:00:59 NDT was followed by
+// 23:01 NST on 2010-11-06, so the last hour of 11-06 repeats after 11-07 began.
+#[test]
+fn day_buckets_keep_events_in_a_fold_across_midnight() {
+    let opts = local_days("2010-11-07", "2010-11-08", zone("America/St_Johns"));
+    let ds = commits_dataset(&[
+        "2010-11-07T02:30:30Z", // 00:00:30 NDT on 11-07
+        "2010-11-07T03:00:00Z", // 23:30 NST on 11-06, second pass
+        "2010-11-07T12:00:00Z", // 08:30 NST on 11-07
+    ]);
+    assert_eq!(summary(&ds, &opts).commits, 3);
+    assert_eq!(
+        per_bucket(&ds, &opts, Granularity::Day).iter().sum::<u64>(),
+        3
+    );
+}
+
+#[test]
+fn an_instant_lies_inside_its_day_bucket_in_a_fold_across_midnight() {
+    let z = zone("America/St_Johns");
+    let t = utc("2010-11-07T03:00:00Z");
+    let day = bucket_key(t, &z, Granularity::Day);
+    assert!(z.start_of_day(day) <= t);
+    assert!(t < z.start_of_day(Granularity::Day.next(day)));
+}
