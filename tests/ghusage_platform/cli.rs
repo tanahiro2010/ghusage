@@ -311,7 +311,8 @@ async fn auth_status_reports_the_user_and_rate_limit() {
 
     // The world's `/user` is `me`; `/rate_limit` reports core 4999/5000,
     // search 30/30 and graphql 5000/5000 with every reset at 4102444800
-    // (= 47482 days after 1970-01-01 = 2100-01-01T00:00:00Z).
+    // (= 47482 days after 1970-01-01 = 2100-01-01T00:00:00Z). The GraphQL
+    // `rateLimit` query reports 1004/5000, which is what is shown.
     let t = env.run(&["auth", "status"]).await;
     t.expect_code(0).assert_clean();
     assert!(
@@ -322,7 +323,7 @@ async fn auth_status_reports_the_user_and_rate_limit() {
     );
     assert!(
         t.stdout.contains(
-            "rate limit: core 4999/5000 (resets 2100-01-01T00:00:00+00:00), search 30/30, graphql 5000/5000"
+            "rate limit: core 4999/5000 (resets 2100-01-01T00:00:00+00:00), search 30/30, graphql 1004/5000 (resets 2100-01-01T00:00:00+00:00, from GraphQL)"
         ),
         "{}",
         t.stdout
@@ -342,8 +343,10 @@ async fn auth_status_reports_the_user_and_rate_limit() {
     assert_eq!(rl["core_limit"], 5000);
     assert_eq!(rl["search_remaining"], 30);
     assert_eq!(rl["search_limit"], 30);
-    assert_eq!(rl["graphql_remaining"], 5000);
+    assert_eq!(rl["graphql_remaining"], 1004);
     assert_eq!(rl["graphql_limit"], 5000);
+    assert_eq!(rl["graphql_reset"], "2100-01-01T00:00:00Z");
+    assert_eq!(rl["graphql_source"], "graphql");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -367,7 +370,7 @@ async fn doctor_online_checks_credentials_and_rate_limit() {
         "cache integrity: ok",
         "credentials found: GH_TOKEN",
         "authenticated as me",
-        "rate limit: core 4999/5000, search 30/30, graphql 5000/5000",
+        "rate limit: core 4999/5000, search 30/30, graphql 1004/5000 (from GraphQL)",
     ] {
         assert!(
             messages.iter().any(|m| m == expected),

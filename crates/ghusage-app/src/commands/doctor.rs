@@ -191,13 +191,14 @@ pub async fn doctor(cfg: &SessionConfig, zone: Zone) -> Result<DoctorReport> {
                                     DoctorState::Failed
                                 },
                                 message: format!(
-                                    "rate limit: core {}/{}, search {}/{}, graphql {}/{}",
+                                    "rate limit: core {}/{}, search {}/{}, graphql {}/{} ({})",
                                     rate.core_remaining,
                                     rate.core_limit,
                                     rate.search_remaining,
                                     rate.search_limit,
                                     rate.graphql_remaining,
-                                    rate.graphql_limit
+                                    rate.graphql_limit,
+                                    rate.graphql_source.describe()
                                 ),
                             }),
                             Some(Err(error)) => checks.push(DoctorCheck {

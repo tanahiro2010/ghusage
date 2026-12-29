@@ -328,7 +328,7 @@ ghusage prs --format csv > prs.csv
 
 ### auth status
 
-`authenticated`、`source`、`login`、`id`、`scopes`(配列または `null`)、`rate_limit`(`core_remaining`、`core_limit`、`core_reset`、`search_remaining`、`search_limit`、`graphql_remaining`、`graphql_limit`、または `null`)。
+`authenticated`、`source`、`login`、`id`、`scopes`(配列または `null`)、`rate_limit`(`core_remaining`、`core_limit`、`core_reset`、`search_remaining`、`search_limit`、`graphql_remaining`、`graphql_limit`、`graphql_reset`、`graphql_source`、または `null`)。`graphql_source` は、GraphQL の値を GraphQL(`rateLimit` クエリ)から読んだときは `graphql`、そのクエリに失敗して `GET /rate_limit` から読んだときは `rate_limit` です。
 
 ### cache status
 

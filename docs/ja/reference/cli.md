@@ -146,7 +146,7 @@ ok   offline: GitHub checks skipped
 
 ### `auth status`
 
-ログイン名、認証情報の取得元、トークンのスコープ(GitHub が返した場合)、レート制限を表示します。認証情報が見つからないとき、または GitHub が拒否したときは、終了コード 3 で失敗します。GitHub API を使う同意がないときは終了コード 7、`--offline` を指定したときは終了コード 2 で失敗します。
+ログイン名、認証情報の取得元、トークンのスコープ(GitHub が返した場合)、レート制限を表示します。core と search の制限は `GET /rate_limit` から読みます。GraphQL の制限は GraphQL の `rateLimit` クエリ(1 ポイントを使います)で読みます。`GET /rate_limit` は、GraphQL のリクエストで実際に使える量よりずっと多いポイントを残りとして返すことがあるからです。このクエリに失敗したときだけ `/rate_limit` の値を使い、どちらから読んだかを出力に示します(`from GraphQL` または `from /rate_limit`)。`doctor` とターミナル UI も GraphQL の制限を同じように表示します。同期のあとのターミナル UI は、クエリを送らずに最後の GraphQL の応答が返した値を使います。認証情報が見つからないとき、または GitHub が拒否したときは、終了コード 3 で失敗します。GitHub API を使う同意がないときは終了コード 7、`--offline` を指定したときは終了コード 2 で失敗します。
 
 ### `consent` / `consent revoke` {#consent}
 

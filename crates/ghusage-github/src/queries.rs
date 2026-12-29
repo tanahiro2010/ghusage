@@ -13,6 +13,10 @@ pub(crate) const THREAD_COMMENT_PAGE_SIZE: u32 = 50;
 /// [`crate::ApiStats::graphql_points`]. Reading it costs nothing.
 pub(crate) const COST: &str = "rateLimit { cost }";
 
+/// What is left of the GraphQL rate limit. Costs one point.
+pub(crate) const RATE_LIMIT: &str =
+    "query RateLimit { rateLimit { cost limit remaining resetAt } }";
+
 const ACTOR: &str = "fragment ActorFields on Actor { __typename login ... on Node { id } }";
 
 const REPOSITORY: &str = "fragment RepositoryFields on Repository { id name url visibility isFork viewerPermission owner { __typename login ... on Node { id } } }";
