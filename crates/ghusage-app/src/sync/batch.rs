@@ -345,6 +345,7 @@ async fn run_inner(
 
     let mut report = shared.report.into_inner();
     report.api = client.stats();
+    report.rate_limits = client.rate_limits();
     report.status = if report.is_complete() {
         "complete".into()
     } else {

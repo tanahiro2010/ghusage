@@ -174,7 +174,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `--user <USER>` | ほかのユーザーの活動を分析します(自分のトークンで見える範囲に限られます) |
 | `--format <table\|json\|csv\|markdown>` | 出力形式(既定は `table`)。`csv` を使えるのはレポートと `pr` だけです。`sync`、`doctor`、`auth`、`cache`、`tui` に指定すると、終了コード 2 でエラーになります。`markdown` を使えるのは `overview`、`daily`、`weekly`、`monthly`、`yearly`、`repos` だけです([プロフィール README](../guide/profile-readme.md)を参照)。JSON や CSV と同じく、`--include-private` を付けない限りプライベートリポジトリの名前を隠します |
 | `--offline` | キャッシュのデータだけを使い、GitHub には接続しません |
-| `-y`、`--yes` | 確認せずに、この実行で GitHub API を使うことを許可します。同意は保存しません(`GHUSAGE_ALLOW_SYNC=1` と同じ)。`--offline` を指定したときは `--offline` が優先されます |
+| `-y`、`--yes` | 確認せずに、この実行で GitHub API を使うことを許可します。[大きな同期](../guide/syncing.md#large-syncs)も確認しません。同意は保存しません(`GHUSAGE_ALLOW_SYNC=1` と同じ)。`--offline` を指定したときは `--offline` が優先されます |
 | `--no-cache` | ローカルのキャッシュではなく、一時的なキャッシュに最新のデータを取得します |
 | `--require-complete` | 期間内に不完全なデータが1つでもあれば、終了コード 6 で終わります |
 | `--no-color` | 色を付けません(`NO_COLOR` も参照します) |
@@ -214,7 +214,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `4` | GitHub API のエラー(ネットワーク、レート制限、サーバーエラー)。`sync` で一部のデータを最後まで取得できなかったときも、このコードになります。レポートのコマンドは、GitHub に接続できなくてもアカウントがキャッシュにあれば失敗せず、警告を出してキャッシュのデータを表示します |
 | `5` | キャッシュのエラー(データベースを作成できない・開けない、データベースが壊れている・新しすぎる、別の同期が実行中) |
 | `6` | `--require-complete` を指定していて、データが不完全(レポートは出力されます) |
-| `7` | GitHub API を使う同意がないので GitHub に接続せず、表示できるキャッシュもない。同意がないときの `sync` と `auth status`、同意したときとは別のアカウントのトークンになっている場合、同意にアカウントを記録できない場合も含む |
+| `7` | GitHub API を使う同意がないので GitHub に接続せず、表示できるキャッシュもない。同意がないときの `sync` と `auth status`、同意したときとは別のアカウントのトークンになっている場合、同意にアカウントを記録できない場合、[大きな同期](../guide/syncing.md#large-syncs)が許可されなかった場合も含む |
 
 `--help` と `--version` は終了コード 0 で終わります。
 

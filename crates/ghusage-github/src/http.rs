@@ -21,7 +21,7 @@ use tokio::sync::{AcquireError, Notify, Semaphore, SemaphorePermit};
 
 use crate::activity::{self, Activity};
 use crate::conditional::{self, ResponseStore, Validators};
-use crate::{ApiError, ApiStats, ClientConfig, Credentials, Secret};
+use crate::{ApiError, ApiStats, ClientConfig, Credentials, RateLimitSnapshot, Secret};
 
 /// Longest backoff between attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -654,6 +654,21 @@ impl Transport {
         self.stats.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
+    pub(crate) fn rate_limits(&self) -> Vec<RateLimitSnapshot> {
+        self.gates
+            .iter()
+            .filter_map(|g| {
+                let quota = g.state().quota?;
+                Some(RateLimitSnapshot {
+                    resource: g.resource.name(),
+                    remaining: quota.remaining,
+                    limit: quota.limit,
+                    reset_at: quota.reset_at,
+                })
+            })
+            .collect()
+    }
+
     fn with_stats(&self, f: impl FnOnce(&mut ApiStats)) {
         if let Ok(mut s) = self.stats.lock() {
             f(&mut s);
@@ -1230,8 +1245,14 @@ impl Transport {
                 "GitHub request"
             );
         }
+        let resource = self.resource(url, operation.is_some());
         self.with_stats(|s| {
             s.requests += 1;
+            match resource {
+                Resource::Core => s.core_requests += 1,
+                Resource::Search => s.search_requests += 1,
+                Resource::Graphql => s.graphql_requests += 1,
+            }
             s.total_api_time_ms += elapsed;
             s.bytes_received += bytes;
         });

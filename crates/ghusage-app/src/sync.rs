@@ -20,7 +20,8 @@ use ghusage_core::model::{
 use ghusage_core::time::Period;
 use ghusage_github::{
     ApiError, ApiStats, CommitRecord, CommitRef, Fetched, GitHubClient, ISSUE_BATCH, IssueKind,
-    IssueRef, PULL_REQUEST_BATCH, PrBundle, PushedRepository, REPOSITORY_BATCH, Viewer,
+    IssueRef, PULL_REQUEST_BATCH, PrBundle, PushedRepository, REPOSITORY_BATCH, RateLimitSnapshot,
+    Viewer,
 };
 use ghusage_storage::{CommitStats, PrCommitLink, PrSnapshot, Store, WriteBatch};
 use jiff::{SignedDuration, Timestamp};
@@ -124,6 +125,9 @@ pub struct SyncReport {
     pub coverage: Vec<CoverageRecord>,
     /// API request statistics for the run.
     pub api: ApiStats,
+    /// What is left of each rate limit after the run, when GitHub reported
+    /// it.
+    pub rate_limits: Vec<RateLimitSnapshot>,
     /// Line counts fetched with `--diff-stats`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff_stats: Option<LineCountSync>,

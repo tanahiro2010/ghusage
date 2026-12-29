@@ -65,10 +65,16 @@ Synced octocat for 2026-10-23 00:00 → 2026-11-21 19:30
 
 stderr がターミナルのときは、進み具合を stderr に表示します([進み具合の表示](#progress)を参照)。`--format json` を指定すると、同期の結果を JSON で出力します([JSON 出力](../reference/json.md#sync)を参照)。
 
+同期のあとには毎回(レポートのコマンドが行う同期でも)、stderr に 1 行で、レート制限ごとのリクエスト数、GitHub が返したときは各制限の残り、同期が完全だったかを表示します。
+
+```text
+API usage: 279 requests (core 52, search 31, GraphQL 196 using 196 points); remaining: core 4911/5000, search 29/30, graphql 4804/5000; sync complete
+```
+
 `sync` の終了コードは次のとおりです。
 
 - `0`: すべてを完全に取得できた。
-- `7`: GitHub API を使う同意がない([同意](#consent-before-the-first-request)を参照)。
+- `7`: GitHub API を使う同意がない([同意](#consent-before-the-first-request)を参照)。または[大きな同期](#large-syncs)が許可されなかった。
 - `4`: 同期は終わったが、一部のデータを完全には取得できなかった(取得に失敗した、または一部しか取得できなかったプルリクエストや Issue がある、コミットを一覧できなかったリポジトリがある、検索の上限に達した、検索に失敗した)。何が足りないかは `incomplete:` の行に表示します。
 - `6`: `--require-complete` を指定した場合は、`4` の代わりにこのコードになる。
 - `3`: 認証に失敗した。`5`: キャッシュのエラー(別の同期が実行中の場合を含む)。
@@ -99,6 +105,25 @@ Allow automatic GitHub API synchronization? [y/N]
 - `doctor` は GitHub の確認を省きます。
 
 以前のバージョンのキャッシュにはまだ同意がないので、最初の実行で一度だけ確認します。`--offline` は、何が許可されていても GitHub に接続しません。`ghusage consent` で保存されている同意を確認でき、`ghusage consent revoke`(または `--all`)で取り消せます。`--offline` のときは、今の認証情報を調べると `gh` を実行することがあるので、`ghusage consent` は今の認証情報を示さず、`ghusage consent revoke` には `--all` が必要です。
+
+### 大きな同期 {#large-syncs}
+
+期間のうち、まだキャッシュにない日が 90 日を超えるとき(どれかの種類のデータがまだない日を数えます。`--full` のときは期間全体)は、同意を保存していても、同期を始める前に確認します。
+
+```text
+Large GitHub sync
+
+This sync fetches 182 days that are not cached yet (2026-05-24 to 2026-11-21). Estimate: about 1900 GitHub API requests; the actual number depends on your activity.
+
+  API: https://api.github.com
+  Credentials: gh auth token
+
+Your answer is not remembered. --yes skips this question, and a shorter --since fetches less.
+
+Start this sync? [y/N]
+```
+
+見積もりは、その日数 × 1 日あたり 10 リクエストを 100 単位に切り上げたものです。上の 30 日の同期では 279 リクエストでした。活動の多いアカウントでは、もっと多くなります。最初の実行では同意の案内に同じ段落が入るので、1 回の答えで両方を決めます。`--yes`、`GHUSAGE_ALLOW_SYNC=1`、`CI=true` があれば確認しません。ターミナルがなく、これらもないときは何も送りません。`sync` は終了コード 7 で終了し、レポートのコマンドと `tui` は案内を表示してキャッシュを表示します(キャッシュに何もなければ終了コード 7)。レポートのコマンドが 90 日を超えて同期するのは、長い `--since` を指定したときと、`monthly` と `yearly` の既定の期間だけです。TUI の中で選べる期間は 90 日を超えないので、確認するのは `ghusage tui` を開くときの期間だけで、画面を開く前に確認します。
 
 ## レポートのコマンドでの自動同期 {#automatic-sync-in-report-commands}
 

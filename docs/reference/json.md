@@ -355,7 +355,8 @@ request's life (opened, commits, force pushes, ..., merged, closed, reopened).
 | `issues_found`, `issues_fetched`, `issues_unchanged` | Issues found by search / fetched / skipped as unchanged |
 | `failures` | Descriptions of pull requests or issues that failed or were partially fetched, and of data kinds whose sync failed as a whole |
 | `coverage` | Coverage records written: `kind`, `start`, `end`, `status`, `scope`, `reason`, `recorded_at` |
-| `api` | `requests`, `retries`, `rate_limit_waits`, `total_api_time_ms`, `bytes_received`, `graphql_points` (GraphQL rate-limit points used, the sum of the cost GitHub reports for each GraphQL query), `not_modified` (requests answered with `304 Not Modified` whose kept response was reused, see [Unchanged responses](../guide/syncing.md#unchanged-responses); also counted in `requests`), all including the line count requests |
+| `api` | `requests`, `retries`, `rate_limit_waits`, `total_api_time_ms`, `bytes_received`, `graphql_points` (GraphQL rate-limit points used, the sum of the cost GitHub reports for each GraphQL query), `not_modified` (requests answered with `304 Not Modified` whose kept response was reused, see [Unchanged responses](../guide/syncing.md#unchanged-responses); also counted in `requests`), `core_requests`, `search_requests`, `graphql_requests` (`requests` split by the rate limit they count against), all including the line count requests |
+| `rate_limits` | What is left of each rate limit after the sync, for the limits GitHub reported: `resource` (`core`, `search` or `graphql`), `remaining`, `limit`, `reset_at` |
 | `diff_stats` | Only when line counts were fetched (`--diff-stats`, the first sync of an account, or a sync in CI): `commits` (your non-merge commits in the period whose line counts go into the totals), `already_known` (already in the cache, not fetched again), `fetched` (fetched now), `unavailable` (not returned by GitHub; left unknown) |
 
 ### doctor

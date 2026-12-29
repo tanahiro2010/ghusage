@@ -824,3 +824,70 @@ fn a_linked_default_data_directory_is_not_changed() {
         "other users can access the data directory",
     ));
 }
+
+/// Runs a prepared command with stdin and stderr on a fresh
+/// pseudo-terminal, typing `input`, and returns what it wrote there.
+#[cfg(unix)]
+fn run_answering(mut c: std::process::Command, input: &str) -> (Option<i32>, String) {
+    use std::io::{Read, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: as in `run_on_tty`.
+    let rc = unsafe {
+        libc::openpty(
+            &raw mut master,
+            &raw mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    // SAFETY: both descriptors were just created and are owned only here.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let mut terminal = std::fs::File::from(master);
+    // Typed ahead; the terminal keeps the line until it is read.
+    terminal.write_all(input.as_bytes()).unwrap();
+    let mut reader = terminal.try_clone().unwrap();
+    let collector = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        out
+    });
+    c.stdin(std::process::Stdio::from(slave.try_clone().unwrap()))
+        .stderr(std::process::Stdio::from(slave))
+        .stdout(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    drop(c);
+    let status = child.wait().unwrap();
+    drop(terminal);
+    let out = collector.join().unwrap();
+    (status.code(), String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_first_sync_asks_on_a_terminal_even_with_stored_consent() {
+    let args = ["sync", "--since", "2024-01-01", "--until", "2024-03-31"];
+    for (answer, code) in [("n\n", 7), ("y\n", 0)] {
+        let server = support::serve(&support::World::base()).await;
+        let env = support::Env::new(&server);
+        support::write_consent(&env, "GH_TOKEN", Some((support::ME, support::ME_ID)));
+        let mut c = env.command(&args);
+        c.env_remove("GHUSAGE_ALLOW_SYNC");
+        let (got, shown) = run_answering(c, answer);
+        assert_eq!(got, Some(code), "{answer:?}: {shown}");
+        assert!(shown.contains("Large GitHub sync"), "{shown}");
+        assert!(shown.contains("91 days"), "{shown}");
+        assert!(shown.contains("Estimate: about 1000"), "{shown}");
+        assert!(shown.contains("Start this sync? [y/N]"), "{shown}");
+        let sent = support::requests(&server).await.len();
+        assert_eq!(sent > 0, code == 0, "{answer:?}: {sent} requests");
+    }
+}

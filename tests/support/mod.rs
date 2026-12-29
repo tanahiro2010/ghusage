@@ -212,6 +212,27 @@ where
 // Request inspection
 // ---------------------------------------------------------------------------
 
+/// Stores consent for the API of `env` and the credential `source`, given
+/// for `account` (login, node ID) when set.
+pub(crate) fn write_consent(env: &Env, source: &str, account: Option<(&str, &str)>) {
+    let account = account.map(|(login, id)| json!({ "login": login, "id": id }));
+    let file = json!({
+        "format": 1,
+        "entries": [{
+            "api_base": env.api_url.trim_end_matches('/'),
+            "source": source,
+            "policy_version": 1,
+            "consented_at": "2024-01-01T00:00:00Z",
+            "account": account,
+        }],
+    });
+    std::fs::write(
+        env.data_dir().join("consent.json"),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+}
+
 pub(crate) async fn requests(server: &MockServer) -> Vec<Request> {
     server.received_requests().await.unwrap_or_default()
 }

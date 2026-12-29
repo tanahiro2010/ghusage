@@ -112,13 +112,23 @@ fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
+/// What a run would sync: the period, `--full`, and the zone that decides
+/// its dates.
+type SyncScope<'a> = Option<(Period, bool, &'a Zone)>;
+
 /// Decides whether this run may contact GitHub; see [`gate::authorize`].
-fn authorize(g: &GlobalArgs, cfg: &mut SessionConfig) -> Result<Access> {
+fn authorize(g: &GlobalArgs, cfg: &mut SessionConfig, sync: SyncScope<'_>) -> Result<Access> {
     let env = |name: &str| std::env::var(name).ok();
+    let cached = cfg.clone();
+    let large_sync = || match sync {
+        Some((period, full, zone)) => ghusage_app::large_sync::check(&cached, period, full, zone),
+        None => Ok(None),
+    };
     let ctx = gate::RunContext {
         yes: g.yes,
         interactive: interactive(),
         env: &env,
+        large_sync: &large_sync,
     };
     gate::authorize(cfg, &ctx, &mut TerminalPrompt, Timestamp::now())
 }
@@ -455,8 +465,9 @@ async fn prepared_session(
     zone: Zone,
 ) -> Result<(Session, Period, Option<Withheld>)> {
     let mut cfg = session_config(g);
-    let mut withheld = match authorize(g, &mut cfg)? {
+    let mut withheld = match authorize(g, &mut cfg, Some((period, false, &zone)))? {
         Access::Denied(NoNetworkReason::NoConsent) => Some(Withheld::NoConsent),
+        Access::LargeSyncRefused(large) => Some(Withheld::LargeSync(large)),
         _ => None,
     };
     loop {
@@ -531,7 +542,9 @@ async fn synced_session(
         };
         drop(progress);
         match synced {
-            Ok(r) => {
+            Ok(mut r) => {
+                update_api_stats(&mut r, &s);
+                eprintln!("{}", api_usage(&r));
                 // Failed phases first: they must not be hidden behind the
                 // failures of single pull requests or issues.
                 let single = r.failures.iter().filter(|f| !r.failed_phases.contains(f));
@@ -591,9 +604,31 @@ fn auto_diff_stats(g: &GlobalArgs, s: &Session) -> Result<bool> {
     Ok(ghusage_app::consent::in_ci() || s.completed_syncs()? <= 1)
 }
 
-/// Copies the request totals of the whole session into a sync report.
+/// Copies the request totals and remaining quota of the whole session into
+/// a sync report.
 fn update_api_stats(r: &mut SyncReport, s: &Session) {
     r.api = s.api_stats();
+    r.rate_limits = s.rate_limits();
+}
+
+/// One line saying what a sync sent, what is left of each rate limit, and
+/// whether the sync was complete.
+fn api_usage(r: &SyncReport) -> String {
+    let a = &r.api;
+    let mut o = format!(
+        "API usage: {} requests (core {}, search {}, GraphQL {} using {} points)",
+        a.requests, a.core_requests, a.search_requests, a.graphql_requests, a.graphql_points
+    );
+    if !r.rate_limits.is_empty() {
+        let left: Vec<String> = r
+            .rate_limits
+            .iter()
+            .map(|l| format!("{} {}/{}", l.resource, l.remaining, l.limit))
+            .collect();
+        let _ = write!(o, "; remaining: {}", left.join(", "));
+    }
+    let _ = write!(o, "; sync {}", r.status);
+    o
 }
 
 fn require_complete(g: &GlobalArgs, status: CoverageStatus) -> i32 {
@@ -723,13 +758,13 @@ async fn pr_cmd(g: &GlobalArgs, a: &cli::PrArgs, zone: Zone) -> Result<i32> {
 /// it was; the cache is then read without contacting it.
 async fn single_item_session(g: &GlobalArgs) -> Result<(Session, Option<Withheld>)> {
     let mut cfg = session_config(g);
-    let withheld = match authorize(g, &mut cfg)? {
+    let withheld = match authorize(g, &mut cfg, None)? {
         Access::Granted => match open_session(&mut cfg).await? {
             Ok(s) => return Ok((s, None)),
             Err(withheld) => Some(withheld),
         },
         Access::Denied(NoNetworkReason::NoConsent) => Some(Withheld::NoConsent),
-        Access::Denied(_) => None,
+        Access::Denied(_) | Access::LargeSyncRefused(_) => None,
     };
     cfg.offline = true;
     let s = match (Session::open(cfg).await, &withheld) {
@@ -793,8 +828,12 @@ async fn sync_cmd(
     }
     let period = period(g, cmd, &zone)?;
     let mut cfg = session_config(g);
-    if authorize(g, &mut cfg)? != Access::Granted {
-        return Err(AppError::NoConsent(gate::not_contacted("")));
+    match authorize(g, &mut cfg, Some((period, full, &zone)))? {
+        Access::Granted => {}
+        Access::LargeSyncRefused(large) => {
+            return Err(AppError::NoConsent(Withheld::LargeSync(large).message("")));
+        }
+        Access::Denied(_) => return Err(AppError::NoConsent(gate::not_contacted(""))),
     }
     let (s, mut r) = loop {
         match Box::pin(run_sync(g, cfg.clone(), period, full, diff_stats)).await {
@@ -805,6 +844,8 @@ async fn sync_cmd(
             Ok(done) => break done,
         }
     };
+    update_api_stats(&mut r, &s);
+    eprintln!("{}", api_usage(&r));
     let out = if g.format == Format::Json {
         if !g.include_private {
             let public = s.public_repository_names()?;
@@ -925,10 +966,13 @@ async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {
     let period = period(g, cmd, &zone)?;
     let mut cfg = session_config(g);
     // Asked before the terminal switches to the TUI.
-    let access = authorize(g, &mut cfg)?;
+    let access = authorize(g, &mut cfg, Some((period, false, &zone)))?;
     let mut online = access == Access::Granted;
-    let mut withheld =
-        (access == Access::Denied(NoNetworkReason::NoConsent)).then_some(Withheld::NoConsent);
+    let mut withheld = match access {
+        Access::Denied(NoNetworkReason::NoConsent) => Some(Withheld::NoConsent),
+        Access::LargeSyncRefused(large) => Some(Withheld::LargeSync(large)),
+        _ => None,
+    };
     // The TUI reads from the cache and syncs in the background.
     cfg.offline = true;
     let cached = Session::open(cfg.clone()).await.map(drop);
@@ -986,7 +1030,7 @@ async fn auth_status_cmd(g: &GlobalArgs) -> Result<i32> {
         ));
     }
     let mut cfg = session_config(g);
-    if authorize(g, &mut cfg)? != Access::Granted {
+    if authorize(g, &mut cfg, None)? != Access::Granted {
         return Err(AppError::NoConsent(gate::not_contacted("")));
     }
     let status = loop {
@@ -1119,7 +1163,7 @@ fn cache_cmd(g: &GlobalArgs, c: CacheCommand, zone: Zone) -> Result<i32> {
 async fn doctor_cmd(g: &GlobalArgs, zone: Zone) -> Result<i32> {
     let mut cfg = session_config(g);
     // Missing credentials are reported as a failed check.
-    match authorize(g, &mut cfg) {
+    match authorize(g, &mut cfg, None) {
         Ok(_) | Err(AppError::Auth(_)) => {}
         Err(e) => return Err(e),
     }
