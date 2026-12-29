@@ -21,7 +21,7 @@ use tokio::sync::{AcquireError, Notify, Semaphore, SemaphorePermit};
 
 use crate::activity::{self, Activity};
 use crate::conditional::{self, ResponseStore, Validators};
-use crate::{ApiError, ApiStats, ClientConfig, Credentials, Secret};
+use crate::{ApiError, ApiStats, ClientConfig, Credentials, RateLimitSnapshot, Secret};
 
 /// Longest backoff between attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -586,6 +586,50 @@ fn shutting_down(_: AcquireError) -> ApiError {
 #[expect(dead_code, reason = "the slots are held until the request is done")]
 struct Permits<'a>(SemaphorePermit<'a>, Option<SemaphorePermit<'a>>);
 
+/// What clients sent and what each rate limit had left, as the responses
+/// reported it. Clients given the same one (see [`ClientConfig::usage`])
+/// add up into it.
+#[derive(Default)]
+pub struct ApiUsage {
+    stats: Mutex<ApiStats>,
+    /// The quota every response reported per [`Resource`], including rate
+    /// limited ones; only shown, never used to hold requests.
+    reported: Mutex<[Option<Quota>; 3]>,
+}
+
+impl std::fmt::Debug for ApiUsage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiUsage")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ApiUsage {
+    /// Returns cumulative request statistics.
+    pub fn stats(&self) -> ApiStats {
+        self.stats.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// What is left of each rate limit a response was received for.
+    pub fn rate_limits(&self) -> Vec<RateLimitSnapshot> {
+        let reported = *self.reported.lock().unwrap_or_else(PoisonError::into_inner);
+        [Resource::Core, Resource::Graphql, Resource::Search]
+            .into_iter()
+            .zip(reported)
+            .filter_map(|(resource, quota)| {
+                let quota = quota?;
+                Some(RateLimitSnapshot {
+                    resource: resource.name(),
+                    remaining: quota.remaining,
+                    limit: quota.limit,
+                    reset_at: quota.reset_at,
+                })
+            })
+            .collect()
+    }
+}
+
 pub(crate) struct Transport {
     http: reqwest::Client,
     token: Option<Secret>,
@@ -595,7 +639,7 @@ pub(crate) struct Transport {
     /// sent together with secondary rate limits.
     search: Semaphore,
     pub activity: Arc<Activity>,
-    stats: Mutex<ApiStats>,
+    usage: Arc<ApiUsage>,
     api_base: Url,
     graphql_url: Url,
     jitter_state: AtomicU64,
@@ -635,8 +679,8 @@ impl Transport {
             semaphore: Semaphore::new(config.concurrency),
             search: Semaphore::new(1),
             activity: Arc::new(Activity::new(config.concurrency)),
+            usage: config.usage.clone().unwrap_or_default(),
             config,
-            stats: Mutex::new(ApiStats::default()),
             api_base,
             graphql_url,
             jitter_state: AtomicU64::new(seed),
@@ -651,11 +695,29 @@ impl Transport {
     }
 
     pub(crate) fn stats(&self) -> ApiStats {
-        self.stats.lock().map(|s| s.clone()).unwrap_or_default()
+        self.usage.stats()
+    }
+
+    pub(crate) fn rate_limits(&self) -> Vec<RateLimitSnapshot> {
+        self.usage.rate_limits()
+    }
+
+    fn report_quota(&self, resource: Resource, headers: &HeaderMap) {
+        let Some(quota) = Quota::from_headers(headers, Instant::now()) else {
+            return;
+        };
+        let slot = &mut self
+            .usage
+            .reported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)[resource as usize];
+        if slot.is_none_or(|old| quota.newer_than(&old)) {
+            *slot = Some(quota);
+        }
     }
 
     fn with_stats(&self, f: impl FnOnce(&mut ApiStats)) {
-        if let Ok(mut s) = self.stats.lock() {
+        if let Ok(mut s) = self.usage.stats.lock() {
             f(&mut s);
         }
     }
@@ -911,15 +973,21 @@ impl Transport {
             )
             .await
             {
-                Ok(resp) => self.decide(
-                    resp,
-                    url,
-                    &method,
-                    attempt,
-                    resource,
-                    graphql,
-                    validators.is_some(),
-                ),
+                Ok(resp) => {
+                    self.report_quota(
+                        Resource::named(&resp.headers).unwrap_or(resource),
+                        &resp.headers,
+                    );
+                    self.decide(
+                        resp,
+                        url,
+                        &method,
+                        attempt,
+                        resource,
+                        graphql,
+                        validators.is_some(),
+                    )
+                }
                 Err(AttemptError::Timeout) => Decision::Retry {
                     delay: self.backoff(attempt),
                     error: ApiError::Timeout { attempts: attempt },
@@ -1230,8 +1298,14 @@ impl Transport {
                 "GitHub request"
             );
         }
+        let resource = self.resource(url, operation.is_some());
         self.with_stats(|s| {
             s.requests += 1;
+            match resource {
+                Resource::Core => s.core_requests += 1,
+                Resource::Search => s.search_requests += 1,
+                Resource::Graphql => s.graphql_requests += 1,
+            }
             s.total_api_time_ms += elapsed;
             s.bytes_received += bytes;
         });

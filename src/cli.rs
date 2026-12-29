@@ -13,10 +13,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 and everything that happens inside pull requests. Data is cached locally in SQLite.",
     after_help = "Exit codes: 0 success, 1 general error, 2 invalid arguments, 3 authentication \
 error, 4 API error, 5 cache error, 6 incomplete data with --require-complete, 7 GitHub not \
-contacted without consent and nothing cached.\n\nBefore the first GitHub API request, ghusage asks \
+contacted without consent (or a sync of more than 90 days not allowed) and nothing cached.\n\nBefore the first GitHub API request, ghusage asks \
 for consent in the terminal and remembers the answer per API host and credential source. Without \
 a terminal, pass --yes or set GHUSAGE_ALLOW_SYNC=1 (CI=true also allows it); otherwise only \
-cached data is shown.\n\nGlobal options that a command does not use are ignored with a warning."
+cached data is shown. A sync of more than 90 days not cached yet is asked about again, unless \
+one of these is given.\n\nGlobal options that a command does not use are ignored with a warning."
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -61,8 +62,9 @@ pub(crate) struct GlobalArgs {
     /// Use only cached data; never contact GitHub.
     #[arg(long, global = true, conflicts_with = "no_cache")]
     pub offline: bool,
-    /// Allow this run to use the GitHub API without asking. The consent is
-    /// not remembered (also `GHUSAGE_ALLOW_SYNC=1`).
+    /// Allow this run to use the GitHub API without asking, also for a sync
+    /// of more than 90 days. The consent is not remembered (also
+    /// `GHUSAGE_ALLOW_SYNC=1`).
     #[arg(short = 'y', long, global = true)]
     pub yes: bool,
     /// Fetch fresh data into a temporary cache instead of the local cache.

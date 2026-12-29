@@ -14,6 +14,7 @@ use crate::consent::{
     POLICY_VERSION,
 };
 use crate::error::{AppError, Result};
+use crate::large_sync::LargeSync;
 use crate::paths;
 use crate::session::SessionConfig;
 
@@ -24,6 +25,9 @@ pub enum Access {
     Granted,
     /// No request may be sent.
     Denied(NoNetworkReason),
+    /// No request may be sent because the sync would be large and was not
+    /// allowed: there was no terminal to ask on, or the user refused.
+    LargeSyncRefused(LargeSync),
 }
 
 /// A stored consent whose account the first `GET /user` confirms.
@@ -82,6 +86,11 @@ pub struct Notice {
     /// Set when the token belongs to another account than the one consent
     /// was given for.
     pub account_change: Option<AccountChange>,
+    /// Set when the sync would be large.
+    pub large_sync: Option<LargeSync>,
+    /// Whether the answer is stored as consent; otherwise it only allows
+    /// this large sync.
+    pub remembered: bool,
 }
 
 /// The account consent was given for, and the one the token belongs to now.
@@ -98,6 +107,7 @@ impl Notice {
     #[must_use]
     pub fn text(&self) -> String {
         let mut text = match &self.account_change {
+            None if !self.remembered => "Large GitHub sync\n".to_string(),
             None => "GitHub API usage notice\n\n\
                 ghusage needs to fetch your GitHub activity to generate this report. The initial \
                 sync may consume a significant portion of your GitHub API rate limit, depending \
@@ -111,15 +121,37 @@ impl Notice {
                 sanitize_line(&change.current)
             ),
         };
+        if let Some(large) = &self.large_sync {
+            let _ = write!(
+                text,
+                "\nThis sync fetches {} days that are not cached yet ({} to {}). \
+                Estimate: about {} GitHub API requests; the actual number depends on your \
+                activity.\n",
+                large.days,
+                large.first,
+                large.last,
+                large.estimated_requests()
+            );
+        }
         let _ = write!(
             text,
-            "\n  API: {}\n  Credentials: {}\n\n\
-            Your answer is remembered for this API and credential source; \
-            `ghusage consent revoke` withdraws it.\n\n\
-            Allow automatic GitHub API synchronization? [y/N] ",
+            "\n  API: {}\n  Credentials: {}\n\n",
             sanitize_line(&self.api_base),
             sanitize_line(&self.source)
         );
+        if self.remembered {
+            text.push_str(
+                "Your answer is remembered for this API and credential source; \
+                `ghusage consent revoke` withdraws it.\n\n\
+                Allow automatic GitHub API synchronization? [y/N] ",
+            );
+        } else {
+            text.push_str(
+                "Your answer is not remembered. --yes skips this question, and a shorter \
+                --since fetches less.\n\n\
+                Start this sync? [y/N] ",
+            );
+        }
         text
     }
 }
@@ -168,6 +200,9 @@ pub struct RunContext<'a> {
     pub interactive: bool,
     /// Reads an environment variable.
     pub env: &'a dyn Fn(&str) -> Option<String>,
+    /// The days the sync would fetch when there are more than
+    /// [`crate::large_sync::THRESHOLD_DAYS`]; only called when the answer matters.
+    pub large_sync: &'a dyn Fn() -> Result<Option<LargeSync>>,
 }
 
 impl std::fmt::Debug for RunContext<'_> {
@@ -182,7 +217,9 @@ impl std::fmt::Debug for RunContext<'_> {
 /// Decides whether this run may contact GitHub, asking through `prompt`
 /// when it has to.
 ///
-/// Answering yes stores the consent. On [`Access::Granted`],
+/// Answering yes stores the consent. A large sync is asked about even with
+/// a stored consent, unless this run is allowed explicitly; that answer is
+/// not stored. On [`Access::Granted`],
 /// `cfg` is updated so its sessions may send requests. `--offline` is
 /// decided before credentials are resolved, so `gh` is not run either.
 pub fn authorize(
@@ -219,18 +256,29 @@ pub fn authorize(
         }),
         Decision::AllowedThisRun(_)
     );
+    let notice = |large_sync, remembered| Notice {
+        api_base: key.api_base.clone(),
+        source: creds.source.describe(),
+        account_change: None,
+        large_sync,
+        remembered,
+    };
     let check_account = match consent::decide(&inputs) {
         Decision::NoNetwork(reason) => return Ok(Access::Denied(reason)),
         Decision::AllowedThisRun(_) => false,
         // An explicit permission also allows a run whose account changed.
-        Decision::AllowedStored => !run_permission,
+        Decision::AllowedStored if run_permission => false,
+        Decision::AllowedStored => {
+            if let Some(large) = (ctx.large_sync)()?
+                && (!ctx.interactive || !prompt.confirm(&notice(Some(large), false)))
+            {
+                return Ok(Access::LargeSyncRefused(large));
+            }
+            true
+        }
         Decision::Ask => {
-            let notice = Notice {
-                api_base: key.api_base.clone(),
-                source: creds.source.describe(),
-                account_change: None,
-            };
-            if !prompt.confirm(&notice) {
+            // One answer covers both the consent and the large sync.
+            if !prompt.confirm(&notice((ctx.large_sync)()?, true)) {
                 return Ok(Access::Denied(NoNetworkReason::NoConsent));
             }
             store.record_consent(&key, now)?;
@@ -265,6 +313,8 @@ pub fn reconfirm(
             .as_ref()
             .map_or_else(|| stored.key.source.clone(), |c| c.source.describe()),
         account_change: Some(change),
+        large_sync: None,
+        remembered: true,
     };
     if !interactive || !prompt.confirm(&notice) {
         cfg.client.allow_requests = false;
@@ -300,6 +350,8 @@ pub enum Withheld {
     NoConsent,
     /// `GET /user` showed another account, and the user did not allow it.
     AccountRefused(AccountChange),
+    /// The sync would be large, and it was not allowed.
+    LargeSync(LargeSync),
 }
 
 impl Withheld {
@@ -322,6 +374,16 @@ impl Withheld {
                 {what}. To allow this account, {allow}",
                 sanitize_line(&change.current),
                 sanitize_line(&change.consented)
+            ),
+            Self::LargeSync(large) => format!(
+                "GitHub was not contacted because this sync would fetch {} days that are not \
+                cached yet ({} to {}), an estimated {} API requests{what}. To start it, answer \
+                the prompt in a terminal, pass --yes, set {}=1, or choose a shorter --since",
+                large.days,
+                large.first,
+                large.last,
+                large.estimated_requests(),
+                consent::ALLOW_SYNC_ENV
             ),
         }
     }
@@ -377,7 +439,36 @@ mod tests {
             yes,
             interactive,
             env,
+            large_sync: &|| Ok(None),
         }
+    }
+
+    fn large() -> LargeSync {
+        LargeSync {
+            first: jiff::civil::date(2024, 1, 1),
+            last: jiff::civil::date(2024, 3, 31),
+            days: 91,
+        }
+    }
+
+    fn large_context(
+        env: &dyn Fn(&str) -> Option<String>,
+        yes: bool,
+        interactive: bool,
+    ) -> RunContext<'_> {
+        RunContext {
+            large_sync: &|| Ok(Some(large())),
+            ..context(env, yes, interactive)
+        }
+    }
+
+    fn store_consent(dir: &std::path::Path) {
+        ConsentStore::load(dir)
+            .record_consent(
+                &ConsentKey::new("https://api.github.com", &TokenSource::GhTokenEnv),
+                NOW,
+            )
+            .unwrap();
     }
 
     fn refuse(_: &Notice) -> bool {
@@ -398,6 +489,8 @@ mod tests {
             api_base: "https://api.github.com".into(),
             source: "GH_TOKEN".into(),
             account_change: None,
+            large_sync: None,
+            remembered: true,
         };
         for (input, allowed) in [
             ("y\n", true),
@@ -428,10 +521,157 @@ mod tests {
                 consented: "me".into(),
                 current: "evil\u{1b}[2J".into(),
             }),
+            large_sync: None,
+            remembered: true,
         };
         let text = notice.text();
         assert!(text.contains("given for me"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text}");
+    }
+
+    #[test]
+    fn a_large_sync_notice_shows_the_estimate_and_is_not_remembered() {
+        let notice = Notice {
+            api_base: "https://api.github.com".into(),
+            source: "GH_TOKEN".into(),
+            account_change: None,
+            large_sync: Some(large()),
+            remembered: false,
+        };
+        let text = notice.text();
+        assert!(text.starts_with("Large GitHub sync"), "{text}");
+        assert!(text.contains("91 days"), "{text}");
+        assert!(text.contains("2024-01-01 to 2024-03-31"), "{text}");
+        assert!(
+            text.contains("Estimate: about 1000 GitHub API requests"),
+            "{text}"
+        );
+        assert!(text.contains("not remembered"), "{text}");
+        assert!(text.ends_with("Start this sync? [y/N] "), "{text}");
+
+        let first_run = Notice {
+            remembered: true,
+            ..notice
+        };
+        let text = first_run.text();
+        assert!(text.starts_with("GitHub API usage notice"), "{text}");
+        assert!(text.contains("Estimate: about 1000"), "{text}");
+        assert!(
+            text.contains("Allow automatic GitHub API synchronization?"),
+            "{text}"
+        );
+
+        let text = Withheld::LargeSync(large()).message("; showing cached data");
+        assert!(text.contains("GitHub was not contacted"), "{text}");
+        assert!(text.contains("91 days"), "{text}");
+        assert!(
+            text.contains("1000 API requests; showing cached data."),
+            "{text}"
+        );
+        assert!(text.contains("--yes"), "{text}");
+    }
+
+    #[test]
+    fn a_large_sync_asks_even_with_stored_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        store_consent(dir.path());
+        let env = env(&[("GH_TOKEN", "t")]);
+        let mut asked = Vec::new();
+        let mut cfg = config(dir.path());
+        let access = authorize(
+            &mut cfg,
+            &large_context(&env, false, true),
+            &mut |n: &Notice| {
+                asked.push(n.clone());
+                true
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(access, Access::Granted);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].large_sync, Some(large()));
+        assert!(!asked[0].remembered);
+        assert!(cfg.client.allow_requests);
+        assert!(cfg.consent.is_some());
+
+        // Refusing keeps the consent, and nothing is sent.
+        let mut cfg = config(dir.path());
+        let access = authorize(
+            &mut cfg,
+            &large_context(&env, false, true),
+            &mut |_: &Notice| false,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(access, Access::LargeSyncRefused(large()));
+        assert!(!cfg.client.allow_requests);
+        assert_eq!(ConsentStore::load(dir.path()).entries().len(), 1);
+
+        // Without a terminal the large sync does not start.
+        let mut cfg = config(dir.path());
+        let access = authorize(
+            &mut cfg,
+            &large_context(&env, false, false),
+            &mut refuse,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(access, Access::LargeSyncRefused(large()));
+        assert!(!cfg.client.allow_requests);
+
+        // A small sync does not ask.
+        let mut cfg = config(dir.path());
+        let access = authorize(&mut cfg, &context(&env, false, true), &mut refuse, NOW).unwrap();
+        assert_eq!(access, Access::Granted);
+    }
+
+    #[test]
+    fn explicit_permissions_skip_the_large_sync_question() {
+        let dir = tempfile::tempdir().unwrap();
+        store_consent(dir.path());
+        let never = || -> Result<Option<LargeSync>> { panic!("must not estimate") };
+        for (vars, yes) in [
+            (&[("GH_TOKEN", "t")][..], true),
+            (&[("GH_TOKEN", "t"), ("GHUSAGE_ALLOW_SYNC", "1")][..], false),
+            (&[("GH_TOKEN", "t"), ("CI", "true")][..], false),
+        ] {
+            let mut cfg = config(dir.path());
+            let env = |k: &str| {
+                vars.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| (*v).to_string())
+            };
+            let ctx = RunContext {
+                large_sync: &never,
+                ..context(&env, yes, true)
+            };
+            let access = authorize(&mut cfg, &ctx, &mut refuse, NOW).unwrap();
+            assert_eq!(access, Access::Granted);
+        }
+    }
+
+    #[test]
+    fn a_first_large_sync_asks_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(&[("GH_TOKEN", "t")]);
+        let mut asked = Vec::new();
+        let mut cfg = config(dir.path());
+        let access = authorize(
+            &mut cfg,
+            &large_context(&env, false, true),
+            &mut |n: &Notice| {
+                asked.push(n.clone());
+                true
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(access, Access::Granted);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].large_sync, Some(large()));
+        assert!(asked[0].remembered);
+        assert_eq!(ConsentStore::load(dir.path()).entries().len(), 1);
     }
 
     #[test]

@@ -250,7 +250,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `--user <USER>` | Analyze another user's activity (limited to what your token can see) |
 | `--format <table\|json\|csv\|markdown>` | Output format (default `table`). `csv` is only available for reports and `pr`; `sync`, `doctor`, `auth`, `cache` and `tui` reject it with exit code 2. `markdown` is only available for `overview`, `daily`, `weekly`, `monthly`, `yearly` and `repos` (see [Profile README](../guide/profile-readme.md)); like JSON and CSV it hides private repository names unless `--include-private` is given |
 | `--offline` | Use only cached data; never contact GitHub |
-| `-y`, `--yes` | Allow this run to use the GitHub API without asking; the consent is not remembered (also `GHUSAGE_ALLOW_SYNC=1`). `--offline` still wins |
+| `-y`, `--yes` | Allow this run to use the GitHub API without asking, also for a [large sync](../guide/syncing.md#large-syncs); the consent is not remembered (also `GHUSAGE_ALLOW_SYNC=1`). `--offline` still wins |
 | `--no-cache` | Fetch fresh data into a temporary cache instead of the local cache |
 | `--require-complete` | Exit with code 6 if any data for the period is incomplete |
 | `--no-color` | Disable colors (also honors `NO_COLOR`) |
@@ -307,7 +307,7 @@ continues.
 | `4` | GitHub API error (network, rate limit, server errors); also `sync` when some data could not be fetched completely. Report commands do not fail when GitHub is unreachable and an account is cached: they warn and show cached data |
 | `5` | Cache error (cannot create or open the database, corrupt or too-new database, another sync is running) |
 | `6` | Incomplete data with `--require-complete` (the report is still printed) |
-| `7` | GitHub was not contacted because there is no consent to use the GitHub API, and nothing to show is cached; also `sync` and `auth status` without consent, a token that now belongs to another account than the one consent was given for, and an account that cannot be recorded with the consent |
+| `7` | GitHub was not contacted because there is no consent to use the GitHub API, and nothing to show is cached; also `sync` and `auth status` without consent, a token that now belongs to another account than the one consent was given for, an account that cannot be recorded with the consent, and a [large sync](../guide/syncing.md#large-syncs) that was not allowed |
 
 `--help` and `--version` exit with 0.
 

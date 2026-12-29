@@ -32,6 +32,7 @@ use serde::Deserialize;
 pub use activity::{Activity, ActivitySnapshot, InFlight};
 pub use auth::{AuthError, Credentials, Secret, TokenSource, gh_cli_token, resolve_credentials};
 pub use conditional::{ResponseChanges, ResponseScope, StoredResponse};
+pub use http::ApiUsage;
 pub use line_counts::CommitRef;
 pub use url::{parse_commit_ref, parse_pr_url};
 
@@ -73,6 +74,8 @@ pub struct ClientConfig {
     pub allow_requests: bool,
     /// The most of each rate limit the client may use.
     pub api_budget: ApiBudget,
+    /// Where the client counts its requests; its own when `None`.
+    pub usage: Option<std::sync::Arc<ApiUsage>>,
 }
 
 impl Default for ClientConfig {
@@ -89,6 +92,7 @@ impl Default for ClientConfig {
             user_agent: concat!("ghusage/", env!("CARGO_PKG_VERSION")).into(),
             allow_requests: true,
             api_budget: ApiBudget::default(),
+            usage: None,
         }
     }
 }
@@ -250,6 +254,13 @@ impl ApiError {
 pub struct ApiStats {
     /// Number of HTTP requests sent.
     pub requests: u64,
+    /// Of those, REST requests other than searches (the `core` rate limit).
+    pub core_requests: u64,
+    /// Of those, REST searches (the `search` rate limit).
+    pub search_requests: u64,
+    /// Of those, GraphQL queries (the `graphql` rate limit, which counts
+    /// points: see `graphql_points`).
+    pub graphql_requests: u64,
     /// Number of retry attempts after the initial request.
     pub retries: u64,
     /// Number of waits caused by rate limits.
@@ -306,6 +317,20 @@ pub struct RateLimitInfo {
     pub graphql_remaining: u64,
     /// GraphQL point limit.
     pub graphql_limit: u64,
+}
+
+/// What is left of one rate limit, as the latest response of this client
+/// reported it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RateLimitSnapshot {
+    /// `core`, `search` or `graphql`.
+    pub resource: &'static str,
+    /// Requests (points for `graphql`) left until the reset.
+    pub remaining: u64,
+    /// Requests (points) per window.
+    pub limit: u64,
+    /// When the limit resets.
+    pub reset_at: Timestamp,
 }
 
 /// Items plus how completely they were fetched.
@@ -450,6 +475,11 @@ impl GitHubClient {
     /// Returns cumulative request statistics.
     pub fn stats(&self) -> ApiStats {
         self.transport.stats()
+    }
+
+    /// What is left of each rate limit this client got a response for.
+    pub fn rate_limits(&self) -> Vec<RateLimitSnapshot> {
+        self.transport.rate_limits()
     }
 
     /// Which stored responses this client can use: those fetched with the

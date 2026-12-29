@@ -2532,12 +2532,13 @@ fn nth_search(reqs: &[wiremock::Request], endpoint: &str, query: &str, n: usize)
         )
 }
 
-/// The sync report without times and request statistics, with coverage in
-/// a fixed order (the phases finish in any order).
+/// The sync report without times, request statistics and the quota left,
+/// with coverage in a fixed order (the phases finish in any order).
 fn sync_result(r: &Run) -> Value {
     let mut v = without_times(r.json());
     let report = v.as_object_mut().unwrap();
     report.remove("api");
+    report.remove("rate_limits");
     let coverage = report["coverage"].as_array_mut().unwrap();
     for c in coverage.iter_mut() {
         c.as_object_mut().unwrap().remove("recorded_at");

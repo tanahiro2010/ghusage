@@ -136,11 +136,21 @@ Synced octocat for 2026-10-23 00:00 → 2026-11-21 19:30
 Progress is shown on stderr when stderr is a terminal (see [Progress](#progress)). `--format json`
 prints the sync result as JSON (see [JSON output](../reference/json.md#sync)).
 
+After every sync, including the one a report command runs, one line on
+stderr says how many requests went to each rate limit, what is left of each
+limit when GitHub reported it, and whether the sync was complete. A sync
+that fails after sending requests still prints it, ending in `sync failed`:
+
+```text
+API usage: 279 requests (core 52, search 31, GraphQL 196 using 196 points); remaining: core 4911/5000, search 29/30, graphql 4804/5000; sync complete
+```
+
 Exit codes of `sync`:
 
 - `0`: everything was fetched completely;
 - `7`: there is no consent to use the GitHub API (see
-  [Consent](#consent-before-the-first-request));
+  [Consent](#consent-before-the-first-request)), or a
+  [large sync](#large-syncs) was not allowed;
 - `4`: the sync finished but some data could not be fetched completely
   (failed or partially fetched pull requests or issues, repositories whose
   commits could not be listed, search caps, a search that failed);
@@ -195,6 +205,36 @@ shows the stored consents, and `ghusage consent revoke` (or `--all`) withdraws
 them. With `--offline`, `ghusage consent` does not mark the current
 credentials and `ghusage consent revoke` needs `--all`, because finding the
 current credentials may run `gh`.
+
+### Large syncs
+
+When more than 90 days of the period are not cached yet (counting the dates
+that some kind of data still lacks; with `--full`, the whole period), ghusage
+asks before it starts, even with a stored consent:
+
+```text
+Large GitHub sync
+
+This sync fetches 182 days that are not cached yet (2026-05-24 to 2026-11-21). Estimate: about 1900 GitHub API requests; the actual number depends on your activity.
+
+  API: https://api.github.com
+  Credentials: gh auth token
+
+Your answer is not remembered. --yes skips this question, and a shorter --since fetches less.
+
+Start this sync? [y/N]
+```
+
+The estimate is 10 requests for each of those days, rounded up to a hundred;
+the 30-day sync above sent 279. An account with more activity sends more.
+On a first run the consent notice includes the same paragraph, so one answer
+covers both. `--yes`, `GHUSAGE_ALLOW_SYNC=1` and `CI=true` skip the question.
+Without a terminal and without them, nothing is sent: `sync` exits with code
+7, and report commands and `tui` show the cache with a note (exit code 7 when
+nothing is cached). Report commands sync more than 90 days only for a longer
+`--since` or by default for `monthly` and `yearly`; the presets inside the TUI
+never exceed 90 days, so only the period `ghusage tui` starts with can ask,
+and it asks before the screen opens.
 
 ## Automatic sync in report commands
 

@@ -20,25 +20,6 @@ async fn run_without_permission(env: &Env, args: &[&str]) -> Run {
     env.run_command(without_permission(env, args)).await
 }
 
-fn write_consent(env: &Env, source: &str, account: Option<(&str, &str)>) {
-    let account = account.map(|(login, id)| json!({ "login": login, "id": id }));
-    let file = json!({
-        "format": 1,
-        "entries": [{
-            "api_base": env.api_url.trim_end_matches('/'),
-            "source": source,
-            "policy_version": 1,
-            "consented_at": "2024-01-01T00:00:00Z",
-            "account": account,
-        }],
-    });
-    std::fs::write(
-        env.data_dir().join("consent.json"),
-        serde_json::to_vec(&file).unwrap(),
-    )
-    .unwrap();
-}
-
 fn stored_consent(env: &Env) -> Value {
     match std::fs::read(env.data_dir().join("consent.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),

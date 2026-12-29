@@ -508,6 +508,15 @@ impl Session {
             .map_or_else(ApiStats::default, GitHubClient::stats)
     }
 
+    /// What is left of each rate limit, as the responses of this session
+    /// reported it; empty offline.
+    pub fn rate_limits(&self) -> Vec<ghusage_github::RateLimitSnapshot> {
+        self.client
+            .as_ref()
+            .map(GitHubClient::rate_limits)
+            .unwrap_or_default()
+    }
+
     /// Fetches current GitHub API rate-limit information when online.
     pub async fn rate_limit(&self) -> Result<Option<ghusage_github::RateLimitInfo>> {
         let Some(client) = &self.client else {
