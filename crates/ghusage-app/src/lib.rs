@@ -3,6 +3,7 @@
 
 pub mod commands;
 pub mod commit;
+pub mod consent;
 pub mod csv_out;
 pub mod error;
 pub mod paths;
