@@ -601,6 +601,9 @@ pub(crate) struct Transport {
     jitter_state: AtomicU64,
     /// One gate per [`Resource`], in its order.
     gates: [RateLimitGate; 3],
+    /// The quota every response reported per [`Resource`], including rate
+    /// limited ones; only shown, never used to hold requests.
+    reported: Mutex<[Option<Quota>; 3]>,
     /// Stored responses reused through conditional requests.
     pub responses: ResponseStore,
 }
@@ -637,6 +640,7 @@ impl Transport {
             activity: Arc::new(Activity::new(config.concurrency)),
             config,
             stats: Mutex::new(ApiStats::default()),
+            reported: Mutex::new([None; 3]),
             api_base,
             graphql_url,
             jitter_state: AtomicU64::new(seed),
@@ -655,10 +659,12 @@ impl Transport {
     }
 
     pub(crate) fn rate_limits(&self) -> Vec<RateLimitSnapshot> {
+        let reported = *self.reported.lock().unwrap_or_else(PoisonError::into_inner);
         self.gates
             .iter()
-            .filter_map(|g| {
-                let quota = g.state().quota?;
+            .zip(reported)
+            .filter_map(|(g, quota)| {
+                let quota = quota?;
                 Some(RateLimitSnapshot {
                     resource: g.resource.name(),
                     remaining: quota.remaining,
@@ -667,6 +673,17 @@ impl Transport {
                 })
             })
             .collect()
+    }
+
+    fn report_quota(&self, resource: Resource, headers: &HeaderMap) {
+        let Some(quota) = Quota::from_headers(headers, Instant::now()) else {
+            return;
+        };
+        let slot =
+            &mut self.reported.lock().unwrap_or_else(PoisonError::into_inner)[resource as usize];
+        if slot.is_none_or(|old| quota.newer_than(&old)) {
+            *slot = Some(quota);
+        }
     }
 
     fn with_stats(&self, f: impl FnOnce(&mut ApiStats)) {
@@ -926,15 +943,21 @@ impl Transport {
             )
             .await
             {
-                Ok(resp) => self.decide(
-                    resp,
-                    url,
-                    &method,
-                    attempt,
-                    resource,
-                    graphql,
-                    validators.is_some(),
-                ),
+                Ok(resp) => {
+                    self.report_quota(
+                        Resource::named(&resp.headers).unwrap_or(resource),
+                        &resp.headers,
+                    );
+                    self.decide(
+                        resp,
+                        url,
+                        &method,
+                        attempt,
+                        resource,
+                        graphql,
+                        validators.is_some(),
+                    )
+                }
                 Err(AttemptError::Timeout) => Decision::Retry {
                     delay: self.backoff(attempt),
                     error: ApiError::Timeout { attempts: attempt },

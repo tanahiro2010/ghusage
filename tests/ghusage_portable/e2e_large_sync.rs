@@ -232,3 +232,39 @@ async fn the_summary_matches_the_requests_sent() {
     );
     assert!(r.stderr.contains(&line), "{}", r.stderr);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_summary_shows_an_exhausted_limit() {
+    let server = serve(&World::base()).await;
+    let reset = jiff::Timestamp::now().as_second() + 3600;
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-limit", "30")
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-resource", "search")
+                .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+                .set_body_json(serde_json::json!({
+                    "message": "API rate limit exceeded for user ID 1.",
+                })),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    let r = env.sync(&[]).await;
+    r.expect_code(4).assert_clean();
+    let report = r.json();
+    let search: Vec<&Value> = report["rate_limits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["resource"] == "search")
+        .collect();
+    assert_eq!(search.len(), 1, "{report}");
+    assert_eq!(search[0]["remaining"], 0);
+    assert_eq!(search[0]["limit"], 30);
+    assert!(r.stderr.contains("search 0/30"), "{}", r.stderr);
+    assert!(r.stderr.contains("; sync partial"), "{}", r.stderr);
+}
