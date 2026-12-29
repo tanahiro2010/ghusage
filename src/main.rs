@@ -454,14 +454,7 @@ fn auto_diff_stats(g: &GlobalArgs, s: &Session) -> Result<bool> {
     if g.no_diff_stats {
         return Ok(false);
     }
-    Ok(in_ci() || s.completed_syncs()? <= 1)
-}
-
-/// Whether ghusage runs in CI: `CI` is set to anything but empty, `false`
-/// or `0` (GitHub Actions and most CI services set `CI=true`).
-fn in_ci() -> bool {
-    std::env::var("CI")
-        .is_ok_and(|v| !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false")))
+    Ok(ghusage_app::consent::in_ci() || s.completed_syncs()? <= 1)
 }
 
 /// Copies the request totals of the whole session into a sync report.
