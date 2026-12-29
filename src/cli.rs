@@ -13,7 +13,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 and everything that happens inside pull requests. Data is cached locally in SQLite.",
     after_help = "Exit codes: 0 success, 1 general error, 2 invalid arguments, 3 authentication \
 error, 4 API error, 5 cache error, 6 incomplete data with --require-complete, 7 GitHub not \
-contacted without consent (or a sync of more than 90 days not allowed) and nothing cached.\n\nBefore the first GitHub API request, ghusage asks \
+contacted without consent or for a sync of more than 90 days that was not allowed (reports and \
+tui: only when nothing is cached).\n\nBefore the first GitHub API request, ghusage asks \
 for consent in the terminal and remembers the answer per API host and credential source. Without \
 a terminal, pass --yes or set GHUSAGE_ALLOW_SYNC=1 (CI=true also allows it); otherwise only \
 cached data is shown. A sync of more than 90 days not cached yet is asked about again, unless \
@@ -59,7 +60,7 @@ pub(crate) struct GlobalArgs {
     /// Output format.
     #[arg(long, global = true, value_enum, default_value_t = Format::Table)]
     pub format: Format,
-    /// Use only cached data; never contact GitHub.
+    /// Use only cached data; never contact GitHub, even with --yes.
     #[arg(long, global = true, conflicts_with = "no_cache")]
     pub offline: bool,
     /// Allow this run to use the GitHub API without asking, also for a sync
@@ -108,7 +109,7 @@ pub(crate) struct GlobalArgs {
     /// `core=N,search=N,graphql=N` (any of them): requests for `core` and
     /// `search`, points for `graphql`. Once one is used up, requests of
     /// that rate limit stop and the data they would fetch is marked
-    /// incomplete.
+    /// partial.
     #[arg(long, global = true, value_name = "LIMITS")]
     pub api_budget: Option<ghusage_github::ApiBudget>,
 }
