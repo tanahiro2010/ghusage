@@ -63,12 +63,13 @@ impl App {
             }
         }
 
-    const fn key(&self, slot: Slot) -> CacheKey {
+    fn key(&self, slot: Slot) -> CacheKey {
             CacheKey {
                 slot,
                 start: self.period.start,
                 end: self.period.end,
                 filter: self.filter_preset,
+                timezone: self.zone.name().to_string(),
             }
         }
 
@@ -78,6 +79,7 @@ impl App {
                 start: self.period.start,
                 end: self.period.end,
                 filter: self.filter_preset,
+                timezone: self.zone.name().to_string(),
             })
         }
 

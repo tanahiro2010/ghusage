@@ -6,6 +6,8 @@ mod common;
 use common::{EVENTS, ctx, data, subject};
 
 use ghusage_app::report::{self, ReportKind};
+use ghusage_app::session::{Session, SessionConfig};
+use ghusage_app::sync::{META_VIEWER_ID, META_VIEWER_LOGIN};
 use ghusage_core::metrics::Dataset;
 use ghusage_core::time::Granularity;
 use ghusage_storage::{Store, WriteBatch};
@@ -80,6 +82,20 @@ fn main() {
             events,
             ..Default::default()
         })
+        .unwrap();
+    store.set_meta(META_VIEWER_LOGIN, "me").unwrap();
+    store.set_meta(META_VIEWER_ID, "U_me").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let session = runtime
+        .block_on(Session::open(SessionConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            offline: true,
+            user: Some("me".into()),
+            ..Default::default()
+        }))
         .unwrap();
     println!(
         "dataset: {EVENTS} events, 2000 pull requests, 40 repositories, {RUNS} runs after {WARMUP} warm-up"
@@ -158,6 +174,14 @@ fn main() {
                     .load_dataset(&subject(), true, Some(c.period))
                     .unwrap();
                 black_box(report::build(&ds, &c, ReportKind::Overview));
+            },
+        );
+        drop(session.dataset(Some(c.period)).unwrap());
+        all &= measure(
+            &format!("session cached {days}-day dataset reuse"),
+            Duration::from_millis(10),
+            || {
+                black_box(session.dataset(Some(c.period)).unwrap());
             },
         );
     }
