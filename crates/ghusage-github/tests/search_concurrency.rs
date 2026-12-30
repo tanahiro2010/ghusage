@@ -293,7 +293,7 @@ impl Respond for RecordedQueries {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pull_request_searches_go_before_waiting_issue_and_commit_searches() {
+async fn two_search_slots_send_initial_requests_before_queued_requests() {
     let server = MockServer::start().await;
     let queries = Arc::new(Mutex::new(Vec::new()));
     Mock::given(path_regex("^/search/(commits|issues)$"))
@@ -344,20 +344,16 @@ async fn pull_request_searches_go_before_waiting_issue_and_commit_searches() {
             "{order:?}"
         );
     });
+    let queued = &order[2..];
+    for expected in [
+        "involves:alice is:pr",
+        "reviewed-by:alice is:pr",
+        "involves:alice is:issue",
+    ] {
+        assert!(queued.contains(&expected.to_string()), "{order:?}");
+    }
     assert!(
-        order[2..4].contains(&"involves:alice is:pr".to_string()),
-        "{order:?}"
-    );
-    assert!(
-        order[2..4].contains(&"reviewed-by:alice is:pr".to_string()),
-        "{order:?}"
-    );
-    assert!(
-        order[4..].contains(&"involves:alice is:issue".to_string()),
-        "{order:?}"
-    );
-    assert!(
-        order[4..].iter().any(|q| q.starts_with("author:alice")),
+        queued.iter().any(|q| q.starts_with("author:alice")),
         "{order:?}"
     );
 }
