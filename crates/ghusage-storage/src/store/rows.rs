@@ -316,7 +316,7 @@ fn query_events<P: rusqlite::Params>(
     sql: &str,
     params: P,
 ) -> Result<Vec<ActivityEvent>> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let cols = EventCols::of(&stmt)?;
     let mut rows = stmt.query(params)?;
     let mut out = Vec::new();

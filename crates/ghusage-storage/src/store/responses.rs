@@ -76,7 +76,7 @@ impl Store {
         params: &[&dyn rusqlite::ToSql],
     ) -> Result<Vec<StoredHttpResponse>> {
         (|| {
-            let mut stmt = self.conn.prepare(sql)?;
+            let mut stmt = self.conn.prepare_cached(sql)?;
             let rows = stmt.query_map(params, |r| {
                 Ok(StoredHttpResponse {
                     url: r.get(0)?,

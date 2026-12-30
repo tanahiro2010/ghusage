@@ -56,7 +56,7 @@ impl Store {
     ) -> Result<Option<ghusage_core::commit::CommitDetail>> {
         (|| {
             let sha = sha.to_ascii_lowercase();
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT detail FROM commit_details \
                  WHERE repository = ?1 AND substr(sha, 1, length(?2)) = ?2 LIMIT 2",
             )?;
@@ -365,7 +365,7 @@ fn apply_batch(tx: &Transaction<'_>, b: &WriteBatch) -> Result<()> {
     // Commits that are no longer part of their pull request keep their link
     // (history) but their commit event is marked removed.
     let now = Timestamp::now();
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "SELECT pr_id, sha FROM pull_request_commits WHERE is_current = 0 AND pr_id = ?1",
     )?;
     let mut prs: Vec<&str> = b
@@ -875,7 +875,7 @@ fn apply_snapshot(
     // Checks belong to the commit, so this fetch also sees the checks of
     // its head stored under another pull request.
     let stored: Vec<(String, String, bool, Option<String>)> = {
-        let mut stmt = tx.prepare(SNAPSHOT_EVENTS_SQL)?;
+        let mut stmt = tx.prepare_cached(SNAPSHOT_EVENTS_SQL)?;
         stmt.query_map(
             params![
                 s.pr_id,
@@ -918,7 +918,7 @@ fn apply_snapshot(
 
     if complete.contains(&Collection::ReviewComments) {
         let ids: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT id FROM review_threads WHERE pr_id = ?1")?;
+            let mut stmt = tx.prepare_cached("SELECT id FROM review_threads WHERE pr_id = ?1")?;
             stmt.query_map(params![s.pr_id], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
@@ -933,7 +933,7 @@ fn apply_snapshot(
         let empty = HashSet::new();
         let current = current_links.unwrap_or(&empty);
         let shas: Vec<String> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT sha FROM pull_request_commits WHERE pr_id = ?1 AND is_current = 1",
             )?;
             stmt.query_map(params![s.pr_id], |r| r.get(0))?

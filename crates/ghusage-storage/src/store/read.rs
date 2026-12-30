@@ -273,7 +273,7 @@ impl Store {
     /// A stored repository matched case-insensitively by owner and name.
     pub fn repository_by_name(&self, owner: &str, name: &str) -> Result<Option<Repository>> {
         (|| {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT * FROM repositories \
                  WHERE owner = ?1 COLLATE NOCASE AND name = ?2 COLLATE NOCASE LIMIT 1",
             )?;
@@ -308,7 +308,7 @@ fn query_list<T, P: rusqlite::Params>(
     params: P,
     f: impl Fn(&Row<'_>) -> Result<T>,
 ) -> Result<Vec<T>> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = stmt.query(params)?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {

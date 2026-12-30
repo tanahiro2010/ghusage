@@ -117,7 +117,7 @@ impl Store {
 
     fn integrity_check_inner(&self) -> Result<Vec<String>> {
         let mut problems = Vec::new();
-        let mut stmt = self.conn.prepare("PRAGMA quick_check")?;
+        let mut stmt = self.conn.prepare_cached("PRAGMA quick_check")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for row in rows {
             let msg = row?;
@@ -125,7 +125,7 @@ impl Store {
                 problems.push(msg);
             }
         }
-        let mut stmt = self.conn.prepare("PRAGMA foreign_key_check")?;
+        let mut stmt = self.conn.prepare_cached("PRAGMA foreign_key_check")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
