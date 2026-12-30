@@ -27,10 +27,14 @@ pub fn ranges_to_fetch(
     if opts.full {
         return vec![opts.period];
     }
+    let overlap = match kind {
+        DataKind::Commits => opts.overlap,
+        DataKind::PullRequests | DataKind::Issues => opts.updated_overlap,
+    };
     let summary = coverage::summarize(records, kind, opts.period.start, opts.period.end);
     let mut ranges: Vec<(Timestamp, Timestamp)> = summary
         .gaps()
-        .map(|g| ((g.start - opts.overlap).max(opts.period.start), g.end))
+        .map(|g| ((g.start - overlap).max(opts.period.start), g.end))
         .collect();
     ranges.sort();
     let mut merged: Vec<(Timestamp, Timestamp)> = Vec::new();

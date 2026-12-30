@@ -1633,13 +1633,15 @@ pub(crate) async fn mount_accounts(server: &MockServer, worlds: &[World]) {
         .mount(server)
         .await;
     for w in worlds {
+        let commits = w.commits.clone();
+        let login = w.account.login.clone();
         Mock::given(method("GET"))
             .and(path("/search/commits"))
-            .and(query_param_contains(
-                "q",
-                format!("author:{}", w.account.login),
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(search_page(w.commits.clone())))
+            .and(query_param_contains("q", format!("author:{login}")))
+            .respond_with(move |req: &Request| {
+                let items = commits_in_scope(&commits, &login, &search_query(req));
+                ResponseTemplate::new(200).set_body_json(search_page(items))
+            })
             .mount(server)
             .await;
     }
@@ -1670,6 +1672,34 @@ pub(crate) async fn mount_accounts(server: &MockServer, worlds: &[World]) {
         w.mount_issue_searches(server).await;
     }
     shared.mount_details(server).await;
+}
+
+/// The `q` parameter of a search request.
+pub(crate) fn search_query(req: &Request) -> String {
+    req.url
+        .query_pairs()
+        .find(|(k, _)| k == "q")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default()
+}
+
+/// The commit search results of `commits` that a query with `user:` or
+/// `-user:` for `login` leaves in, as GitHub filters them by repository
+/// owner.
+pub(crate) fn commits_in_scope(commits: &[Value], login: &str, q: &str) -> Vec<Value> {
+    let words: Vec<&str> = q.split(' ').collect();
+    let own = |c: &Value| {
+        c["repository"]["owner"]["login"]
+            .as_str()
+            .is_some_and(|o| o.eq_ignore_ascii_case(login))
+    };
+    let only_own = words.contains(&format!("user:{login}").as_str());
+    let no_own = words.contains(&format!("-user:{login}").as_str());
+    commits
+        .iter()
+        .filter(|c| (!only_own || own(c)) && (!no_own || !own(c)))
+        .cloned()
+        .collect()
 }
 
 /// Starts a server serving several accounts (see [`mount_accounts`]).

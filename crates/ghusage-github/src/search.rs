@@ -17,7 +17,7 @@ use crate::http::{Transport, into_array, page_of, parse_time, with_page};
 use crate::pull_request::RestUser;
 use crate::repos::RestRepo;
 use crate::search_queue::{SearchRank, SearchTurn};
-use crate::{ApiError, CommitRecord, Fetched, IssueKind, IssueRef};
+use crate::{ApiError, CommitRecord, CommitSearchScope, Fetched, IssueKind, IssueRef};
 
 /// GitHub returns at most this many results per search query.
 const SEARCH_CAP: u64 = 1000;
@@ -362,8 +362,14 @@ pub(crate) async fn commits(
     author_login: &str,
     period: Period,
     public_only: bool,
+    scope: CommitSearchScope,
 ) -> Result<Fetched<Vec<CommitRecord>>, ApiError> {
     let visibility = if public_only { " is:public" } else { "" };
+    let owner = match scope {
+        CommitSearchScope::All => String::new(),
+        CommitSearchScope::OthersRepositories => format!(" -user:{author_login}"),
+        CommitSearchScope::OwnRepositories => format!(" user:{author_login}"),
+    };
     let outcome = search(
         t,
         SearchRank::Commits,
@@ -371,7 +377,7 @@ pub(crate) async fn commits(
         "committer-date",
         Some(committer_second),
         Range::of(period),
-        |range| format!("author:{author_login} committer-date:{range}{visibility}"),
+        |range| format!("author:{author_login} committer-date:{range}{owner}{visibility}"),
         |v| serde_json::from_value::<SearchCommit>(v).ok(),
     )
     .await?;

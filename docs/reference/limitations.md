@@ -125,8 +125,12 @@ See [Lines changed](./metrics.md#lines-changed) for the definitions.
   usually never reach a default branch on their own when the pull request is
   merged by squash.
 - **Search indexing delay.** Very recent activity may not be in GitHub's
-  search index yet. Each incremental sync starts 3 days before the missing
-  range to catch late-indexed items, and the next sync picks up the rest.
+  search index yet. To catch late-indexed items, each incremental sync
+  searches commits from 3 days and pull requests and issues from 1 hour
+  before the missing range. A pull request or issue that GitHub indexed
+  more than an hour late is found the next time it is updated; open pull
+  requests are also fetched again after 7 days, and `ghusage sync --full`
+  fetches the whole period again.
 
 ## History before the first sync
 
@@ -240,15 +244,19 @@ the API does not keep cannot be recovered later:
   requests of that resource are sent one at a time, 2 seconds apart, for
   one minute, so the retried requests do not hit the limit again together.
   Requests that were already waiting when the minute ends are still sent
-  2 seconds apart. A secondary limit, `Retry-After` or a plain 429 response
-  holds the requests of every resource the same way, as GitHub's secondary
-  limits apply to the token as a whole; an exhausted limit holds only its
-  own resource. Resources that are never rate limited are not slowed down.
+  2 seconds apart. A secondary limit on a GraphQL or REST request,
+  `Retry-After` (also on a search) or a plain 429 response holds the
+  requests of every resource the same way, as GitHub's secondary limits
+  apply to the token as a whole. A secondary limit on a search holds only
+  the searches: GraphQL and REST requests keep being sent while the
+  searches wait, and are not paced afterwards. An exhausted limit holds
+  only its own resource. Resources that are never rate limited are not
+  slowed down.
 - Once a request gives up on a rate limit, no more requests of that
-  resource (of every resource, after a secondary limit) are sent until the
-  limit is expected to be over (the reset time, the `Retry-After` time or
-  the last wait); they fail at once with the same rate-limit error, and
-  their work is marked `partial`. The next sync tries again.
+  resource (of every resource, after a limit that holds every resource)
+  are sent until the limit is expected to be over (the reset time, the
+  `Retry-After` time or the last wait); they fail at once with the same
+  rate-limit error, and their work is marked `partial`. The next sync tries again.
 - A tenth of each resource's limit is kept unspent for other tools. When a
   response reports that little left and the reset is more than a minute
   away, the requests of that resource are not sent: they fail at once and

@@ -53,6 +53,15 @@ it has indexed. `ghusage` therefore also lists commits directly:
    excluded with `--public-only`) it lists your commits on the default
    branch in the range (`GET /repos/{owner}/{repo}/commits?author=...`).
 
+Commit search leaves out the repositories you own (`-user:`), because step 1
+already lists them: a commit dated in the range was pushed after the range
+started, so its repository is in the list. Like commit search, the listings
+cover default branches only and skip forks. Your own repositories are
+searched as well (`user:`) when the repository list fails, or when listing
+one of them fails or is incomplete. With `--user`, the other user's own
+repositories stay in commit search unless `--public-only` is given, since
+their repository list has only public repositories.
+
 Commit search also finds your commits in repositories you are not known to
 be related to. Some of them are legitimate: with `--user`, for example, a
 repository where the other user pushes directly as a collaborator is not in
@@ -381,7 +390,11 @@ The cache remembers, per account and data kind, which time ranges were
 fetched and how completely. This is the coverage of the cache.
 
 - A normal sync only fetches ranges that are not yet `complete`. Each missing
-  range is extended 3 days backwards to pick up items GitHub indexed late.
+  range is extended backwards to pick up items GitHub indexed late: 3 days
+  for commits, 1 hour for pull requests and issues. Pull requests and issues
+  are searched by their current update time, which moves on with every
+  change, so a longer overlap would only find items that are then skipped as
+  unchanged.
 - Pull requests whose `updated_at` has not changed since they were last
   fetched completely are skipped (`unchanged` in the sync output).
 - Open pull requests that have not been refreshed for 7 days are refetched
@@ -589,8 +602,10 @@ deleting a repository that was already in the account's cache.
   it is at most 15 minutes away; otherwise the request fails with a
   rate-limit error. Secondary rate limits and `Retry-After` are honored.
   An exhausted limit holds every request of the same kind (REST, search or
-  GraphQL); a secondary limit holds every request. A request gives up after
-  three rate limits in a row.
+  GraphQL). A secondary limit on a search holds only the searches; REST and
+  GraphQL requests go on meanwhile. Any other secondary limit, and any
+  `Retry-After` (also on a search), holds every request. A request gives up
+  after three rate limits in a row.
 - A tenth of each rate limit is kept for the other tools that use the same
   token. Once a response reports that only that much is left (counting the
   requests still in flight, each GraphQL query at the highest cost of a

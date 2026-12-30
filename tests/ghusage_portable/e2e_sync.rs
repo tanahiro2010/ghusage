@@ -571,6 +571,150 @@ async fn incremental_sync_refetches_only_changed_pull_requests() {
     assert_eq!(o["metrics"], o2["metrics"]);
 }
 
+/// The value of `qualifier` (such as `updated:>=`) in the search query of
+/// `r`, if it has one.
+fn query_value(r: &wiremock::Request, qualifier: &str) -> Option<String> {
+    let (_, q) = r.url.query_pairs().find(|(k, _)| k == "q")?;
+    let rest = &q[q.find(qualifier)? + qualifier.len()..];
+    Some(rest.split(' ').next().unwrap_or_default().to_string())
+}
+
+/// An incremental sync searches pull requests and issues again only from an
+/// hour before the end of what was covered, and still finds an issue
+/// updated in that hour. A search that honours `updated:>=`, as GitHub's
+/// does, then does not return what was updated before.
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_sync_searches_pull_requests_and_issues_from_an_hour_before() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    // Covers up to 2024-03-08T00:00Z.
+    env.run(&[
+        "sync",
+        "--since",
+        SINCE,
+        "--until",
+        "2024-03-07",
+        "--format",
+        "json",
+    ])
+    .await
+    .expect_code(0)
+    .assert_clean();
+
+    // Issue me/dotfiles#5 is reopened by me half an hour before the end of
+    // what was covered (GitHub indexed it only later).
+    let mut world = World::base();
+    let issue = world
+        .issues
+        .iter_mut()
+        .find(|i| i.node_id == "I_1")
+        .unwrap();
+    issue.updated_at = "2024-03-07T23:30:00Z".into();
+    issue.gql["state"] = json!("OPEN");
+    issue.gql["closedAt"] = Value::Null;
+    issue.gql["timelineItems"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(tl(
+            "ReopenedEvent",
+            "REE_1",
+            "2024-03-07T23:30:00Z",
+            user(ME),
+            json!({}),
+        ));
+    reserve(&server, &world).await;
+    let issues = world.issues.clone();
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .and(query_param_contains("q", format!("involves:{ME} is:issue")))
+        .respond_with(move |r: &wiremock::Request| {
+            let since = query_value(r, "updated:>=").expect("open update range");
+            let since: chrono::DateTime<chrono::FixedOffset> = since.parse().unwrap();
+            let items = issues
+                .iter()
+                .filter(|i| {
+                    i.updated_at
+                        .parse::<chrono::DateTime<chrono::FixedOffset>>()
+                        .unwrap()
+                        >= since
+                })
+                .map(|i| {
+                    search_issue(
+                        &i.owner,
+                        &i.name,
+                        i.number,
+                        &i.node_id,
+                        false,
+                        &i.updated_at,
+                    )
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(search_page(items))
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    let s = r.json();
+    assert_eq!(s["status"], "complete", "{s}");
+    assert_eq!(s["issues_found"], 1, "{s}");
+    assert_eq!(s["issues_fetched"], 1, "{s}");
+    let reqs = requests(&server).await;
+    let issue_searches: Vec<&wiremock::Request> = reqs
+        .iter()
+        .filter(|r| r.url.path() == "/search/issues")
+        .collect();
+    assert_eq!(issue_searches.len(), 4);
+    for r in issue_searches {
+        let start = query_value(r, "updated:>=").expect("open update range");
+        assert_eq!(start, "2024-03-07T23:00:00+00:00", "{}", r.url);
+        if let Some(merged) = query_value(r, "merged:>=") {
+            assert_eq!(merged, "2024-03-07T23:00:00+00:00", "{}", r.url);
+        }
+    }
+    let i = env.offline_json(&["issues"]).await.json();
+    let reopened = i["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["number"] == 5)
+        .unwrap();
+    assert_eq!(reopened["is_open"], true, "{i}");
+    assert_eq!(reopened["reopened_in_period"], 1, "{i}");
+
+    // The next incremental sync finds nothing new and changes no number.
+    let before: Vec<Value> = all_reports(&env).await;
+    let r = env
+        .run(&[
+            "sync",
+            "--since",
+            SINCE,
+            "--until",
+            "2024-03-11",
+            "--format",
+            "json",
+        ])
+        .await;
+    r.expect_code(0).assert_clean();
+    let s = r.json();
+    assert_eq!(s["pull_requests_fetched"], 0, "{s}");
+    assert_eq!(s["issues_fetched"], 0, "{s}");
+    assert_eq!(all_reports(&env).await, before);
+}
+
+/// Every report over the standard period, without sync times.
+async fn all_reports(env: &Env) -> Vec<Value> {
+    let mut out = Vec::new();
+    for cmd in REPORTS {
+        let r = env.offline_json(&[cmd]).await;
+        r.expect_code(0);
+        out.push(without_times(r.json()));
+    }
+    out
+}
+
 fn timeline_ids(r: &Value) -> Vec<String> {
     r["timeline"]
         .as_array()
@@ -3123,7 +3267,13 @@ async fn repositories_in_the_repository_list_are_not_looked_up() {
         name: "scratch".into(),
         gql: gql_repo("R_scratch", user(ME), "scratch", "PUBLIC", "ADMIN"),
         listed: listed_repo(&rest, "admin", "2024-03-07T12:00:00Z"),
-        default_branch: vec![],
+        default_branch: vec![list_commit(
+            &rest,
+            &sha(70),
+            Some((ME, ME_ID, "User")),
+            "2024-03-07T12:00:00Z",
+            1,
+        )],
         rest,
     });
     let server = serve(&world).await;
@@ -3821,4 +3971,128 @@ async fn an_unreadable_api_budget_is_an_invalid_argument() {
         r.all_output()
     );
     assert!(requests(&server).await.is_empty());
+}
+
+/// The `q` of every commit search request.
+fn commit_search_queries(reqs: &[wiremock::Request]) -> Vec<String> {
+    reqs.iter()
+        .filter(|r| r.url.path() == "/search/commits")
+        .map(search_query)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_in_my_repositories_come_from_their_default_branches_once() {
+    // me/dotfiles is in my repository list, so commit search leaves it out
+    // and its commits sha 2 and 3 come from its default branch.
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["status"], "complete");
+    let queries = commit_search_queries(&requests(&server).await);
+    assert_ne!(queries, Vec::<String>::new());
+    for q in &queries {
+        assert!(q.contains(&format!(" -user:{ME}")), "{q}");
+    }
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"]["commits"], 6);
+    assert_eq!(coverage_status(&o, "commits"), "complete");
+    let day = |date: &str| bucket(&o, date)["summary"]["commits"].clone();
+    // 03-05: sha 2 (me/dotfiles) and the pull request commit sha 12.
+    assert_eq!(day("2024-03-05"), 2);
+    assert_eq!(day("2024-03-07"), 1);
+
+    // Syncing again changes nothing.
+    env.sync(&["--full"]).await.expect_code(0).assert_clean();
+    let again = env.offline_json(&["overview"]).await.json();
+    assert_eq!(again["metrics"], o["metrics"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn my_repositories_are_searched_when_the_repository_list_fails() {
+    let world = World::base();
+    let listed = serve(&world).await;
+    let complete = Env::new(&listed);
+    complete.sync(&[]).await.expect_code(0).assert_clean();
+    let expected = complete.offline_json(&["overview"]).await.json();
+
+    let server = serve(&world).await;
+    Mock::given(method("GET"))
+        .and(path("/user/repos"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(4);
+    let queries = commit_search_queries(&requests(&server).await);
+    assert!(
+        queries.iter().any(|q| q.contains(&format!(" user:{ME}"))),
+        "{queries:?}"
+    );
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"], expected["metrics"]);
+    assert_eq!(coverage_status(&o, "commits"), "partial");
+    assert!(
+        coverage_reasons(&o, "commits")
+            .iter()
+            .any(|r| r.contains("repository list failed")),
+        "{o}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn my_repositories_are_searched_when_listing_one_of_them_fails() {
+    let world = World::base();
+    let listed = serve(&world).await;
+    let complete = Env::new(&listed);
+    complete.sync(&[]).await.expect_code(0).assert_clean();
+    let expected = complete.offline_json(&["overview"]).await.json();
+
+    let server = serve(&world).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/{ME}/dotfiles/commits")))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(4);
+    let queries = commit_search_queries(&requests(&server).await);
+    assert!(
+        queries.iter().any(|q| q.contains(&format!(" user:{ME}"))),
+        "{queries:?}"
+    );
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"], expected["metrics"]);
+    assert_eq!(coverage_status(&o, "commits"), "partial");
+    assert!(
+        coverage_reasons(&o, "commits")
+            .iter()
+            .any(|r| r.contains("listing commits failed")),
+        "{o}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn my_repositories_are_not_searched_again_when_their_listings_succeed() {
+    // Listing acme/widget, which I do not own, fails: commit search
+    // already covers it, so my own repositories are not searched.
+    let server = serve(&World::base()).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widget/commits"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(4);
+    let queries = commit_search_queries(&requests(&server).await);
+    assert!(
+        !queries.iter().any(|q| q.contains(&format!(" user:{ME}"))),
+        "{queries:?}"
+    );
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"]["commits"], 6);
 }

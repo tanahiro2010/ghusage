@@ -108,6 +108,16 @@ async fn weekly_and_monthly_reports_bucket_the_fixture() {
         "2024-02-29T12:00:00Z",
         1,
     ));
+    world
+        .repo_mut(ME, "dotfiles")
+        .default_branch
+        .push(list_commit(
+            &d.rest,
+            &sha(6),
+            Some((ME, ME_ID, "User")),
+            "2024-02-29T12:00:00Z",
+            1,
+        ));
     let server = serve(&world).await;
     let env = Env::new(&server);
     let since = "2024-02-26";
@@ -356,6 +366,33 @@ async fn mount_bob(server: &MockServer) {
         .with_priority(1)
         .mount(server)
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_users_private_repositories_stay_in_commit_search() {
+    // Bob's repository list only has his public repositories, so commit
+    // search keeps his own repositories unless the sync is public only.
+    for (args, own_left_out) in [
+        (&["--user", "bob"][..], false),
+        (&["--user", "bob", "--public-only"][..], true),
+    ] {
+        let server = serve(&World::base()).await;
+        mount_bob(&server).await;
+        let env = Env::new(&server);
+        env.sync(args).await.expect_code(0).assert_clean();
+        let queries: Vec<String> = requests(&server)
+            .await
+            .iter()
+            .filter(|r| r.url.path() == "/search/commits")
+            .map(search_query)
+            .collect();
+        assert_ne!(queries, Vec::<String>::new());
+        for q in &queries {
+            assert!(q.contains("author:bob"), "{q}");
+            assert_eq!(q.contains(" -user:bob"), own_left_out, "{args:?}: {q}");
+            assert!(!q.contains(" user:bob"), "{args:?}: {q}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -816,6 +853,18 @@ async fn no_cache_reports_match_cached_reports_and_leave_no_database() {
         "2024-03-08T10:00:00Z",
         1,
     ));
+    let pushed = newer.repo_mut(ME, "dotfiles");
+    pushed.default_branch.insert(
+        0,
+        list_commit(
+            &d.rest,
+            &sha(7),
+            Some((ME, ME_ID, "User")),
+            "2024-03-08T10:00:00Z",
+            1,
+        ),
+    );
+    pushed.listed = listed_repo(&d.rest, "admin", "2024-03-08T10:00:00Z");
     reserve(&server, &newer).await;
     let now = cached
         .run(&[
