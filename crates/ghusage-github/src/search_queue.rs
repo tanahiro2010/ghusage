@@ -160,6 +160,18 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
+    async fn wait_for_waiters(queue: &SearchQueue, count: usize) {
+        while queue.state().waiting.len() < count {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn wait_for_in_flight(queue: &SearchQueue, count: usize) {
+        while queue.state().in_flight != count {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn waiting_requests_go_by_rank_then_by_search() {
         let queue = Arc::new(SearchQueue::new(1));
@@ -240,5 +252,35 @@ mod tests {
         third.await.unwrap();
         fourth.await.unwrap();
         assert_eq!(*order.lock().unwrap(), ["third", "fourth"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wide_queue_keeps_priority_when_each_slot_frees() {
+        let queue = Arc::new(SearchQueue::new(2));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let first = queue.acquire(queue.turn(SearchRank::Commits)).await;
+        let second = queue.acquire(queue.turn(SearchRank::Commits)).await;
+        let commits = queue.turn(SearchRank::Commits);
+        let issues = queue.turn(SearchRank::Issues);
+        let involves = queue.turn(SearchRank::PullRequests);
+        let reviewed = queue.turn(SearchRank::PullRequests);
+        let tasks = [
+            request(&queue, commits, "commits", &order),
+            request(&queue, issues, "issues", &order),
+            request(&queue, involves, "involves", &order),
+            request(&queue, reviewed, "reviewed", &order),
+        ];
+        wait_for_waiters(&queue, tasks.len()).await;
+
+        drop(first);
+        wait_for_in_flight(&queue, 2).await;
+        drop(second);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["involves", "reviewed", "issues", "commits"]
+        );
     }
 }

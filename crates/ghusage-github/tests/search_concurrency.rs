@@ -305,31 +305,31 @@ async fn pull_request_searches_go_before_waiting_issue_and_commit_searches() {
 
     let search = |q: &'static str, kind| {
         let c = client.clone();
-        tokio::spawn(async move {
+        async move {
             c.search_issues(q, kind, jan1.start, false)
                 .await
                 .map(|_| ())
-        })
+        }
     };
-    let mut tasks = vec![
+    let commits = {
+        let c = client.clone();
+        async move { c.search_commits(LOGIN, jan1, false).await.map(|_| ()) }
+    };
+    let (first, second, commits, issue_involves, pr_involves, pr_reviewed) = tokio::join!(
+        biased;
         search("first", IssueKind::Issue),
         search("second", IssueKind::Issue),
-    ];
-    // Each waits behind the first two searches, in this order.
-    tokio::time::sleep(DELAY / 10).await;
-    let c = client.clone();
-    tasks.push(tokio::spawn(async move {
-        c.search_commits(LOGIN, jan1, false).await.map(|_| ())
-    }));
-    tokio::time::sleep(DELAY / 10).await;
-    tasks.push(search("involves:alice", IssueKind::Issue));
-    tokio::time::sleep(DELAY / 10).await;
-    tasks.push(search("involves:alice", IssueKind::PullRequest));
-    tokio::time::sleep(DELAY / 10).await;
-    tasks.push(search("reviewed-by:alice", IssueKind::PullRequest));
-    for task in tasks {
-        task.await.unwrap().unwrap();
-    }
+        commits,
+        search("involves:alice", IssueKind::Issue),
+        search("involves:alice", IssueKind::PullRequest),
+        search("reviewed-by:alice", IssueKind::PullRequest),
+    );
+    first.unwrap();
+    second.unwrap();
+    commits.unwrap();
+    issue_involves.unwrap();
+    pr_involves.unwrap();
+    pr_reviewed.unwrap();
 
     let order: Vec<String> = queries
         .lock()
@@ -344,10 +344,22 @@ async fn pull_request_searches_go_before_waiting_issue_and_commit_searches() {
             "{order:?}"
         );
     });
-    assert_eq!(order[2], "involves:alice is:pr");
-    assert_eq!(order[3], "reviewed-by:alice is:pr");
-    assert_eq!(order[4], "involves:alice is:issue");
-    assert!(order[5].starts_with("author:alice"), "{order:?}");
+    assert!(
+        order[2..4].contains(&"involves:alice is:pr".to_string()),
+        "{order:?}"
+    );
+    assert!(
+        order[2..4].contains(&"reviewed-by:alice is:pr".to_string()),
+        "{order:?}"
+    );
+    assert!(
+        order[4..].contains(&"involves:alice is:issue".to_string()),
+        "{order:?}"
+    );
+    assert!(
+        order[4..].iter().any(|q| q.starts_with("author:alice")),
+        "{order:?}"
+    );
 }
 
 /// Answers searches like [`Recorded`], except that the first page of the
