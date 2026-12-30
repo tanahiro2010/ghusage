@@ -53,6 +53,15 @@ it has indexed. `ghusage` therefore also lists commits directly:
    excluded with `--public-only`) it lists your commits on the default
    branch in the range (`GET /repos/{owner}/{repo}/commits?author=...`).
 
+Commit search leaves out the repositories you own (`-user:`), because step 1
+already lists them: a commit dated in the range was pushed after the range
+started, so its repository is in the list. Like commit search, the listings
+cover default branches only and skip forks. Your own repositories are
+searched as well (`user:`) when the repository list fails, or when listing
+one of them fails or is incomplete. With `--user`, the other user's own
+repositories stay in commit search unless `--public-only` is given, since
+their repository list has only public repositories.
+
 Commit search also finds your commits in repositories you are not known to
 be related to. Some of them are legitimate: with `--user`, for example, a
 repository where the other user pushes directly as a collaborator is not in

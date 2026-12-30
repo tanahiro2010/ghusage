@@ -391,13 +391,22 @@ async fn sync_listed_commits(
     // listing of the default branches of the repositories in it, which
     // depend on no search. A search that waits for a rate limit (this one or
     // that of pull requests or issues) does not hold them up.
+    //
+    // The subject's own repositories are left out of the search when the
+    // repository list has them all: a commit dated in a range was pushed
+    // after the range started, so its repository is listed for the range.
+    // For another user the list only has public repositories.
+    let own_listed = opts.subject_is_viewer || opts.public_only;
+    let scope = if own_listed {
+        CommitSearchScope::OthersRepositories
+    } else {
+        CommitSearchScope::All
+    };
     let known = &*known_repos;
     let searches = async {
-        futures::future::try_join_all(
-            ranges
-                .iter()
-                .map(|range| client.search_commits(&subject.login, *range, opts.public_only)),
-        )
+        futures::future::try_join_all(ranges.iter().map(|range| {
+            client.search_commits_in(&subject.login, *range, opts.public_only, scope)
+        }))
         .await
         .map_err(AppError::from)
     };
@@ -496,6 +505,7 @@ async fn sync_listed_commits(
             &related,
             known_repos,
             early,
+            own_listed,
         )
         .await?;
     }
@@ -505,7 +515,7 @@ async fn sync_listed_commits(
 async fn sync_commit_range(
     sh: &Shared<'_, '_>,
     range: Period,
-    fetched: Fetched<Vec<CommitRecord>>,
+    mut fetched: Fetched<Vec<CommitRecord>>,
     mut listed: Listings,
     pushed: &[PushedRepository],
     pr_repo_ids: &HashSet<String>,
@@ -516,8 +526,18 @@ async fn sync_commit_range(
     related: &Related<'_>,
     known_repos: &mut HashMap<String, Repository>,
     early: &EarlyListings,
+    own_listed: bool,
 ) -> Result<()> {
     let (subject, opts) = (sh.subject, sh.opts);
+    // The search left the subject's own repositories to the repository
+    // list. When the list failed they are searched, and those search finds
+    // are listed as before.
+    let mut own_searched = !own_listed;
+    if !own_searched && listing_failure.is_some() {
+        let own = search_own_commits(sh, range).await?;
+        fetched = combine_fetched(fetched, own);
+        own_searched = true;
+    }
             // Search results in repositories not known to be related are used as
         // they are: listing their default branches could fail or take long
         // for a huge copy, and could not tell copies apart either.
@@ -581,6 +601,16 @@ async fn sync_commit_range(
         }
         statuses.extend(listed.statuses);
         reasons.extend(listed.reasons);
+        // A failed or partial listing of one of the subject's own
+        // repositories may have missed commits that search finds.
+        if !own_searched && listed.own_incomplete {
+            let own = search_own_commits(sh, range).await?;
+            statuses.push(own.status);
+            reasons.extend(own.reason);
+            for c in own.items {
+                found.entry(c.event.event_id.clone()).or_insert(c);
+            }
+        }
 
         persist_commit_range(
             sh,
@@ -599,6 +629,43 @@ async fn sync_commit_range(
         )
     .await?;
     Ok(())
+}
+
+/// Commits of the subject found by search in the subject's own repositories.
+async fn search_own_commits(
+    sh: &Shared<'_, '_>,
+    range: Period,
+) -> Result<Fetched<Vec<CommitRecord>>> {
+    let (subject, opts) = (sh.subject, sh.opts);
+    (sh.progress)(SyncProgress::Detail(
+        "searching commits in own repositories".into(),
+    ));
+    Ok(sh
+        .client
+        .search_commits_in(
+            &subject.login,
+            range,
+            opts.public_only,
+            CommitSearchScope::OwnRepositories,
+        )
+        .await?)
+}
+
+/// The results of two searches of the same range.
+fn combine_fetched(
+    a: Fetched<Vec<CommitRecord>>,
+    b: Fetched<Vec<CommitRecord>>,
+) -> Fetched<Vec<CommitRecord>> {
+    let mut items = a.items;
+    items.extend(b.items);
+    Fetched {
+        items,
+        status: CoverageStatus::combine([a.status, b.status]),
+        reason: match (a.reason, b.reason) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
+        },
+    }
 }
 
 /// Repository ids of the cached pull requests that may have activity in
@@ -645,6 +712,9 @@ struct Listings {
     failed: Vec<String>,
     /// Repositories with commits listed by an interrupted sync.
     resumed: Vec<Repository>,
+    /// Whether a listing of one of the subject's own repositories failed or
+    /// was partial.
+    own_incomplete: bool,
 }
 
 /// Lists the subject's commits on the default branches of `repos` in
@@ -714,6 +784,10 @@ async fn list_default_branches(
     .buffer_unordered(opts.concurrency.clamp(1, 16));
     while let Some((repo, before, res)) = stream.next().await {
         listed.done += 1;
+        let own = repo.owner.eq_ignore_ascii_case(&subject.login);
+        if own && !res.as_ref().is_ok_and(|found| found.status.is_complete()) {
+            listed.own_incomplete = true;
+        }
         progress(SyncProgress::Fetching {
             kind: DataKind::Commits,
             done: listed.done,
