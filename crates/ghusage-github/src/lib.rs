@@ -762,7 +762,21 @@ impl GitHubClient {
         since: Timestamp,
         public_only: bool,
     ) -> Result<Fetched<Vec<IssueRef>>, ApiError> {
-        search::issues(&self.transport, qualifiers, kind, since, public_only).await
+        search::issues(&self.transport, qualifiers, kind, since, public_only, |_| {}).await
+    }
+
+    /// Like [`Self::search_issues`], and passes the results of each page
+    /// not returned before to `on_page` as soon as the page and the pages
+    /// before it have arrived, so they can be used before the search ends.
+    pub async fn search_issues_by_page(
+        &self,
+        qualifiers: &str,
+        kind: IssueKind,
+        since: Timestamp,
+        public_only: bool,
+        on_page: impl FnMut(&[IssueRef]),
+    ) -> Result<Fetched<Vec<IssueRef>>, ApiError> {
+        search::issues(&self.transport, qualifiers, kind, since, public_only, on_page).await
     }
 
     /// Who merged each of the pull requests with GraphQL node ids `ids`, as

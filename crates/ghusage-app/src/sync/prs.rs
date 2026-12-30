@@ -43,8 +43,9 @@ type PrQueue = futures::channel::mpsc::UnboundedSender<Vec<PrKey>>;
 /// active in a range but updated again later, even during this sync, is
 /// only found that way. The range is still what is recorded as covered.
 /// Changed ones are queued as soon as the search that found them returns,
-/// so fetching them does not wait for the remaining searches (one of which
-/// may wait for a rate limit). Once every search is done, the repositories
+/// and those found by `involves:` as soon as their search page arrives, so
+/// fetching them does not wait for the remaining searches or pages (one of
+/// which may wait for a rate limit). Once every search is done, the repositories
 /// found are sent to `pr_repos`, and pull requests whose last found version
 /// is changed but was not queued yet, and stale open ones, are queued.
 async fn search_prs(
@@ -73,18 +74,31 @@ async fn search_prs(
             drop(queue.unbounded_send(keys));
         }
     };
+    let seen: RefCell<HashSet<String>> = RefCell::default();
+    // Queues the pull requests of `found` that are changed and not queued
+    // yet.
+    let queue_changed = |found: &[IssueRef]| {
+        let keys = found
+            .iter()
+            .filter(|r| !unchanged(r) && seen.borrow_mut().insert(r.node_id.clone()))
+            .map(key)
+            .collect();
+        send(keys);
+    };
     let mut refs: BTreeMap<String, IssueRef> = BTreeMap::new();
-    let mut seen: HashSet<String> = HashSet::new();
     let mut search_status = Vec::new();
     for range in ranges {
         (sh.progress)(SyncProgress::Searching(DataKind::PullRequests));
         let mut statuses = Vec::new();
         let mut reasons = Vec::new();
-        let search = |q: String| async move {
+        let detail = |q: &str| {
             (sh.progress)(SyncProgress::Detail(format!(
                 "searching pull requests: {q} updated since {}",
                 range.start.strftime("%Y-%m-%d")
             )));
+        };
+        let search = |q: String| async move {
+            detail(&q);
             client
                 .search_issues(&q, IssueKind::PullRequest, range.start, opts.public_only)
                 .await
@@ -92,24 +106,31 @@ async fn search_prs(
         let mut take = |found: Fetched<Vec<IssueRef>>| {
             statuses.push(found.status);
             reasons.extend(found.reason);
-            let mut keys = Vec::new();
+            queue_changed(&found.items);
             for r in found.items {
-                if !unchanged(&r) && seen.insert(r.node_id.clone()) {
-                    keys.push(key(&r));
-                }
                 refs.insert(r.node_id.clone(), r);
             }
             // Kept up to date, so that it is right even if a later search
             // fails.
             sh.report.borrow_mut().pull_requests_found = refs.len() as u64;
-            send(keys);
         };
         // The searches start together, in the order the client sends them
         // when they wait for their turn. Merged pull requests in owned
         // repositories are searched too; which of them are new is only
         // known once the other searches are done.
         let involves = async {
-            take(search(format!("involves:{}", subject.login)).await?);
+            let q = format!("involves:{}", subject.login);
+            detail(&q);
+            let found = client
+                .search_issues_by_page(
+                    &q,
+                    IssueKind::PullRequest,
+                    range.start,
+                    opts.public_only,
+                    queue_changed,
+                )
+                .await?;
+            take(found);
             Ok::<_, AppError>(())
         };
         let reviewed = search(format!("reviewed-by:{}", subject.login));
@@ -120,15 +141,11 @@ async fn search_prs(
         let merged = merged_by_subject(sh, owned?, &refs, &unchanged).await?;
         statuses.push(merged.status);
         reasons.extend(merged.reason);
-        let mut keys = Vec::new();
+        queue_changed(&merged.items);
         for r in merged.items {
-            if !unchanged(&r) && seen.insert(r.node_id.clone()) {
-                keys.push(key(&r));
-            }
             refs.insert(r.node_id.clone(), r);
         }
         sh.report.borrow_mut().pull_requests_found = refs.len() as u64;
-        send(keys);
         let reason = (!reasons.is_empty()).then(|| reasons.join("; "));
         search_status.push((*range, CoverageStatus::combine(statuses), reason));
     }
@@ -141,6 +158,7 @@ async fn search_prs(
         }
     }
     drop(pr_repos.send(repos));
+    let mut seen = seen.into_inner();
     let mut keys = Vec::new();
     for r in refs.values() {
         if seen.contains(&r.node_id) {

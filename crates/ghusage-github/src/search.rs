@@ -3,6 +3,8 @@
 
 use std::collections::HashSet;
 
+use futures::StreamExt;
+
 use ghusage_core::coverage::CoverageStatus;
 use ghusage_core::model::{
     ActivityEvent, Actor, EventId, EventMeta, EventType, Repository, Source, Visibility,
@@ -95,12 +97,6 @@ fn iso(secs: i64) -> String {
         .unwrap_or_default()
 }
 
-/// The search results of a whole period, each read as it arrived.
-struct SearchOutcome<T> {
-    items: Vec<T>,
-    reasons: Vec<String>,
-}
-
 /// Extra attempts for a search page that GitHub reports as incomplete.
 const INCOMPLETE_RETRIES: u32 = 2;
 
@@ -166,7 +162,10 @@ fn continuation(keys: &[i64], range: Range) -> Continuation {
 /// searched moves to a part that is still to come.
 ///
 /// Each result is passed to `read` as its page arrives, so the JSON of the
-/// results is not kept until the whole period is searched.
+/// results is not kept until the whole period is searched, and the results
+/// of each page are passed to `on_page` in the order the pages are returned
+/// (results of a range split in halves are left out). Returns why the
+/// results may be incomplete.
 ///
 /// Every page is sent in one turn of `rank` (see [`SearchTurn`]).
 async fn search<T>(
@@ -178,11 +177,9 @@ async fn search<T>(
     range: Range,
     build_query: impl Fn(&str) -> String,
     read: impl Fn(Value) -> T,
-) -> Result<SearchOutcome<T>, ApiError> {
-    let mut out = SearchOutcome {
-        items: Vec::new(),
-        reasons: Vec::new(),
-    };
+    mut on_page: impl FnMut(Vec<T>),
+) -> Result<Vec<String>, ApiError> {
+    let mut reasons = Vec::new();
     let turn = t.search_turn(rank);
     let mut stack = vec![range];
     while let Some(range) = stack.pop() {
@@ -212,13 +209,12 @@ async fn search<T>(
             continue;
         }
         if total > SEARCH_CAP && !splittable {
-            out.reasons.push(format!(
+            reasons.push(format!(
                 "{total} results in the one-second range {}; only the first {SEARCH_CAP} are available",
                 range.qualifier()
             ));
         }
         let mut incomplete = false;
-        let mut items = Vec::new();
         let mut keys = Vec::new();
         let mut seen_urls = HashSet::from([first.to_string()]);
         let mut take = |mut value: Value| -> Result<(), ApiError> {
@@ -230,18 +226,21 @@ async fn search<T>(
                 .map(Value::take)
                 .and_then(into_array)
                 .ok_or_else(|| ApiError::InvalidResponse("search response without items".into()))?;
+            let mut items = Vec::with_capacity(page.len());
             for item in page {
                 if let Some(key) = sort_key.and_then(|sort_key| sort_key(&item)) {
                     keys.push(key);
                 }
                 items.push(read(item));
             }
+            on_page(items);
             Ok(())
         };
         take(value)?;
         // The total says how many pages there are. The rest are fetched at
         // once (the transport limits how many run at the same time) from
-        // the first page's `next` link with only its page number changed.
+        // the first page's `next` link with only its page number changed,
+        // and each is read as soon as the pages before it are.
         let pages = total.min(SEARCH_CAP).div_ceil(PER_PAGE);
         let mut last_headers = headers;
         let template = t.next_link(&last_headers)?;
@@ -249,9 +248,13 @@ async fn search<T>(
             && pages > 1
         {
             let urls: Vec<_> = (2..=pages).map(|n| with_page(&next, n)).collect();
-            let fetched =
-                futures::future::try_join_all(urls.iter().map(|u| get_page(t, u, turn))).await?;
-            for (url, (value, headers)) in urls.iter().zip(fetched) {
+            let mut fetched = futures::stream::iter(
+                urls.iter()
+                    .map(|u| async move { (u, get_page(t, u, turn).await) }),
+            )
+            .buffered(urls.len());
+            while let Some((url, page)) = fetched.next().await {
+                let (value, headers) = page?;
                 seen_urls.insert(url.to_string());
                 take(value)?;
                 last_headers = headers;
@@ -278,7 +281,7 @@ async fn search<T>(
             last_headers = headers;
         }
         if incomplete {
-            out.reasons.push(format!(
+            reasons.push(format!(
                 "GitHub reported incomplete search results for {}",
                 range.qualifier()
             ));
@@ -292,7 +295,7 @@ async fn search<T>(
                         open: false,
                         ..range
                     };
-                    out.reasons.push(format!(
+                    reasons.push(format!(
                         "more than {SEARCH_CAP} results may fall in the one-second range {}; only the first {SEARCH_CAP} are available",
                         second.qualifier()
                     ));
@@ -308,9 +311,8 @@ async fn search<T>(
                 }
             }
         }
-        out.items.extend(items);
     }
-    Ok(out)
+    Ok(reasons)
 }
 
 /// A commit as returned by commit search and by the commits list endpoint
@@ -370,7 +372,8 @@ pub(crate) async fn commits(
         CommitSearchScope::OthersRepositories => format!(" -user:{author_login}"),
         CommitSearchScope::OwnRepositories => format!(" user:{author_login}"),
     };
-    let outcome = search(
+    let mut items = Vec::new();
+    let mut reasons = search(
         t,
         SearchRank::Commits,
         "commits",
@@ -379,14 +382,14 @@ pub(crate) async fn commits(
         Range::of(period),
         |range| format!("author:{author_login} committer-date:{range}{owner}{visibility}"),
         |v| serde_json::from_value::<SearchCommit>(v).ok(),
+        |page| items.extend(page),
     )
     .await?;
-    let mut reasons = outcome.reasons;
     let now = Timestamp::now();
     let mut seen = HashSet::new();
     let mut records = Vec::new();
     let mut bad = 0usize;
-    for item in outcome.items {
+    for item in items {
         let Some(item) = item else {
             bad += 1;
             continue;
@@ -495,12 +498,15 @@ struct SearchIssue {
     pull_request: Option<Value>,
 }
 
+/// Like [`crate::GitHubClient::search_issues`]; the new results of each
+/// page are also passed to `on_page` as the page arrives.
 pub(crate) async fn issues(
     t: &Transport,
     qualifiers: &str,
     kind: IssueKind,
     since: Timestamp,
     public_only: bool,
+    mut on_page: impl FnMut(&[IssueRef]),
 ) -> Result<Fetched<Vec<IssueRef>>, ApiError> {
     let kind_q = match kind {
         IssueKind::PullRequest => "is:pr",
@@ -512,7 +518,10 @@ pub(crate) async fn issues(
         IssueKind::PullRequest => SearchRank::PullRequests,
         IssueKind::Issue => SearchRank::Issues,
     };
-    let outcome = search(
+    let mut seen = HashSet::new();
+    let mut refs = Vec::new();
+    let mut bad = 0usize;
+    let mut reasons = search(
         t,
         rank,
         "issues",
@@ -525,51 +534,60 @@ pub(crate) async fn issues(
                 .to_string()
         },
         |v| serde_json::from_value::<SearchIssue>(v).ok(),
-    )
-    .await?;
-    let mut reasons = outcome.reasons;
-    let mut seen = HashSet::new();
-    let mut refs = Vec::new();
-    let mut bad = 0usize;
-    for item in outcome.items {
-        let Some(item) = item else {
-            bad += 1;
-            continue;
-        };
-        let is_pr = item.pull_request.as_ref().is_some_and(|p| !p.is_null());
-        let item_kind = if is_pr {
-            IssueKind::PullRequest
-        } else {
-            IssueKind::Issue
-        };
-        if item_kind != kind {
-            continue;
-        }
-        let parsed = (|| {
-            let (owner, name) = owner_name(item.repository_url.as_deref()?)?;
-            Some(IssueRef {
-                node_id: item.node_id.clone()?,
-                owner,
-                name,
-                number: item.number?,
-                kind: item_kind,
-                updated_at: item.updated_at.as_deref().and_then(parse_time)?,
-            })
-        })();
-        match parsed {
-            Some(r) => {
-                if seen.insert(r.node_id.clone()) {
-                    refs.push(r);
+        |page| {
+            let first_new = refs.len();
+            for item in page {
+                let Some(item) = item else {
+                    bad += 1;
+                    continue;
+                };
+                if item.kind() != kind {
+                    continue;
+                }
+                match item.into_ref() {
+                    Some(r) => {
+                        if seen.insert(r.node_id.clone()) {
+                            refs.push(r);
+                        }
+                    }
+                    None => bad += 1,
                 }
             }
-            None => bad += 1,
-        }
-    }
+            if refs.len() > first_new {
+                on_page(&refs[first_new..]);
+            }
+        },
+    )
+    .await?;
     if bad > 0 {
         reasons.push(format!("{bad} issue search result(s) could not be read"));
     }
     refs.sort_by(|a, b| (a.updated_at, &a.node_id).cmp(&(b.updated_at, &b.node_id)));
     Ok(finish(refs, reasons))
+}
+
+impl SearchIssue {
+    fn kind(&self) -> IssueKind {
+        if self.pull_request.as_ref().is_some_and(|p| !p.is_null()) {
+            IssueKind::PullRequest
+        } else {
+            IssueKind::Issue
+        }
+    }
+
+    /// `None` when a field is missing or cannot be read.
+    fn into_ref(self) -> Option<IssueRef> {
+        let kind = self.kind();
+        let (owner, name) = owner_name(self.repository_url.as_deref()?)?;
+        Some(IssueRef {
+            node_id: self.node_id?,
+            owner,
+            name,
+            number: self.number?,
+            kind,
+            updated_at: self.updated_at.as_deref().and_then(parse_time)?,
+        })
+    }
 }
 
 /// `owner` and `name` from `https://api.github.com/repos/{owner}/{name}`.
