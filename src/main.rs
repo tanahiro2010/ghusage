@@ -14,7 +14,7 @@ use ghusage_app::consent::NoNetworkReason;
 use ghusage_app::gate::{self, Access, AccountChange, Withheld};
 use ghusage_app::report::{self, QueryContext, ReportKind};
 use ghusage_app::session::{Session, SessionConfig};
-use ghusage_app::sync::SyncReport;
+use ghusage_app::sync::{LineCountFetch, SyncReport};
 use ghusage_app::{AppError, Result, commands, csv_out, exit};
 use ghusage_core::coverage::CoverageStatus;
 use ghusage_core::metrics::{
@@ -510,6 +510,7 @@ async fn synced_session(
     // A remembered viewer is checked at the same time as the sync starts;
     // when nothing is synced, it is checked before the cache is shown.
     let mut s = Session::open_deferred(cfg).await?;
+    s.set_line_counts(line_counts_while_syncing(g, false));
     let mut shown = period;
     loop {
         if s.is_offline() || !s.needs_sync(period)? {
@@ -544,16 +545,20 @@ async fn synced_session(
             break;
         }
         let progress = progress::Progress::start(s.api_activity());
-        let synced = s
+        let mut synced = s
             .sync(period, false, g.jobs as usize, &|p| {
                 progress.update(p);
             })
             .await;
-        let counted = match synced {
-            Ok(_) if auto_diff_stats(g, &s)? => {
-                Some(s.fetch_line_counts(period, &|p| progress.update(p)).await)
-            }
-            _ => None,
+        let counted = match &mut synced {
+            Ok(r) => match r.take_line_counts() {
+                Some(counted) => Some(counted),
+                None if auto_diff_stats(g, &s)? => {
+                    Some(s.fetch_line_counts(period, &|p| progress.update(p)).await)
+                }
+                None => None,
+            },
+            Err(_) => None,
         };
         drop(progress);
         match synced {
@@ -618,6 +623,19 @@ async fn synced_session(
         );
     }
     Ok((s, shown))
+}
+
+/// When a sync fetches line counts while it runs: with `--diff-stats`, and
+/// as [`auto_diff_stats`] says when that can be told before the sync. The
+/// other cases are left to [`auto_diff_stats`] after the sync.
+fn line_counts_while_syncing(g: &GlobalArgs, diff_stats: bool) -> LineCountFetch {
+    if diff_stats || (!g.no_diff_stats && ghusage_app::consent::in_ci()) {
+        LineCountFetch::Always
+    } else if g.no_diff_stats {
+        LineCountFetch::Never
+    } else {
+        LineCountFetch::FirstSync
+    }
 }
 
 /// Whether a sync also fetches line counts without `--diff-stats`: on the
@@ -984,6 +1002,7 @@ async fn run_sync(
     if let Some(error) = s.offline_error() {
         return Err(error);
     }
+    s.set_line_counts(line_counts_while_syncing(g, diff_stats));
     let progress = progress::Progress::start(s.api_activity());
     let synced = s
         .sync(period, full, g.jobs as usize, &|p| {
@@ -991,35 +1010,45 @@ async fn run_sync(
         })
         .await;
     let synced = match synced {
-        Ok(mut r) if diff_stats => {
-            let counts = s.fetch_line_counts(period, &|p| progress.update(p)).await;
-            counts.map(|c| {
-                r.diff_stats = Some(c);
-                update_api_stats(&mut r, &s);
-                r
-            })
-        }
-        // Fetched by default; a failure only warns, the sync itself worked.
-        Ok(mut r) => match auto_diff_stats(g, &s) {
-            Ok(true) => match s.fetch_line_counts(period, &|p| progress.update(p)).await {
-                Ok(c) => {
-                    r.diff_stats = Some(c);
-                    update_api_stats(&mut r, &s);
-                    Ok(r)
-                }
-                Err(e @ (AppError::AuthRejected(_) | AppError::Auth(_))) => Err(e),
-                Err(e) => {
-                    eprintln!("warning: line counts not fetched: {}", clean(&e));
-                    Ok(r)
-                }
-            },
-            Ok(false) => Ok(r),
-            Err(e) => Err(e),
-        },
+        Ok(r) => Box::pin(add_line_counts(g, &mut s, r, period, diff_stats, &progress)).await,
         Err(e) => Err(e),
     };
     drop(progress);
     Ok((s, synced?))
+}
+
+/// Adds the line counts fetched during the sync to `r`, or fetches them
+/// now when only the finished sync tells whether to.
+async fn add_line_counts(
+    g: &GlobalArgs,
+    s: &mut Session,
+    mut r: SyncReport,
+    period: Period,
+    diff_stats: bool,
+    progress: &progress::Progress,
+) -> Result<SyncReport> {
+    let counted = match r.take_line_counts() {
+        Some(counted) => counted,
+        None if diff_stats || auto_diff_stats(g, s)? => {
+            s.fetch_line_counts(period, &|p| progress.update(p)).await
+        }
+        None => return Ok(r),
+    };
+    match counted {
+        Ok(c) => {
+            r.diff_stats = Some(c);
+            update_api_stats(&mut r, s);
+            Ok(r)
+        }
+        Err(e) if diff_stats || matches!(e, AppError::AuthRejected(_) | AppError::Auth(_)) => {
+            Err(e)
+        }
+        // Fetched by default; a failure only warns, the sync itself worked.
+        Err(e) => {
+            eprintln!("warning: line counts not fetched: {}", clean(&e));
+            Ok(r)
+        }
+    }
 }
 
 async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {

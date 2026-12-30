@@ -2410,6 +2410,137 @@ async fn a_rejected_token_while_fetching_line_counts_by_default_fails() {
         .assert_clean();
 }
 
+/// Answers line count queries as [`line_count_answer`] and records when
+/// each arrives and its query.
+struct LineCountArrivals {
+    at: std::sync::Arc<std::sync::Mutex<Vec<(std::time::Instant, String)>>>,
+}
+
+impl wiremock::Respond for LineCountArrivals {
+    fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+        let body = String::from_utf8_lossy(&req.body).into_owned();
+        self.at
+            .lock()
+            .unwrap()
+            .push((std::time::Instant::now(), body));
+        line_count_answer(req, &[])
+    }
+}
+
+/// [`World::base`] without the pull requests of acme/widget: my commit
+/// there (sha 1) is in no pull request, while me/dotfiles still has #3.
+fn world_with_a_repository_without_pull_requests() -> World {
+    let mut world = World::base();
+    world.prs.retain(|p| p.name == "dotfiles");
+    world
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn line_counts_of_repositories_without_pull_requests_do_not_wait_for_them() {
+    let world = world_with_a_repository_without_pull_requests();
+    let server = serve(&world).await;
+    let line_counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query CommitLineCounts"))
+        .respond_with(LineCountArrivals {
+            at: std::sync::Arc::clone(&line_counts),
+        })
+        .mount(&server)
+        .await;
+    // Pull request #3 answers only after 3 s.
+    let delay = std::time::Duration::from_secs(3);
+    let pr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query PullRequestDetail"))
+        .respond_with(Arrivals {
+            at: std::sync::Arc::clone(&pr),
+            response: ResponseTemplate::new(200)
+                .set_body_json(world.pr_body(&world.prs[0]))
+                .set_delay(delay),
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    let r = sync_in(&env, None, &[]).await;
+    r.expect_code(0).assert_clean();
+
+    let pr_asked = pr.lock().unwrap()[0];
+    let asked = line_counts.lock().unwrap().clone();
+    // The counts of acme/widget are asked for while #3 is still fetched.
+    assert!(
+        asked[0].0 + std::time::Duration::from_secs(1) < pr_asked + delay,
+        "line counts asked {:?} after the pull request",
+        asked[0].0 - pr_asked
+    );
+    assert!(asked[0].1.contains(&sha(1)), "{}", asked[0].1);
+    // No commit is asked for twice, and none is missed.
+    for n in [1, 3] {
+        let times = asked.iter().filter(|(_, q)| q.contains(&sha(n))).count();
+        assert_eq!(times, 1, "sha {n}");
+    }
+
+    // The same result as fetching them after the sync.
+    let s = r.json();
+    let reqs = requests(&server).await;
+    assert_eq!(s["api"]["requests"], reqs.len() as u64, "{s}");
+    let o = env.offline_json(&["overview"]).await.json();
+    let d = &o["metrics"]["diff_stats"];
+    assert_eq!(d["coverage"], "complete", "{d}");
+    let commits = d["commits"].as_u64().unwrap() - d["excluded"].as_u64().unwrap();
+    assert_eq!(
+        s["diff_stats"],
+        json!({ "commits": commits, "already_known": 0, "fetched": commits, "unavailable": 0 })
+    );
+    let after = Env::new(&server);
+    after
+        .sync(&["--no-diff-stats"])
+        .await
+        .expect_code(0)
+        .assert_clean();
+    let s = after.sync(&["--diff-stats"]).await.json();
+    assert_eq!(
+        s["diff_stats"],
+        json!({ "commits": commits, "already_known": 0, "fetched": commits, "unavailable": 0 })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn line_counts_failing_during_the_pull_request_phase_fail_as_before() {
+    let bad_credentials = ResponseTemplate::new(401).set_body_json(json!({
+        "message": "Bad credentials", "documentation_url": "https://docs.github.com/rest"
+    }));
+    for (answer, args, code) in [
+        (bad_credentials, &[][..], 3),
+        (ResponseTemplate::new(502), &[][..], 0),
+        (ResponseTemplate::new(502), &["--diff-stats"][..], 4),
+    ] {
+        let world = world_with_a_repository_without_pull_requests();
+        let server = serve(&world).await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("query CommitLineCounts"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let env = Env::new(&server);
+        let r = sync_in(&env, None, args).await;
+        r.expect_code(code).assert_clean();
+        if code == 0 {
+            assert!(r.stderr.contains("line counts not fetched"), "{}", r.stderr);
+            assert!(r.json()["diff_stats"].is_null(), "{}", r.stdout);
+        }
+        // Only the line counts failed: the sync itself is kept.
+        let o = env.offline_json(&["overview"]).await.json();
+        assert_eq!(o["metrics"]["diff_stats"]["coverage"], "unavailable");
+        for kind in ["commits", "pull_requests", "issues"] {
+            assert_eq!(coverage_status(&o, kind), "complete", "{kind}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_first_sync_leaves_the_next_one_first_and_a_partial_one_does_not() {
     let server = serve(&World::base()).await;
