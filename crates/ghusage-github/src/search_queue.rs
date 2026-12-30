@@ -1,5 +1,5 @@
-//! Lets one search at a time be in flight, and decides which of the
-//! waiting searches goes next.
+//! Lets one or two searches at a time be in flight, and decides which of
+//! the waiting searches goes next.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,14 +26,14 @@ pub(crate) struct SearchTurn {
     search: u64,
 }
 
-#[derive(Default)]
 struct State {
-    busy: bool,
+    in_flight: usize,
+    /// How many searches may be in flight at once.
+    width: usize,
     /// The requests waiting, each with a ticket in the order they came.
     waiting: BTreeSet<(SearchTurn, u64)>,
 }
 
-#[derive(Default)]
 pub(crate) struct SearchQueue {
     searches: AtomicU64,
     tickets: AtomicU64,
@@ -42,6 +42,30 @@ pub(crate) struct SearchQueue {
 }
 
 impl SearchQueue {
+    /// A queue that lets `width` searches be in flight until it is
+    /// [narrowed](Self::narrow).
+    pub(crate) fn new(width: usize) -> Self {
+        Self {
+            searches: AtomicU64::new(0),
+            tickets: AtomicU64::new(0),
+            state: Mutex::new(State {
+                in_flight: 0,
+                width: width.max(1),
+                waiting: BTreeSet::new(),
+            }),
+            changed: Notify::new(),
+        }
+    }
+
+    /// Lets only one search be in flight from now on. The searches already
+    /// in flight finish first.
+    pub(crate) fn narrow(&self) {
+        let was = std::mem::replace(&mut self.state().width, 1);
+        if was > 1 {
+            tracing::debug!("sending searches one at a time from now on");
+        }
+    }
+
     /// The turn of a search that starts now.
     pub(crate) fn turn(&self, rank: SearchRank) -> SearchTurn {
         SearchTurn {
@@ -50,8 +74,8 @@ impl SearchQueue {
         }
     }
 
-    /// Waits until no other search is in flight and no request waiting
-    /// goes before this one.
+    /// Waits until fewer searches than the width are in flight and no
+    /// request waiting goes before this one.
     pub(crate) async fn acquire(&self, turn: SearchTurn) -> SearchPermit<'_> {
         let key = (turn, self.tickets.fetch_add(1, Ordering::Relaxed));
         self.state().waiting.insert(key);
@@ -70,10 +94,10 @@ impl SearchQueue {
     /// Takes the turn for the request waiting with `key` if it is its turn.
     fn take(&self, key: (SearchTurn, u64)) -> bool {
         let mut state = self.state();
-        let first = !state.busy && state.waiting.first() == Some(&key);
+        let first = state.in_flight < state.width && state.waiting.first() == Some(&key);
         if first {
             state.waiting.remove(&key);
-            state.busy = true;
+            state.in_flight += 1;
         }
         first
     }
@@ -97,14 +121,14 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// The turn of the search in flight, given to the next one when dropped.
+/// The turn of a search in flight, given to the next one when dropped.
 pub(crate) struct SearchPermit<'a> {
     queue: &'a SearchQueue,
 }
 
 impl Drop for SearchPermit<'_> {
     fn drop(&mut self) {
-        self.queue.state().busy = false;
+        self.queue.state().in_flight -= 1;
         self.queue.changed.notify_waiters();
     }
 }
@@ -138,7 +162,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn waiting_requests_go_by_rank_then_by_search() {
-        let queue = Arc::new(SearchQueue::default());
+        let queue = Arc::new(SearchQueue::new(1));
         let order = Arc::new(Mutex::new(Vec::new()));
         let held = queue.acquire(queue.turn(SearchRank::Commits)).await;
         let commits = queue.turn(SearchRank::Commits);
@@ -174,7 +198,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_request_that_stops_waiting_lets_the_next_one_go() {
-        let queue = Arc::new(SearchQueue::default());
+        let queue = Arc::new(SearchQueue::new(1));
         let order = Arc::new(Mutex::new(Vec::new()));
         let held = queue.acquire(queue.turn(SearchRank::Commits)).await;
         let first = request(
@@ -190,6 +214,31 @@ mod tests {
         drop(held);
         second.await.unwrap();
         assert_eq!(*order.lock().unwrap(), ["second"]);
-        assert!(!queue.state().busy);
+        assert_eq!(queue.state().in_flight, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_requests_go_at_once_until_the_queue_is_narrowed() {
+        let queue = Arc::new(SearchQueue::new(2));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let first = queue.acquire(queue.turn(SearchRank::Commits)).await;
+        let second = queue.acquire(queue.turn(SearchRank::Commits)).await;
+        let third = request(&queue, queue.turn(SearchRank::Issues), "third", &order);
+        let fourth = request(&queue, queue.turn(SearchRank::Issues), "fourth", &order);
+        settle().await;
+        assert!(order.lock().unwrap().is_empty());
+
+        queue.narrow();
+        drop(first);
+        settle().await;
+        // One search is still in flight: the width is now one.
+        assert!(order.lock().unwrap().is_empty());
+        drop(second);
+        settle().await;
+        assert_eq!(*order.lock().unwrap(), ["third"]);
+        assert_eq!(queue.state().in_flight, 1);
+        third.await.unwrap();
+        fourth.await.unwrap();
+        assert_eq!(*order.lock().unwrap(), ["third", "fourth"]);
     }
 }

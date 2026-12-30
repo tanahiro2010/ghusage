@@ -28,6 +28,9 @@ use crate::{ApiError, ApiStats, ClientConfig, Credentials, RateLimitSnapshot, Se
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// A request gives up after this many rate limits in a row.
 const MAX_LIMITS_IN_A_ROW: u32 = 3;
+/// Searches in flight at once until a search needs a second page or hits a
+/// rate limit; one after that. Never more than the request concurrency.
+const SEARCHES_AT_ONCE: usize = 2;
 /// Upper bound on followed REST pages, as a guard against link loops.
 const MAX_PAGES: usize = 10_000;
 
@@ -659,9 +662,11 @@ pub(crate) struct Transport {
     token: Option<Secret>,
     pub config: ClientConfig,
     semaphore: Semaphore,
-    /// Lets one search at a time be in flight: GitHub answers searches
-    /// sent together with secondary rate limits. A search takes no request
-    /// slot, so other requests never hold it up.
+    /// Lets two searches at a time be in flight while no search has needed
+    /// a second page and none has hit a rate limit, then one: GitHub
+    /// answers several heavy searches sent together with secondary rate
+    /// limits. A search takes no request slot, so other requests never
+    /// hold it up.
     search: SearchQueue,
     pub activity: Arc<Activity>,
     usage: Arc<ApiUsage>,
@@ -702,8 +707,10 @@ impl Transport {
             http,
             token: credentials.map(|c| c.token),
             semaphore: Semaphore::new(config.concurrency),
-            search: SearchQueue::default(),
-            activity: Arc::new(Activity::new(config.concurrency + 1)),
+            search: SearchQueue::new(SEARCHES_AT_ONCE.min(config.concurrency)),
+            activity: Arc::new(Activity::new(
+                config.concurrency + SEARCHES_AT_ONCE.min(config.concurrency),
+            )),
             usage: config.usage.clone().unwrap_or_default(),
             config,
             api_base,
@@ -804,6 +811,7 @@ impl Transport {
     }
 
     /// `GET` of a search page, sent in `turn` among the waiting searches.
+    /// Once a search has more than one page, searches go one at a time.
     pub(crate) async fn get_search(
         &self,
         url: &Url,
@@ -812,6 +820,10 @@ impl Transport {
         let resp = self
             .send(Method::GET, url, None, None, None, Some(turn))
             .await?;
+        let link = resp.headers.get("link").and_then(|v| v.to_str().ok());
+        if link.is_some_and(|link| parse_link(link, "next").is_some()) {
+            self.search.narrow();
+        }
         let value = parse_json(&resp.body, url)?;
         Ok((value, resp.headers))
     }
@@ -1096,6 +1108,10 @@ impl Transport {
                     rate_limit: Some(wait),
                 } => {
                     limited_in_a_row += 1;
+                    // Searches sent together may have caused it.
+                    if search.is_some() && wait.kind != "primary" {
+                        self.search.narrow();
+                    }
                     // The wave counts only at the gate it was taken from.
                     let wave = (wait.resource == resource).then_some(wave);
                     resource = wait.resource;

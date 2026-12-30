@@ -338,7 +338,7 @@ The period then ends at that sync. `--max-age` (default `5m`, or the
 ### Progress
 
 While a sync runs and stderr is a terminal, `ghusage` shows a spinner with
-how many requests run in parallel (out of `--jobs` plus one search), how many have
+how many requests run in parallel (out of `--jobs` plus up to two searches), how many have
 finished, and the state of pull requests, commits and issues. Below it are
 the requests in flight with how long each has been running (up to four, the
 rest counted), and the latest step (the repository or pull request just
@@ -586,9 +586,15 @@ deleting a repository that was already in the account's cache.
 ## Network behavior
 
 - Up to `--jobs` REST and GraphQL requests run in parallel (default 8,
-  maximum 16), plus one search request. Search requests are sent one at a
-  time, because several searches at once soon hit GitHub's secondary rate
-  limits; searches and the other requests do not hold each other up. Of
+  maximum 16), plus up to two search requests. Two searches may be in
+  flight at once only while no search has needed a second page and no
+  search has hit a rate limit (a secondary rate limit, `Retry-After` or a
+  429) since `ghusage` started; after either, and with `--jobs 1`, search
+  requests are sent one at a time for the rest of the command (or of the
+  TUI session). Searches with one page each, as in most incremental syncs,
+  run fine two at a time, but heavy multi-page searches sent together soon
+  hit GitHub's secondary rate limits. Searches and the other requests do
+  not hold each other up. Of
   the searches waiting, pull request searches go first, then issue
   searches, then commit searches, and the next page of a search goes
   before a new search.

@@ -214,7 +214,9 @@ the API does not keep cannot be recovered later:
 
 - GitHub's REST, search and GraphQL rate limits apply. Search is limited to
   30 requests per minute for authenticated users, so large first syncs
-  over long periods take time. Search requests are sent one at a time.
+  over long periods take time. Search requests are sent at most two at a
+  time, and one at a time once a search has needed a second page or hit a
+  rate limit.
 - The request estimate shown before a
   [large sync](../guide/syncing.md#large-syncs) is rough. The real number
   depends on how active you were and how many repositories you have, and
