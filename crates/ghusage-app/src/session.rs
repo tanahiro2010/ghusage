@@ -1,6 +1,7 @@
 //! A working session: cache, subject and (optionally) the GitHub client.
 //! The CLI and the TUI both go through this type.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,6 +65,9 @@ pub struct Session {
     unconfirmed: bool,
     /// When [`Session::sync`] also fetches commit line counts.
     line_counts: sync::LineCountFetch,
+    /// Dataset cache keyed by the requested range. It is cleared before any
+    /// operation that may write to the store.
+    dataset_cache: RefCell<Option<(Option<Period>, Dataset)>>,
 }
 
 /// Account identity associated with a session.
@@ -307,6 +311,7 @@ impl Session {
                 offline_reason: None,
                 unconfirmed: false,
                 line_counts: sync::LineCountFetch::Never,
+                dataset_cache: RefCell::new(None),
             });
         }
         let creds = session_credentials(&cfg)?;
@@ -342,6 +347,7 @@ impl Session {
                     offline_reason: Some(e.to_string()),
                     unconfirmed: false,
                     line_counts: sync::LineCountFetch::Never,
+                    dataset_cache: RefCell::new(None),
                 });
             }
             Err(e) => return Err(e),
@@ -357,6 +363,7 @@ impl Session {
             offline_reason: None,
             unconfirmed: false,
             line_counts: sync::LineCountFetch::Never,
+            dataset_cache: RefCell::new(None),
         })
     }
 
@@ -404,6 +411,7 @@ impl Session {
             offline_reason: None,
             unconfirmed: true,
             line_counts: sync::LineCountFetch::Never,
+            dataset_cache: RefCell::new(None),
         })
     }
 
@@ -435,6 +443,7 @@ impl Session {
                 self.confirm_consent(&v)?;
                 let switched = !sync::is_viewer(&self.subject, &v);
                 if switched {
+                    self.invalidate_dataset_cache();
                     self.store.set_meta(sync::META_VIEWER_LOGIN, &v.login)?;
                     self.store.set_meta(sync::META_VIEWER_ID, &v.id)?;
                     self.subject = Subject {
@@ -564,6 +573,7 @@ impl Session {
             let fetched = client.fetch_pull_request(owner, name, number).await;
             match fetched {
                 Ok(bundle) => {
+                    self.invalidate_dataset_cache();
                     let pr_id = bundle.pull_request.id.clone();
                     let involved = sync::involves(&self.subject, &bundle);
                     let mut batch = sync::pr_batch(&self.subject, bundle);
@@ -649,6 +659,7 @@ impl Session {
             .map_err(AppError::from)?;
         detail.repository = repository;
         detail.visibility = visibility;
+        self.invalidate_dataset_cache();
         if let Err(error) = self.store.put_commit_detail(&detail) {
             tracing::warn!(error = %error, "could not store the commit in the cache");
         }
@@ -721,6 +732,7 @@ impl Session {
         let Some(client) = &self.client else {
             return Err(AppError::Other("cannot sync in offline mode".into()));
         };
+        self.invalidate_dataset_cache();
         let _lock = match &self.data_dir {
             Some(dir) => Some(SyncLock::acquire(dir)?),
             None => None,
@@ -811,6 +823,7 @@ impl Session {
         let Some(client) = &self.client else {
             return Err(AppError::Other("cannot sync in offline mode".into()));
         };
+        self.invalidate_dataset_cache();
         let _lock = match &self.data_dir {
             Some(dir) => Some(SyncLock::acquire(dir)?),
             None => None,
@@ -829,6 +842,11 @@ impl Session {
 
     /// Loads the dataset for a period (or everything).
     pub fn dataset(&self, period: Option<Period>) -> Result<Dataset> {
+        if let Some((cached_period, ds)) = self.dataset_cache.borrow().as_ref()
+            && *cached_period == period
+        {
+            return Ok(ds.clone());
+        }
         let mut ds = self
             .store
             .load_dataset(&self.subject, self.subject_is_viewer, period)?;
@@ -837,7 +855,14 @@ impl Session {
         if self.config.public_only {
             restrict_public(&mut ds);
         }
+        *self.dataset_cache.borrow_mut() = Some((period, ds.clone()));
         Ok(ds)
+    }
+
+    /// Drops the in-session dataset cache after an external or local store
+    /// write. The next report reloads the selected range from SQLite.
+    pub fn invalidate_dataset_cache(&self) {
+        *self.dataset_cache.borrow_mut() = None;
     }
 
     /// Lower-case `owner/name` of every public repository of the subject,

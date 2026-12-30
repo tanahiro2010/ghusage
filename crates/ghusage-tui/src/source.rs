@@ -50,6 +50,8 @@ pub struct SystemInfo {
 pub trait DataSource {
     /// Activity for a period.
     fn dataset(&self, period: Period) -> Result<Dataset, String>;
+    /// Invalidates data cached by the source after the store may have changed.
+    fn invalidate_dataset(&self) {}
     /// Everything known about one pull request.
     fn pr_dataset(&self, pr_id: &str) -> Result<Dataset, String>;
     /// Cache and sync status.
@@ -111,6 +113,10 @@ impl DataSource for SessionSource {
         self.session
             .dataset(Some(period))
             .map_err(|e| e.to_string())
+    }
+
+    fn invalidate_dataset(&self) {
+        self.session.invalidate_dataset_cache();
     }
 
     fn pr_dataset(&self, pr_id: &str) -> Result<Dataset, String> {

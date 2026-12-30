@@ -89,6 +89,7 @@ impl Worker {
             return (Ok(&self.dataset.as_ref().expect("checked above").2), false);
         }
         self.dataset = None;
+        self.source.invalidate_dataset();
         match self.source.dataset(period) {
             Ok(ds) => {
                 let (_, _, ds) = self.dataset.insert((period, generation, ds));

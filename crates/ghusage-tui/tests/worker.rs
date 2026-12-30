@@ -8,6 +8,7 @@
 )]
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,6 +49,34 @@ struct Gate {
     data: Arc<Mutex<Dataset>>,
     open: Sender<()>,
     started: Receiver<()>,
+}
+
+struct CountingSource {
+    data: Arc<Mutex<Dataset>>,
+    loads: Arc<AtomicUsize>,
+    invalidations: Arc<AtomicUsize>,
+}
+
+impl DataSource for CountingSource {
+    fn dataset(&self, _period: Period) -> Result<Dataset, String> {
+        self.loads.fetch_add(1, Ordering::Relaxed);
+        Ok(self.data.lock().unwrap().clone())
+    }
+
+    fn invalidate_dataset(&self) {
+        self.invalidations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn pr_dataset(&self, _pr_id: &str) -> Result<Dataset, String> {
+        Ok(self.data.lock().unwrap().clone())
+    }
+
+    fn system_info(&self) -> SystemInfo {
+        SystemInfo {
+            login: "alice".into(),
+            ..SystemInfo::default()
+        }
+    }
 }
 
 fn gated() -> (GatedSource, Gate) {
@@ -166,6 +195,55 @@ fn background_computation_shows_the_same_numbers_as_inline() {
     assert!(threaded.pr_report().is_some());
     threaded.handle_key(code(KeyCode::Enter));
     assert_eq!(threaded.screen, Screen::PrTimeline);
+}
+
+#[test]
+fn reports_reuse_a_dataset_until_reload_and_reload_invalidates_it() {
+    let data = Arc::new(Mutex::new(dataset()));
+    let loads = Arc::new(AtomicUsize::new(0));
+    let invalidations = Arc::new(AtomicUsize::new(0));
+    let source = CountingSource {
+        data: data.clone(),
+        loads: loads.clone(),
+        invalidations: invalidations.clone(),
+    };
+    let mut app = threaded_app(Box::new(source));
+    assert!(app.settle(SETTLE));
+    let initial_loads = loads.load(Ordering::Relaxed);
+    let initial_invalidations = invalidations.load(Ordering::Relaxed);
+    assert!(initial_loads >= 1);
+
+    // These views use the same period and must share the loaded dataset.
+    for ch in ['2', '3', '4', '5', '6', '7'] {
+        app.handle_key(key(ch));
+        assert!(app.settle(SETTLE));
+    }
+    assert_eq!(loads.load(Ordering::Relaxed), initial_loads);
+
+    *data.lock().unwrap() = empty_dataset();
+    app.handle_key(key('r'));
+    assert!(app.settle(SETTLE));
+    assert_eq!(loads.load(Ordering::Relaxed), initial_loads + 1);
+    assert_eq!(
+        invalidations.load(Ordering::Relaxed),
+        initial_invalidations + 1
+    );
+    assert_eq!(app.current_report().unwrap().metrics.commits, 0);
+}
+
+#[test]
+fn changing_the_range_does_not_reuse_the_dataset() {
+    let loads = Arc::new(AtomicUsize::new(0));
+    let source = CountingSource {
+        data: Arc::new(Mutex::new(dataset())),
+        loads: loads.clone(),
+        invalidations: Arc::new(AtomicUsize::new(0)),
+    };
+    let mut app = threaded_app(Box::new(source));
+    assert!(app.settle(SETTLE));
+    app.handle_key(key('t'));
+    assert!(app.settle(SETTLE));
+    assert_eq!(loads.load(Ordering::Relaxed), 2);
 }
 
 #[test]
