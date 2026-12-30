@@ -247,12 +247,14 @@ async fn search<T>(
         let mut fetched_up_to = if let Some(next) = template.filter(|u| page_of(u) == Some(2))
             && pages > 1
         {
-            let urls: Vec<_> = (2..=pages).map(|n| with_page(&next, n)).collect();
-            let mut fetched = futures::stream::iter(
-                urls.iter()
-                    .map(|u| async move { (u, get_page(t, u, turn).await) }),
-            )
-            .buffered(urls.len());
+            let mut fetched = futures::stream::iter((2..=pages).map(|n| {
+                let url = with_page(&next, n);
+                async move {
+                    let page = get_page(t, &url, turn).await;
+                    (url, page)
+                }
+            }))
+            .buffered(usize::try_from(pages).unwrap_or(usize::MAX));
             while let Some((url, page)) = fetched.next().await {
                 let (value, headers) = page?;
                 seen_urls.insert(url.to_string());

@@ -269,17 +269,7 @@ async fn fetch_prs(
     let mut stopped = None;
     let mut done = 0;
     let concurrency = opts.concurrency.clamp(1, 16);
-    let batches = queue.flat_map(|keys| {
-        // Several pull requests per query, but not so many that fewer
-        // queries run at once than are allowed.
-        let batch = keys.len().div_ceil(concurrency).clamp(1, PULL_REQUEST_BATCH);
-        let mut keys = keys.into_iter();
-        futures::stream::iter(std::iter::from_fn(move || {
-            let chunk: Vec<PrKey> = keys.by_ref().take(batch).collect();
-            (!chunk.is_empty()).then_some(chunk)
-        }))
-    });
-    let mut stream = batches.map(|keys| async move {
+    let mut stream = pr_batches(queue, concurrency).map(|keys| async move {
         let prs: Vec<(&str, &str, u64)> = keys
             .iter()
             .map(|(repo, num)| (repo.owner.as_str(), repo.name.as_str(), *num))
@@ -336,6 +326,42 @@ async fn fetch_prs(
     Ok((pr_failures, pr_partial, stopped))
 }
 
+/// The pull requests of `queue` in groups to fetch in one query each, each
+/// group made when a query may start. A group takes as many of the pull
+/// requests waiting as fills `concurrency` queries, at least one and at
+/// most [`PULL_REQUEST_BATCH`]: several pull requests per query, but not
+/// so many that fewer queries run at once than are allowed. The last ones
+/// thus go in smaller queries, so a full query does not finish last.
+fn pr_batches(
+    queue: futures::channel::mpsc::UnboundedReceiver<Vec<PrKey>>,
+    concurrency: usize,
+) -> impl futures::Stream<Item = Vec<PrKey>> + Unpin {
+    let waiting: std::collections::VecDeque<PrKey> = std::collections::VecDeque::new();
+    Box::pin(futures::stream::unfold((queue, waiting), move |(mut queue, mut waiting)| async move {
+        loop {
+            match queue.try_recv() {
+                Ok(keys) => waiting.extend(keys),
+                Err(futures::channel::mpsc::TryRecvError::Closed) => break,
+                Err(_) if waiting.is_empty() => match queue.next().await {
+                    Some(keys) => waiting.extend(keys),
+                    None => break,
+                },
+                // Nothing more queued for now.
+                Err(_) => break,
+            }
+        }
+        if waiting.is_empty() {
+            return None;
+        }
+        let size = waiting
+            .len()
+            .div_ceil(concurrency)
+            .clamp(1, PULL_REQUEST_BATCH);
+        let batch = waiting.drain(..size).collect();
+        Some((batch, (queue, waiting)))
+    }))
+}
+
 /// Records pull request coverage for the searched ranges once every pull
 /// request found was fetched.
 async fn record_pr_coverage(
@@ -382,4 +408,46 @@ async fn record_pr_coverage(
     report.failures.extend(pr_failures);
     report.failures.extend(pr_partial);
     Ok(())
+}
+
+#[cfg(test)]
+mod pr_batches_tests {
+    use super::*;
+
+    fn keys(range: std::ops::Range<u64>) -> Vec<PrKey> {
+        range
+            .map(|n| (RepositoryRef::new("octo", "widget"), n))
+            .collect()
+    }
+
+    fn sizes(batches: &[Vec<PrKey>]) -> Vec<usize> {
+        batches.iter().map(Vec::len).collect()
+    }
+
+    #[tokio::test]
+    async fn the_last_pull_requests_go_in_smaller_queries() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send(keys(0..30)).unwrap();
+        tx.unbounded_send(keys(30..45)).unwrap();
+        drop(tx);
+        let batches: Vec<Vec<PrKey>> = pr_batches(rx, 8).collect().await;
+        assert_eq!(
+            sizes(&batches),
+            [5, 5, 5, 4, 4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1]
+        );
+        let numbers: Vec<u64> = batches.into_iter().flatten().map(|(_, n)| n).collect();
+        assert_eq!(numbers, (0..45).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn pull_requests_queued_later_are_waited_for() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut batches = pr_batches(rx, 2);
+        tx.unbounded_send(keys(0..20)).unwrap();
+        assert_eq!(batches.next().await.map(|b| b.len()), Some(5));
+        tx.unbounded_send(keys(20..21)).unwrap();
+        drop(tx);
+        let rest: Vec<Vec<PrKey>> = batches.collect().await;
+        assert_eq!(sizes(&rest), [5, 5, 3, 2, 1]);
+    }
 }
