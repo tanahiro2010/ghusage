@@ -589,9 +589,9 @@ deleting a repository that was already in the account's cache.
   maximum 16), plus up to two search requests. Two searches may be in
   flight at once only while no search has needed a second page and no
   search has hit a rate limit (a secondary rate limit, `Retry-After` or a
-  429) since `ghusage` started; after either, and with `--jobs 1`, search
-  requests are sent one at a time for the rest of the command (or of the
-  TUI session). Searches with one page each, as in most incremental syncs,
+  429) since the sync started; after either, and with `--jobs 1`, search
+  requests are sent one at a time for the rest of that sync. Each sync,
+  including each refresh in the TUI, starts again at two. Searches with one page each, as in most incremental syncs,
   run fine two at a time, but heavy multi-page searches sent together soon
   hit GitHub's secondary rate limits. Searches and the other requests do
   not hold each other up. Of
