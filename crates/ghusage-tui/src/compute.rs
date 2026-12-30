@@ -67,7 +67,17 @@ pub(crate) struct Response {
 /// Computes reports from a data source, keeping the last dataset read.
 pub(crate) struct Worker {
     source: Box<dyn DataSource + Send>,
-    dataset: Option<(Period, u64, Dataset)>,
+    dataset: Option<(DatasetKey, u64, Dataset)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DatasetKey {
+    period: Period,
+    account: String,
+    subject_is_viewer: bool,
+    public_only: bool,
+    timezone: String,
+    filter: ghusage_core::metrics::Filter,
 }
 
 impl Worker {
@@ -78,21 +88,37 @@ impl Worker {
         }
     }
 
-    /// The dataset of `period`, read from the source unless already read
-    /// for this period and generation.
-    fn load(&mut self, period: Period, generation: u64) -> (Result<&Dataset, String>, bool) {
+    /// The dataset of the complete selection, read from the source unless
+    /// already read for this selection and generation.
+    fn load(
+        &mut self,
+        ctx: &QueryContext,
+        period: Period,
+        generation: u64,
+    ) -> (Result<&Dataset, String>, bool) {
+        let info = self.source.system_info();
+        let key = DatasetKey {
+            period,
+            account: info.login,
+            subject_is_viewer: info.subject_is_viewer,
+            public_only: info.public_only,
+            timezone: ctx.zone.name().to_string(),
+            filter: ctx.filter.clone(),
+        };
         let fresh = self
             .dataset
             .as_ref()
-            .is_some_and(|(p, g, _)| *p == period && *g == generation);
+            .is_some_and(|(cached, g, _)| *cached == key && *g == generation);
         if fresh {
             return (Ok(&self.dataset.as_ref().expect("checked above").2), false);
         }
         self.dataset = None;
         self.source.invalidate_dataset();
-        match self.source.dataset(period) {
+        let mut dataset_ctx = ctx.clone();
+        dataset_ctx.period = period;
+        match self.source.dataset(&dataset_ctx) {
             Ok(ds) => {
-                let (_, _, ds) = self.dataset.insert((period, generation, ds));
+                let (_, _, ds) = self.dataset.insert((key, generation, ds));
                 (Ok(ds), true)
             }
             Err(e) => (Err(e), true),
@@ -103,7 +129,7 @@ impl Worker {
         let mut loaded_dataset = false;
         let outcome = match &req.job {
             Job::Report(_) => {
-                let (ds, loaded) = self.load(req.view, req.generation);
+                let (ds, loaded) = self.load(&req.ctx, req.view, req.generation);
                 loaded_dataset = loaded;
                 Outcome::Report(ds.map(|ds| {
                     Box::new(match req.build {
@@ -114,7 +140,7 @@ impl Worker {
                 }))
             }
             Job::Issue(k) => {
-                let (ds, loaded) = self.load(req.view, req.generation);
+                let (ds, loaded) = self.load(&req.ctx, req.view, req.generation);
                 loaded_dataset = loaded;
                 Outcome::Issue(ds.map(|ds| report::issue_report(ds, &req.ctx, &k.id).map(Box::new)))
             }

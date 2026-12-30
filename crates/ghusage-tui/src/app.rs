@@ -565,6 +565,7 @@ pub(crate) struct CacheKey {
     pub(crate) start: Timestamp,
     pub(crate) end: Timestamp,
     pub(crate) filter: FilterPreset,
+    pub(crate) timezone: String,
 }
 
 /// Identifies an issue detail: the issue and the period it covers.
@@ -574,6 +575,7 @@ pub(crate) struct IssueKey {
     pub(crate) start: Timestamp,
     pub(crate) end: Timestamp,
     pub(crate) filter: FilterPreset,
+    pub(crate) timezone: String,
 }
 
 /// Deepest chain of detail screens kept for Esc.

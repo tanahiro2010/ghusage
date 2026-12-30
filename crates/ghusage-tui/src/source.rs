@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
+use ghusage_app::report::QueryContext;
 use ghusage_app::session::Session;
 use ghusage_core::metrics::Dataset;
-use ghusage_core::time::Period;
 use jiff::Timestamp;
 
 /// The most recent synchronization recorded in the cache.
@@ -28,6 +28,8 @@ pub struct SystemInfo {
     pub login: String,
     /// Whether the analyzed account is the authenticated viewer.
     pub subject_is_viewer: bool,
+    /// Whether reports hide private repositories.
+    pub public_only: bool,
     /// Cache directory, when file-backed.
     pub data_dir: Option<PathBuf>,
     /// Cache database size in bytes.
@@ -49,7 +51,7 @@ pub struct SystemInfo {
 /// Read access to cached activity.
 pub trait DataSource {
     /// Activity for a period.
-    fn dataset(&self, period: Period) -> Result<Dataset, String>;
+    fn dataset(&self, ctx: &QueryContext) -> Result<Dataset, String>;
     /// Invalidates data cached by the source after the store may have changed.
     fn invalidate_dataset(&self) {}
     /// Everything known about one pull request.
@@ -81,7 +83,7 @@ impl MemorySource {
 }
 
 impl DataSource for MemorySource {
-    fn dataset(&self, _period: Period) -> Result<Dataset, String> {
+    fn dataset(&self, _ctx: &QueryContext) -> Result<Dataset, String> {
         // Reports select the period themselves.
         Ok(self.dataset.clone())
     }
@@ -109,9 +111,9 @@ impl SessionSource {
 }
 
 impl DataSource for SessionSource {
-    fn dataset(&self, period: Period) -> Result<Dataset, String> {
+    fn dataset(&self, ctx: &QueryContext) -> Result<Dataset, String> {
         self.session
-            .dataset(Some(period))
+            .dataset_for(Some(ctx.period), &ctx.zone, &ctx.filter)
             .map_err(|e| e.to_string())
     }
 
@@ -129,6 +131,7 @@ impl DataSource for SessionSource {
         let mut info = SystemInfo {
             login: identity.login,
             subject_is_viewer: identity.is_viewer,
+            public_only: self.session.public_only(),
             data_dir: cache.data_dir,
             ..SystemInfo::default()
         };

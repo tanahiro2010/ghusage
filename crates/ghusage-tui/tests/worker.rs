@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
+use ghusage_app::report::QueryContext;
 use ghusage_core::metrics::Dataset;
-use ghusage_core::time::Period;
+use ghusage_core::time::Zone;
 use ghusage_tui::app::{Screen, TimeRange};
 use ghusage_tui::source::{DataSource, MemorySource, SystemInfo};
 use ratatui::crossterm::event::KeyCode;
@@ -28,7 +29,7 @@ struct GatedSource {
 }
 
 impl DataSource for GatedSource {
-    fn dataset(&self, _period: Period) -> Result<Dataset, String> {
+    fn dataset(&self, _ctx: &QueryContext) -> Result<Dataset, String> {
         let snapshot = self.data.lock().unwrap().clone();
         let _ = self.started.lock().unwrap().send(());
         let _ = self.gate.lock().unwrap().recv();
@@ -57,8 +58,29 @@ struct CountingSource {
     invalidations: Arc<AtomicUsize>,
 }
 
+struct SwitchingSource {
+    data: Arc<Mutex<Dataset>>,
+    system: Arc<Mutex<SystemInfo>>,
+    loads: Arc<AtomicUsize>,
+}
+
+impl DataSource for SwitchingSource {
+    fn dataset(&self, _ctx: &QueryContext) -> Result<Dataset, String> {
+        self.loads.fetch_add(1, Ordering::Relaxed);
+        Ok(self.data.lock().unwrap().clone())
+    }
+
+    fn pr_dataset(&self, _pr_id: &str) -> Result<Dataset, String> {
+        Ok(self.data.lock().unwrap().clone())
+    }
+
+    fn system_info(&self) -> SystemInfo {
+        self.system.lock().unwrap().clone()
+    }
+}
+
 impl DataSource for CountingSource {
-    fn dataset(&self, _period: Period) -> Result<Dataset, String> {
+    fn dataset(&self, _ctx: &QueryContext) -> Result<Dataset, String> {
         self.loads.fetch_add(1, Ordering::Relaxed);
         Ok(self.data.lock().unwrap().clone())
     }
@@ -244,6 +266,56 @@ fn changing_the_range_does_not_reuse_the_dataset() {
     app.handle_key(key('t'));
     assert!(app.settle(SETTLE));
     assert_eq!(loads.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn changing_account_does_not_reuse_a_dataset() {
+    let data = Arc::new(Mutex::new(dataset()));
+    let system = Arc::new(Mutex::new(SystemInfo {
+        login: "alice".into(),
+        subject_is_viewer: true,
+        ..SystemInfo::default()
+    }));
+    let loads = Arc::new(AtomicUsize::new(0));
+    let mut app = threaded_app(Box::new(SwitchingSource {
+        data: data.clone(),
+        system: system.clone(),
+        loads: loads.clone(),
+    }));
+    assert!(app.settle(SETTLE));
+    let initial = loads.load(Ordering::Relaxed);
+    let mut other = empty_dataset();
+    other.subject.login = "bob".into();
+    *data.lock().unwrap() = other;
+    system.lock().unwrap().login = "bob".into();
+    app.handle_key(key('r'));
+    assert!(app.settle(SETTLE));
+    assert_eq!(loads.load(Ordering::Relaxed), initial + 1);
+    assert_eq!(app.current_report().unwrap().metrics.commits, 0);
+}
+
+#[test]
+fn changing_filter_or_timezone_does_not_reuse_a_dataset() {
+    let data = Arc::new(Mutex::new(dataset()));
+    let loads = Arc::new(AtomicUsize::new(0));
+    let mut app = threaded_app(Box::new(CountingSource {
+        data: data.clone(),
+        loads: loads.clone(),
+        invalidations: Arc::new(AtomicUsize::new(0)),
+    }));
+    assert!(app.settle(SETTLE));
+    let initial = loads.load(Ordering::Relaxed);
+    *data.lock().unwrap() = empty_dataset();
+    app.handle_key(key('f'));
+    assert!(app.settle(SETTLE));
+    assert_eq!(app.current_report().unwrap().metrics.commits, 0);
+    assert_eq!(loads.load(Ordering::Relaxed), initial + 1);
+
+    *data.lock().unwrap() = dataset();
+    app.zone = Zone::utc();
+    app.handle_key(key('2'));
+    assert!(app.settle(SETTLE));
+    assert_eq!(loads.load(Ordering::Relaxed), initial + 2);
 }
 
 #[test]

@@ -10,9 +10,9 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::Either;
 use ghusage_core::coverage::{self, DataKind};
-use ghusage_core::metrics::Dataset;
+use ghusage_core::metrics::{Dataset, Filter};
 use ghusage_core::model::{Subject, Visibility};
-use ghusage_core::time::Period;
+use ghusage_core::time::{Period, Zone};
 use ghusage_github::{ApiStats, ClientConfig, Credentials, GitHubClient, TokenSource};
 use ghusage_storage::{Store, SyncLock};
 use jiff::Timestamp;
@@ -65,9 +65,20 @@ pub struct Session {
     unconfirmed: bool,
     /// When [`Session::sync`] also fetches commit line counts.
     line_counts: sync::LineCountFetch,
-    /// Dataset cache keyed by the requested range. It is cleared before any
-    /// operation that may write to the store.
-    dataset_cache: RefCell<Option<(Option<Period>, Dataset)>>,
+    /// Dataset cache keyed by every selection that can affect a report. It is
+    /// cleared before any operation that may write to the store.
+    dataset_cache: RefCell<Option<(DatasetCacheKey, Dataset)>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DatasetCacheKey {
+    account_id: Option<String>,
+    account_login: String,
+    subject_is_viewer: bool,
+    public_only: bool,
+    timezone: String,
+    filter: Filter,
+    period: Option<Period>,
 }
 
 /// Account identity associated with a session.
@@ -489,6 +500,11 @@ impl Session {
         }
     }
 
+    /// Whether this session restricts reports to public repositories.
+    pub const fn public_only(&self) -> bool {
+        self.config.public_only
+    }
+
     /// Returns the current offline state and any connection failure reason.
     pub fn offline_state(&self) -> OfflineState {
         OfflineState {
@@ -842,8 +858,27 @@ impl Session {
 
     /// Loads the dataset for a period (or everything).
     pub fn dataset(&self, period: Option<Period>) -> Result<Dataset> {
-        if let Some((cached_period, ds)) = self.dataset_cache.borrow().as_ref()
-            && *cached_period == period
+        self.dataset_for(period, &Zone::utc(), &Filter::default())
+    }
+
+    /// Loads a dataset for the complete report selection.
+    pub fn dataset_for(
+        &self,
+        period: Option<Period>,
+        zone: &Zone,
+        filter: &Filter,
+    ) -> Result<Dataset> {
+        let key = DatasetCacheKey {
+            account_id: self.subject.id.clone(),
+            account_login: self.subject.login.clone(),
+            subject_is_viewer: self.subject_is_viewer,
+            public_only: self.config.public_only,
+            timezone: zone.name().to_string(),
+            filter: filter.clone(),
+            period,
+        };
+        if let Some((cached_key, ds)) = self.dataset_cache.borrow().as_ref()
+            && *cached_key == key
         {
             return Ok(ds.clone());
         }
@@ -855,7 +890,7 @@ impl Session {
         if self.config.public_only {
             restrict_public(&mut ds);
         }
-        *self.dataset_cache.borrow_mut() = Some((period, ds.clone()));
+        *self.dataset_cache.borrow_mut() = Some((key, ds.clone()));
         Ok(ds)
     }
 
