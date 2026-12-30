@@ -8,24 +8,28 @@
 )]
 mod common;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
+use ghusage_app::commit::{self, CommitTarget};
 use ghusage_app::report::{self, QueryContext, ReportKind};
 use ghusage_app::session::{Session, SessionConfig};
-use ghusage_core::metrics::{CommitDateBasis, Dataset, Filter};
+use ghusage_core::metrics::{CommitDateBasis, Dataset, Filter, VisibilityFilter};
 use ghusage_core::model::Subject;
 use ghusage_core::time::Zone;
 use ghusage_github::{Credentials, Secret, TokenSource};
 use ghusage_storage::{Store, WriteBatch};
 use ghusage_tui::app::{Screen, TimeRange};
-use ghusage_tui::source::{DataSource, MemorySource, SystemInfo};
+use ghusage_tui::source::{DataSource, MemorySource, SessionSource, SystemInfo};
 use ratatui::crossterm::event::KeyCode;
-use wiremock::matchers::path;
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const FULL_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// A cache whose period reads wait until the test lets them through.
 struct GatedSource {
@@ -322,6 +326,413 @@ fn changing_filter_or_timezone_does_not_reuse_a_dataset() {
     app.handle_key(key('2'));
     assert!(app.settle(SETTLE));
     assert_eq!(loads.load(Ordering::Relaxed), initial + 2);
+}
+
+fn write_dataset(path: &Path, data: &Dataset) {
+    let mut store = Store::open(path).unwrap();
+    store
+        .apply(&WriteBatch {
+            account: data.subject.login.clone(),
+            repositories: data.repositories.values().cloned().collect(),
+            pull_requests: data.pull_requests.values().cloned().collect(),
+            issues: data.issues.values().cloned().collect(),
+            threads: data.threads.values().cloned().collect(),
+            events: data.events.clone(),
+            coverage: data.coverage.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+fn online_config(dir: &Path, server: &MockServer) -> SessionConfig {
+    let mut config = SessionConfig {
+        data_dir: Some(dir.to_path_buf()),
+        user: Some("alice".into()),
+        credentials: Some(Credentials {
+            token: Secret::new("test-token"),
+            source: TokenSource::GhTokenEnv,
+        }),
+        ..SessionConfig::default()
+    };
+    config.client.api_base = server.uri();
+    config.client.graphql_url = format!("{}/graphql", server.uri());
+    config.client.allow_requests = true;
+    config.client.max_attempts = 1;
+    config
+}
+
+fn offline_config(dir: &Path) -> SessionConfig {
+    SessionConfig {
+        data_dir: Some(dir.to_path_buf()),
+        user: Some("alice".into()),
+        offline: true,
+        ..SessionConfig::default()
+    }
+}
+
+fn context(filter: Filter) -> QueryContext {
+    QueryContext {
+        period: period_30d(),
+        zone: zone(),
+        filter,
+        commit_basis: CommitDateBasis::default(),
+        redact_private: false,
+        synced_at: None,
+    }
+}
+
+fn report_for(session: &Session, ctx: &QueryContext) -> report::Report {
+    let data = session
+        .dataset_for(Some(ctx.period), &ctx.zone, &ctx.filter)
+        .unwrap();
+    report::build(&data, ctx, ReportKind::Overview)
+}
+
+fn line_count_dataset() -> Dataset {
+    let mut data = dataset();
+    let commit = data
+        .events
+        .iter_mut()
+        .find(|e| e.event_id.as_str() == "c1")
+        .unwrap();
+    commit.event_id = ghusage_core::model::EventId::commit("R1", FULL_SHA);
+    commit.meta.set_sha(Some(FULL_SHA.into()));
+    data
+}
+
+fn connection(nodes: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({
+        "pageInfo": { "hasNextPage": false, "endCursor": null },
+        "nodes": nodes
+    })
+}
+
+fn pull_request_response() -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "repository": {
+                "id": "R1",
+                "name": "parser",
+                "url": "https://github.com/alice/parser",
+                "visibility": "PUBLIC",
+                "isFork": false,
+                "viewerPermission": "ADMIN",
+                "owner": { "__typename": "User", "login": "alice", "id": "U1" },
+                "pullRequest": {
+                    "id": "P_new",
+                    "number": 2,
+                    "title": "パーサーの修正",
+                    "url": "https://github.com/alice/parser/pull/1",
+                    "state": "MERGED",
+                    "isDraft": false,
+                    "createdAt": "2026-11-15T01:00:00Z",
+                    "updatedAt": "2026-11-15T01:00:00Z",
+                    "closedAt": null,
+                    "mergedAt": null,
+                    "headRefOid": null,
+                    "additions": 0,
+                    "deletions": 0,
+                    "changedFiles": 0,
+                    "mergeCommit": null,
+                    "author": { "__typename": "User", "login": "alice", "id": "U1" },
+                    "mergedBy": null,
+                    "headCommit": connection(vec![]),
+                    "commits": connection(vec![]),
+                    "reviews": connection(vec![serde_json::json!({
+                        "id": "PRR_new",
+                        "state": "APPROVED",
+                        "body": "approved",
+                        "submittedAt": "2026-11-15T01:00:00Z",
+                        "url": "https://github.com/alice/parser/pull/1#review",
+                        "author": { "__typename": "User", "login": "bob", "id": "U2" }
+                    })]),
+                    "reviewThreads": connection(vec![]),
+                    "comments": connection(vec![]),
+                    "timelineItems": connection(vec![])
+                }
+            }
+        }
+    })
+}
+
+fn search_commit(when: jiff::Timestamp) -> serde_json::Value {
+    let when = when.to_string();
+    serde_json::json!({
+        "sha": FULL_SHA,
+        "html_url": format!("https://github.com/org/project/commit/{FULL_SHA}"),
+        "commit": {
+            "message": "add project change",
+            "author": { "date": when },
+            "committer": { "date": when }
+        },
+        "author": { "login": "alice", "node_id": "U1", "type": "User" },
+        "committer": { "login": "alice", "node_id": "U1", "type": "User" },
+        "parents": [{ "sha": "parent" }],
+        "repository": {
+            "node_id": "R4",
+            "name": "project",
+            "full_name": "org/project",
+            "private": false,
+            "visibility": "public",
+            "fork": false,
+            "html_url": "https://github.com/org/project",
+            "owner": { "login": "org", "node_id": "O1", "type": "Organization" },
+            "permissions": { "push": true }
+        }
+    })
+}
+
+async fn mount_sync_server(server: &MockServer, period: ghusage_core::time::Period) {
+    Mock::given(method("GET"))
+        .and(path("/users/alice"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "alice",
+            "node_id": "U1",
+            "type": "User"
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/users/alice/repos"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "node_id": "R4",
+                "name": "project",
+                "private": false,
+                "visibility": "public",
+                "fork": false,
+                "html_url": "https://github.com/org/project",
+                "owner": { "login": "org", "node_id": "O1", "type": "Organization" },
+                "permissions": { "push": true },
+                "pushed_at": "2026-11-15T00:00:00Z"
+            }])),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 0,
+            "incomplete_results": false,
+            "items": []
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/org/project/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/search/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "incomplete_results": false,
+            "items": [search_commit(period.start + jiff::SignedDuration::from_secs(60))]
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn mount_user(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/users/alice"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "alice",
+            "node_id": "U1",
+            "type": "User"
+        })))
+        .mount(server)
+        .await;
+}
+
+#[test]
+fn a_real_session_sync_invalidates_cached_report_numbers() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ghusage.db");
+        write_dataset(&db_path, &empty_dataset());
+        let server = MockServer::start().await;
+        let period = period_30d();
+        mount_sync_server(&server, period).await;
+
+        let mut session = Session::open(online_config(dir.path(), &server))
+            .await
+            .unwrap();
+        let ctx = context(Filter::default());
+        assert_eq!(report_for(&session, &ctx).metrics.commits, 0);
+
+        session.sync(period, true, 1, &|_| {}).await.unwrap();
+        assert_eq!(report_for(&session, &ctx).metrics.commits, 1);
+    });
+}
+
+#[test]
+fn a_real_session_tui_refresh_reads_external_store_writes() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ghusage.db");
+        write_dataset(&db_path, &dataset());
+        let session = Session::open(offline_config(dir.path())).await.unwrap();
+        let mut app = ghusage_tui::app::App::inline(
+            Box::new(SessionSource::new(session)),
+            config(false),
+            Box::new(now),
+        );
+        app.prepare();
+        assert!(app.settle(SETTLE));
+        assert_eq!(app.base_report().unwrap().metrics.commits, 3);
+
+        let mut store = Store::open(&db_path).unwrap();
+        store
+            .apply(&WriteBatch {
+                account: "alice".into(),
+                events: vec![event(
+                    "c4",
+                    ghusage_core::model::EventType::CommitAuthored,
+                    alice(),
+                    "R1",
+                    None,
+                    utc("2026-11-19T03:00:00Z"),
+                    sha("aaaa4"),
+                )],
+                ..Default::default()
+            })
+            .unwrap();
+
+        app.handle_key(key('r'));
+        assert!(app.settle(SETTLE));
+        assert_eq!(app.base_report().unwrap().metrics.commits, 4);
+    });
+}
+
+#[test]
+fn a_real_session_line_count_fetch_changes_report_numbers() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ghusage.db");
+        write_dataset(&db_path, &line_count_dataset());
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users/alice"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "login": "alice", "node_id": "U1", "type": "User"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("query CommitLineCounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "r0": { "c0": { "additions": 7, "deletions": 2 } } }
+            })))
+            .mount(&server)
+            .await;
+
+        let mut session = Session::open(online_config(dir.path(), &server))
+            .await
+            .unwrap();
+        let ctx = context(Filter::default());
+        let before = report_for(&session, &ctx);
+        assert_eq!(before.metrics.diff_stats.additions, 0);
+        session
+            .fetch_line_counts(period_30d(), &|_| {})
+            .await
+            .unwrap();
+        let after = report_for(&session, &ctx);
+        assert_eq!(after.metrics.diff_stats.additions, 7);
+    });
+}
+
+#[test]
+fn a_real_session_pr_refresh_changes_report_numbers() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ghusage.db");
+        write_dataset(&db_path, &dataset());
+        let server = MockServer::start().await;
+        mount_user(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("query PullRequestDetail"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pull_request_response()))
+            .mount(&server)
+            .await;
+
+        let mut session = Session::open(online_config(dir.path(), &server))
+            .await
+            .unwrap();
+        let ctx = context(Filter::default());
+        let before = report_for(&session, &ctx);
+        assert_eq!(before.metrics.prs_created, 2);
+        session.load_pr("alice", "parser", 1).await.unwrap();
+        let after = report_for(&session, &ctx);
+        assert_eq!(after.metrics.prs_created, 3);
+    });
+}
+
+#[test]
+fn a_real_session_commit_detail_write_changes_report_numbers() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ghusage.db");
+        write_dataset(&db_path, &line_count_dataset());
+        let server = MockServer::start().await;
+        mount_user(&server).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/alice/parser/commits/{FULL_SHA}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": FULL_SHA,
+                "html_url": format!("https://github.com/alice/parser/commit/{FULL_SHA}"),
+                "commit": {
+                    "message": "add parser change",
+                    "author": { "name": "Alice", "date": "2026-11-10T03:00:00Z" },
+                    "committer": { "name": "Alice", "date": "2026-11-10T03:00:00Z" }
+                },
+                "author": { "login": "alice", "node_id": "U1", "type": "User" },
+                "committer": { "login": "alice", "node_id": "U1", "type": "User" },
+                "parents": [{ "sha": "parent" }],
+                "stats": { "total": 9, "additions": 9, "deletions": 0 },
+                "files": []
+            })))
+            .mount(&server)
+            .await;
+
+        let mut session = Session::open(online_config(dir.path(), &server))
+            .await
+            .unwrap();
+        let ctx = context(Filter::default());
+        assert_eq!(report_for(&session, &ctx).metrics.diff_stats.additions, 0);
+        let target = CommitTarget::from_parts("alice/parser", FULL_SHA).unwrap();
+        commit::load(&mut session, &target).await.unwrap();
+        assert_eq!(report_for(&session, &ctx).metrics.diff_stats.additions, 9);
+    });
+}
+
+#[test]
+fn a_real_session_filter_selection_has_different_report_numbers() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ghusage.db");
+        write_dataset(&db_path, &dataset());
+        let session = Session::open(offline_config(dir.path())).await.unwrap();
+        let all = report_for(&session, &context(Filter::default()));
+        let public = report_for(
+            &session,
+            &context(Filter {
+                visibility: Some(VisibilityFilter::Public),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(all.metrics.commits, 3);
+        assert_eq!(public.metrics.commits, 2);
+    });
 }
 
 #[test]
