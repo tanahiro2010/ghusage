@@ -25,4 +25,7 @@ signal-hook = "0.4.6"
 
 [dev-dependencies]
 ghusage-storage = { version = "0.4.0", path = "../ghusage-storage" }
+ghusage-github = { version = "0.4.0", path = "../ghusage-github" }
 tempfile = "3.27.0"
+serde_json = "1.0.154"
+wiremock = "0.6.5"

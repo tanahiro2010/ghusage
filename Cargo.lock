@@ -1270,13 +1270,16 @@ version = "0.4.0"
 dependencies = [
  "ghusage-app",
  "ghusage-core",
+ "ghusage-github",
  "ghusage-storage",
  "jiff",
  "ratatui",
+ "serde_json",
  "signal-hook 0.4.6",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "wiremock",
 ]
 
 [[package]]

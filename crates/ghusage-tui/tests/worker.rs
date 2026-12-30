@@ -14,12 +14,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
-use ghusage_app::report::QueryContext;
-use ghusage_core::metrics::Dataset;
+use ghusage_app::report::{self, QueryContext, ReportKind};
+use ghusage_app::session::{Session, SessionConfig};
+use ghusage_core::metrics::{CommitDateBasis, Dataset, Filter};
+use ghusage_core::model::Subject;
 use ghusage_core::time::Zone;
+use ghusage_github::{Credentials, Secret, TokenSource};
+use ghusage_storage::{Store, WriteBatch};
 use ghusage_tui::app::{Screen, TimeRange};
 use ghusage_tui::source::{DataSource, MemorySource, SystemInfo};
 use ratatui::crossterm::event::KeyCode;
+use wiremock::matchers::path;
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// A cache whose period reads wait until the test lets them through.
 struct GatedSource {
@@ -316,6 +322,85 @@ fn changing_filter_or_timezone_does_not_reuse_a_dataset() {
     app.handle_key(key('2'));
     assert!(app.settle(SETTLE));
     assert_eq!(loads.load(Ordering::Relaxed), initial + 2);
+}
+
+#[test]
+fn a_real_session_reloads_the_report_after_an_account_switch() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ghusage.db");
+        let mut store = Store::open(&db_path).unwrap();
+        let alice = dataset();
+        let mut bob = empty_dataset();
+        bob.subject = Subject {
+            id: Some("U2".into()),
+            login: "bob".into(),
+        };
+        for data in [&alice, &bob] {
+            store
+                .apply(&WriteBatch {
+                    account: data.subject.login.clone(),
+                    repositories: data.repositories.values().cloned().collect(),
+                    pull_requests: data.pull_requests.values().cloned().collect(),
+                    issues: data.issues.values().cloned().collect(),
+                    threads: data.threads.values().cloned().collect(),
+                    events: data.events.clone(),
+                    coverage: data.coverage.clone(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        store.set_meta("viewer_login", "alice").unwrap();
+        store.set_meta("viewer_id", "U1").unwrap();
+        drop(store);
+
+        let server = MockServer::start().await;
+        Mock::given(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "login": "bob", "node_id": "U2" })),
+            )
+            .mount(&server)
+            .await;
+
+        let mut config = SessionConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            credentials: Some(Credentials {
+                token: Secret::new("test-token"),
+                source: TokenSource::GhTokenEnv,
+            }),
+            ..SessionConfig::default()
+        };
+        config.client.api_base = server.uri();
+        config.client.allow_requests = true;
+        config.client.max_attempts = 1;
+
+        let mut session = Session::open_deferred(config).await.unwrap();
+        let period = period_30d();
+        let context = QueryContext {
+            period,
+            zone: zone(),
+            filter: Filter::default(),
+            commit_basis: CommitDateBasis::default(),
+            redact_private: false,
+            synced_at: None,
+        };
+        let before = session
+            .dataset_for(Some(period), &context.zone, &context.filter)
+            .unwrap();
+        let before_report = report::build(&before, &context, ReportKind::Overview);
+        assert_eq!(before_report.account.login, "alice");
+        assert!(before_report.metrics.commits > 0);
+
+        assert!(session.confirm_subject().await.unwrap());
+        let after = session
+            .dataset_for(Some(period), &context.zone, &context.filter)
+            .unwrap();
+        let after_report = report::build(&after, &context, ReportKind::Overview);
+        assert_eq!(after_report.account.login, "bob");
+        assert_eq!(after_report.metrics.commits, 0);
+    });
 }
 
 #[test]
