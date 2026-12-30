@@ -305,9 +305,10 @@ async fn run_inner(
         let _done = prs_done_tx;
         let queued = Cell::new(0);
         // Pull requests queued before the search failed are still fetched.
+        // Boxed to keep the sync future small.
         let search = async {
             phase_result(
-                search_prs(
+                Box::pin(search_prs(
                     &shared,
                     &pr_ranges,
                     &pr_states,
@@ -315,7 +316,7 @@ async fn run_inner(
                     pr_repos_tx,
                     search_queue,
                     &queued,
-                )
+                ))
                 .await,
             )
         };

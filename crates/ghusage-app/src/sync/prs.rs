@@ -43,8 +43,9 @@ type PrQueue = futures::channel::mpsc::UnboundedSender<Vec<PrKey>>;
 /// active in a range but updated again later, even during this sync, is
 /// only found that way. The range is still what is recorded as covered.
 /// Changed ones are queued as soon as the search that found them returns,
-/// so fetching them does not wait for the remaining searches (one of which
-/// may wait for a rate limit). Once every search is done, the repositories
+/// and those found by `involves:` as soon as their search page arrives, so
+/// fetching them does not wait for the remaining searches or pages (one of
+/// which may wait for a rate limit). Once every search is done, the repositories
 /// found are sent to `pr_repos`, and pull requests whose last found version
 /// is changed but was not queued yet, and stale open ones, are queued.
 async fn search_prs(
@@ -73,18 +74,31 @@ async fn search_prs(
             drop(queue.unbounded_send(keys));
         }
     };
+    let seen: RefCell<HashSet<String>> = RefCell::default();
+    // Queues the pull requests of `found` that are changed and not queued
+    // yet.
+    let queue_changed = |found: &[IssueRef]| {
+        let keys = found
+            .iter()
+            .filter(|r| !unchanged(r) && seen.borrow_mut().insert(r.node_id.clone()))
+            .map(key)
+            .collect();
+        send(keys);
+    };
     let mut refs: BTreeMap<String, IssueRef> = BTreeMap::new();
-    let mut seen: HashSet<String> = HashSet::new();
     let mut search_status = Vec::new();
     for range in ranges {
         (sh.progress)(SyncProgress::Searching(DataKind::PullRequests));
         let mut statuses = Vec::new();
         let mut reasons = Vec::new();
-        let search = |q: String| async move {
+        let detail = |q: &str| {
             (sh.progress)(SyncProgress::Detail(format!(
                 "searching pull requests: {q} updated since {}",
                 range.start.strftime("%Y-%m-%d")
             )));
+        };
+        let search = |q: String| async move {
+            detail(&q);
             client
                 .search_issues(&q, IssueKind::PullRequest, range.start, opts.public_only)
                 .await
@@ -92,24 +106,31 @@ async fn search_prs(
         let mut take = |found: Fetched<Vec<IssueRef>>| {
             statuses.push(found.status);
             reasons.extend(found.reason);
-            let mut keys = Vec::new();
+            queue_changed(&found.items);
             for r in found.items {
-                if !unchanged(&r) && seen.insert(r.node_id.clone()) {
-                    keys.push(key(&r));
-                }
                 refs.insert(r.node_id.clone(), r);
             }
             // Kept up to date, so that it is right even if a later search
             // fails.
             sh.report.borrow_mut().pull_requests_found = refs.len() as u64;
-            send(keys);
         };
         // The searches start together, in the order the client sends them
         // when they wait for their turn. Merged pull requests in owned
         // repositories are searched too; which of them are new is only
         // known once the other searches are done.
         let involves = async {
-            take(search(format!("involves:{}", subject.login)).await?);
+            let q = format!("involves:{}", subject.login);
+            detail(&q);
+            let found = client
+                .search_issues_by_page(
+                    &q,
+                    IssueKind::PullRequest,
+                    range.start,
+                    opts.public_only,
+                    queue_changed,
+                )
+                .await?;
+            take(found);
             Ok::<_, AppError>(())
         };
         let reviewed = search(format!("reviewed-by:{}", subject.login));
@@ -120,15 +141,11 @@ async fn search_prs(
         let merged = merged_by_subject(sh, owned?, &refs, &unchanged).await?;
         statuses.push(merged.status);
         reasons.extend(merged.reason);
-        let mut keys = Vec::new();
+        queue_changed(&merged.items);
         for r in merged.items {
-            if !unchanged(&r) && seen.insert(r.node_id.clone()) {
-                keys.push(key(&r));
-            }
             refs.insert(r.node_id.clone(), r);
         }
         sh.report.borrow_mut().pull_requests_found = refs.len() as u64;
-        send(keys);
         let reason = (!reasons.is_empty()).then(|| reasons.join("; "));
         search_status.push((*range, CoverageStatus::combine(statuses), reason));
     }
@@ -141,6 +158,7 @@ async fn search_prs(
         }
     }
     drop(pr_repos.send(repos));
+    let mut seen = seen.into_inner();
     let mut keys = Vec::new();
     for r in refs.values() {
         if seen.contains(&r.node_id) {
@@ -251,17 +269,7 @@ async fn fetch_prs(
     let mut stopped = None;
     let mut done = 0;
     let concurrency = opts.concurrency.clamp(1, 16);
-    let batches = queue.flat_map(|keys| {
-        // Several pull requests per query, but not so many that fewer
-        // queries run at once than are allowed.
-        let batch = keys.len().div_ceil(concurrency).clamp(1, PULL_REQUEST_BATCH);
-        let mut keys = keys.into_iter();
-        futures::stream::iter(std::iter::from_fn(move || {
-            let chunk: Vec<PrKey> = keys.by_ref().take(batch).collect();
-            (!chunk.is_empty()).then_some(chunk)
-        }))
-    });
-    let mut stream = batches.map(|keys| async move {
+    let mut stream = pr_batches(queue, concurrency).map(|keys| async move {
         let prs: Vec<(&str, &str, u64)> = keys
             .iter()
             .map(|(repo, num)| (repo.owner.as_str(), repo.name.as_str(), *num))
@@ -318,6 +326,42 @@ async fn fetch_prs(
     Ok((pr_failures, pr_partial, stopped))
 }
 
+/// The pull requests of `queue` in groups to fetch in one query each, each
+/// group made when a query may start. A group takes as many of the pull
+/// requests waiting as fills `concurrency` queries, at least one and at
+/// most [`PULL_REQUEST_BATCH`]: several pull requests per query, but not
+/// so many that fewer queries run at once than are allowed. The last ones
+/// thus go in smaller queries, so a full query does not finish last.
+fn pr_batches(
+    queue: futures::channel::mpsc::UnboundedReceiver<Vec<PrKey>>,
+    concurrency: usize,
+) -> impl futures::Stream<Item = Vec<PrKey>> + Unpin {
+    let waiting: std::collections::VecDeque<PrKey> = std::collections::VecDeque::new();
+    Box::pin(futures::stream::unfold((queue, waiting), move |(mut queue, mut waiting)| async move {
+        loop {
+            match queue.try_recv() {
+                Ok(keys) => waiting.extend(keys),
+                Err(futures::channel::mpsc::TryRecvError::Closed) => break,
+                Err(_) if waiting.is_empty() => match queue.next().await {
+                    Some(keys) => waiting.extend(keys),
+                    None => break,
+                },
+                // Nothing more queued for now.
+                Err(_) => break,
+            }
+        }
+        if waiting.is_empty() {
+            return None;
+        }
+        let size = waiting
+            .len()
+            .div_ceil(concurrency)
+            .clamp(1, PULL_REQUEST_BATCH);
+        let batch = waiting.drain(..size).collect();
+        Some((batch, (queue, waiting)))
+    }))
+}
+
 /// Records pull request coverage for the searched ranges once every pull
 /// request found was fetched.
 async fn record_pr_coverage(
@@ -364,4 +408,46 @@ async fn record_pr_coverage(
     report.failures.extend(pr_failures);
     report.failures.extend(pr_partial);
     Ok(())
+}
+
+#[cfg(test)]
+mod pr_batches_tests {
+    use super::*;
+
+    fn keys(range: std::ops::Range<u64>) -> Vec<PrKey> {
+        range
+            .map(|n| (RepositoryRef::new("octo", "widget"), n))
+            .collect()
+    }
+
+    fn sizes(batches: &[Vec<PrKey>]) -> Vec<usize> {
+        batches.iter().map(Vec::len).collect()
+    }
+
+    #[tokio::test]
+    async fn the_last_pull_requests_go_in_smaller_queries() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send(keys(0..30)).unwrap();
+        tx.unbounded_send(keys(30..45)).unwrap();
+        drop(tx);
+        let batches: Vec<Vec<PrKey>> = pr_batches(rx, 8).collect().await;
+        assert_eq!(
+            sizes(&batches),
+            [5, 5, 5, 4, 4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1]
+        );
+        let numbers: Vec<u64> = batches.into_iter().flatten().map(|(_, n)| n).collect();
+        assert_eq!(numbers, (0..45).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn pull_requests_queued_later_are_waited_for() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut batches = pr_batches(rx, 2);
+        tx.unbounded_send(keys(0..20)).unwrap();
+        assert_eq!(batches.next().await.map(|b| b.len()), Some(5));
+        tx.unbounded_send(keys(20..21)).unwrap();
+        drop(tx);
+        let rest: Vec<Vec<PrKey>> = batches.collect().await;
+        assert_eq!(sizes(&rest), [5, 5, 3, 2, 1]);
+    }
 }
