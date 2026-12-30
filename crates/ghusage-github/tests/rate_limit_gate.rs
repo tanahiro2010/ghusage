@@ -1,6 +1,7 @@
 //! A primary rate limit holds every request of the limited resource (REST
 //! `core`, `graphql` or `search`), not only the request that was limited;
-//! a secondary limit holds the requests of every resource. Waits for
+//! a secondary limit on GraphQL or REST holds the requests of every
+//! resource (one on a search holds only searches). Waits for
 //! secondary limits grow when the limit is hit again before a request
 //! succeeds, a request gives up after three limits in a row, and once a
 //! request gives up on a rate limit, nothing more of that resource (every

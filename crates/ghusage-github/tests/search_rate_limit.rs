@@ -2,7 +2,8 @@
 //! limited, the ones already waiting and the ones started during the wait.
 //! After the wait, searches are sent one at a time for a while, so the
 //! retries do not arrive together and hit the limit again. Other requests
-//! are held only by a secondary limit, which applies to every request.
+//! go on during the wait: they are held only by a Retry-After, which
+//! applies to every request.
 
 mod common;
 
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
-use ghusage_github::{GitHubClient, IssueKind};
+use ghusage_github::{ApiError, GitHubClient, IssueKind};
 use serde_json::{Value, json};
 use wiremock::matchers::{path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -173,6 +174,21 @@ async fn setup_with(
     concurrency: usize,
     base: Duration,
 ) -> Setup {
+    setup_configured(commit_count, limit, move |c| {
+        c.concurrency = concurrency;
+        c.max_attempts = 5;
+        c.backoff_base = base;
+    })
+    .await
+}
+
+/// Like [`setup`], with the client configured by `configure`. `/graphql`
+/// answers every repository lookup.
+async fn setup_configured(
+    commit_count: usize,
+    limit: Limit,
+    configure: impl FnOnce(&mut ghusage_github::ClientConfig),
+) -> Setup {
     let server = MockServer::start().await;
     let arrivals = Arc::new(Mutex::new(Vec::new()));
     Mock::given(path_regex("^/search/(commits|issues)$"))
@@ -197,11 +213,14 @@ async fn setup_with(
         )
         .mount(&server)
         .await;
-    let client = Arc::new(client_with(&server, move |c| {
-        c.concurrency = concurrency;
-        c.max_attempts = 5;
-        c.backoff_base = base;
-    }));
+    let repo = gql_repo("R_widget", user("acme"), "widget", "PUBLIC", false);
+    Mock::given(path("/graphql"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(gql_data(json!({ "repository": repo }))),
+        )
+        .mount(&server)
+        .await;
+    let client = Arc::new(client_with(&server, configure));
     Setup {
         server,
         client,
@@ -312,7 +331,7 @@ async fn search_started_during_a_wait(
 }
 
 /// Asserts that the search started during the wait was held for `wait`,
-/// and the other request too if `all_held` (a secondary limit) or not at
+/// and the other request too if `all_held` (a Retry-After) or not at
 /// all otherwise.
 fn assert_held(
     s: &Setup,
@@ -350,9 +369,56 @@ fn assert_held(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_secondary_limit_holds_every_request_started_during_the_wait() {
+async fn a_secondary_limit_on_a_search_holds_only_the_searches_started_during_the_wait() {
     let (s, limited_at, _, other_done) = search_started_during_a_wait(secondary_limit).await;
-    assert_held(&s, limited_at, other_done, MINUTE, true);
+    assert_held(&s, limited_at, other_done, MINUTE, false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_and_rest_requests_go_on_during_a_secondary_limit_on_a_search() {
+    let s = setup(1, Limit::First(secondary_limit)).await;
+    let c = s.client.clone();
+    let commits = tokio::spawn(async move { c.search_commits(LOGIN, jan1(), false).await });
+    let limited_at = limited(&s).await;
+    for _ in 0..3 {
+        s.client.repository("acme", "widget").await.unwrap();
+        s.client.user("octocat").await.unwrap();
+    }
+    let others_done = Instant::now();
+    assert!(
+        others_done - limited_at < MINUTE / 2,
+        "requests that are not searches were held for {:?}",
+        others_done - limited_at
+    );
+    assert_eq!(commits.await.unwrap().unwrap().items.len(), 1);
+    let arrivals = s.arrivals();
+    assert_eq!(arrivals.len(), 2, "{arrivals:?}");
+    assert!(
+        arrivals[1].at - limited_at >= MINUTE,
+        "the limited search was retried after {:?}",
+        arrivals[1].at - limited_at
+    );
+    assert!(arrivals[1].at > others_done);
+    drop(s.server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn giving_up_on_a_secondary_limit_on_a_search_stops_only_the_searches() {
+    // The first wait is already longer than the longest one allowed.
+    let s = setup_configured(1, Limit::First(secondary_limit), |c| {
+        c.backoff_base = BASE;
+        c.max_rate_limit_wait = MINUTE / 2;
+    })
+    .await;
+    let r = s.client.search_commits(LOGIN, jan1(), false).await;
+    assert!(matches!(r, Err(ApiError::RateLimited { .. })), "{r:?}");
+    // Nothing more is searched, while the other resources go on.
+    let r = s.client.search_commits(LOGIN, jan1(), false).await;
+    assert!(matches!(r, Err(ApiError::RateLimited { .. })), "{r:?}");
+    assert_eq!(s.arrivals().len(), 1);
+    s.client.repository("acme", "widget").await.unwrap();
+    s.client.user("octocat").await.unwrap();
+    drop(s.server);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -429,7 +495,7 @@ async fn pacing_ends_a_minute_after_the_wait() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn after_a_secondary_limit_on_a_search_only_searches_are_paced() {
+async fn a_secondary_limit_on_a_search_neither_holds_nor_paces_other_requests() {
     const SEARCHES: usize = 4;
     const OTHERS: usize = 6;
     let s = setup_with(1, Limit::First(secondary_limit), 16, LONG_BASE).await;
@@ -465,18 +531,12 @@ async fn after_a_secondary_limit_on_a_search_only_searches_are_paced() {
         task.await.unwrap().unwrap();
     }
     assert_eq!(commits.await.unwrap().unwrap().items.len(), 1);
-    // The other requests were held for the wait, then went out together.
-    let first = *done.iter().min().unwrap();
+    // The other requests went out at once, during the wait.
     let last = *done.iter().max().unwrap();
     assert!(
-        first - limited_at >= LONG_MINUTE,
-        "{:?}",
-        first - limited_at
-    );
-    assert!(
-        last - first < LONG_SPACING,
-        "requests that are not searches were paced after the wait: {:?}",
-        last - first
+        last - limited_at < LONG_MINUTE / 2,
+        "requests that are not searches were held for {:?}",
+        last - limited_at
     );
     // The retried search and the searches that piled up stay spaced.
     let paced: Vec<_> = s.arrivals().into_iter().skip(1).collect();
