@@ -104,8 +104,8 @@ enum Decision {
         error: ApiError,
         resource: Resource,
         hold: Duration,
-        /// A secondary limit: every resource is held.
-        secondary: bool,
+        /// Every resource is held, not only `resource`.
+        every_resource: bool,
     },
     Fail(ApiError),
 }
@@ -123,6 +123,20 @@ struct RateLimitWait {
     grows: bool,
     /// Only built when debug logging is enabled.
     detail: Option<RateLimitDetail>,
+}
+
+impl RateLimitWait {
+    /// Whether the limit holds the requests of every resource and not only
+    /// the limited one. A Retry-After and too many requests do; so does a
+    /// secondary limit, except on a search: searches are limited on their
+    /// own, and GraphQL and REST requests go on while they wait.
+    fn holds_every_resource(&self) -> bool {
+        match self.kind {
+            "primary" => false,
+            "secondary" => self.resource != Resource::Search,
+            _ => true,
+        }
+    }
 }
 
 /// Rate-limit headers and the error message of a limited response, made
@@ -221,8 +235,9 @@ impl Resource {
 /// it too, counted from the paced requests only, so that requests started
 /// later, which are not paced, do not hold it back. While no request of
 /// the resource was limited, the gate lets every request through at once.
-/// A secondary limit holds the gates of every resource for the wait, and
-/// paces only the resource that was limited (see [`Transport::send`]).
+/// A secondary limit outside search holds the gates of every resource for
+/// the wait, and paces only the resource that was limited (see
+/// [`Transport::send`]).
 ///
 /// A request takes its turn only when it is sent, once it also holds a
 /// request slot, so a request dropped while waiting leaves nothing behind
@@ -962,15 +977,16 @@ impl Transport {
     /// response reports that a resource's quota is down to its reserve,
     /// nothing more of it is sent until the reset, and the requests fail
     /// at once when the reset is not near. A primary rate limit on one
-    /// request holds all requests of the resource; a secondary limit holds
-    /// the requests of every resource. After the
+    /// request, or a secondary limit on a search, holds all requests of
+    /// the resource; any other secondary limit, a Retry-After (on a search
+    /// too) or too many requests holds the requests of every resource. After the
     /// wait the requests of the limited resource are paced two backoff
     /// bases apart (two seconds by default, the search limit's 30 requests
     /// a minute) for a minute; the other resources go at once. A request
     /// gives up after [`MAX_LIMITS_IN_A_ROW`] rate limits in a row, or when
     /// the wait would be longer than `max_rate_limit_wait`; then nothing
-    /// more of the resource (every resource, after a secondary limit) is
-    /// sent until the limit is expected to be over.
+    /// more of the resource (or of every resource, for a limit that holds
+    /// them all) is sent until the limit is expected to be over.
     ///
     /// With `validators`, the request is conditional and a `304 Not
     /// Modified` answer is returned (with an empty body) instead of failing.
@@ -1059,8 +1075,8 @@ impl Transport {
                     error,
                     resource,
                     hold,
-                    secondary,
-                } => return Err(self.give_up(resource, hold, error, secondary)),
+                    every_resource,
+                } => return Err(self.give_up(resource, hold, error, every_resource)),
                 Decision::Retry {
                     delay,
                     error,
@@ -1087,17 +1103,18 @@ impl Transport {
                     if wait.grows {
                         delay = gate.secondary_wait(wave, self.minute());
                     }
-                    let secondary = wait.kind != "primary";
+                    let every_resource = wait.holds_every_resource();
                     if limited_in_a_row >= MAX_LIMITS_IN_A_ROW
                         || delay > self.config.max_rate_limit_wait
                     {
-                        return Err(self.give_up(resource, delay, error, secondary));
+                        return Err(self.give_up(resource, delay, error, every_resource));
                     }
                     // The limit holds the other requests of the resource
                     // too, even when this one gives up. A secondary limit
-                    // counts every request, so it holds every resource;
-                    // only the limited one is paced after the wait.
-                    let pause = if secondary {
+                    // outside search counts every request, so it holds
+                    // every resource; only the limited one is paced after
+                    // the wait.
+                    let pause = if every_resource {
                         self.gates
                             .iter()
                             .map(|g| {
@@ -1127,15 +1144,14 @@ impl Transport {
         }
     }
 
-    /// Stops sending requests of `resource`, or of every resource after a
-    /// `secondary` limit, for `hold` and returns `error`, the error the
-    /// request gives up with.
+    /// Stops sending requests of `resource`, or of `every_resource`, for
+    /// `hold` and returns `error`, the error the request gives up with.
     fn give_up(
         &self,
         resource: Resource,
         hold: Duration,
         error: ApiError,
-        secondary: bool,
+        every_resource: bool,
     ) -> ApiError {
         let reset_at = match &error {
             ApiError::RateLimited { reset_at } => *reset_at,
@@ -1144,10 +1160,10 @@ impl Transport {
         tracing::debug!(
             resource = resource.name(),
             hold_ms = millis(hold),
-            secondary,
+            every_resource,
             "giving up on the rate limit; holding the resource"
         );
-        if secondary {
+        if every_resource {
             for gate in &self.gates {
                 gate.stop(hold, reset_at);
             }
@@ -1394,8 +1410,8 @@ impl Transport {
                 let message = body_message(&body);
                 let detail = RateLimitDetail::for_log(&headers, || message.clone());
                 // GitHub's Retry-After comes first, even with nothing left
-                // of the primary limit, and like secondary limits it holds
-                // every resource.
+                // of the primary limit, and it holds every resource, even
+                // when it comes with a secondary limit on a search.
                 if let Some(secs) =
                     header_str(&headers, "retry-after").and_then(|v| v.trim().parse::<u64>().ok())
                 {
@@ -1410,7 +1426,7 @@ impl Transport {
                             error,
                             resource,
                             hold: wait,
-                            secondary: true,
+                            every_resource: true,
                         };
                     }
                     return Decision::Retry {
@@ -1495,7 +1511,7 @@ impl Transport {
                 error,
                 resource,
                 hold: delay,
-                secondary: false,
+                every_resource: false,
             };
         }
         Decision::Retry {
