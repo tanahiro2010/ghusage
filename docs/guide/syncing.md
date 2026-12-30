@@ -641,7 +641,9 @@ deleting a repository that was already in the account's cache.
   from step 1 of [How commits are found](#how-commits-are-found) are listed
   without waiting for the commit, pull request and issue searches, and the
   pull requests found by the `involves:` search are fetched while the
-  `reviewed-by:` search waits. The totals shown for commits and pull requests
+  `reviewed-by:` search waits. Pull requests on each page of the
+  `involves:` search are fetched as soon as that page arrives, without
+  waiting for its later pages. The totals shown for commits and pull requests
   in the progress can therefore grow once the searches finish.
 - `GHUSAGE_LOG=debug` (or any `tracing` filter such as
   `ghusage_github=debug`) prints diagnostic logs to stderr.

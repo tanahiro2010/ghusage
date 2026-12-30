@@ -2890,6 +2890,96 @@ async fn pull_requests_found_are_fetched_while_another_search_waits() {
     }
 }
 
+/// Pull requests on the first page of the `involves:` search are fetched
+/// before its last page is answered, each once, and the result is the same
+/// as with every result on one page.
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_requests_are_fetched_while_later_search_pages_load() {
+    let world = World::base();
+    let server = serve(&world).await;
+    let one_page = Env::new(&server);
+    let expected = one_page.sync(&[]).await;
+    expected.expect_code(0).assert_clean();
+
+    reserve(&server, &world).await;
+    let item =
+        |p: &PrFixture| search_issue(&p.owner, &p.name, p.number, &p.node_id, true, &p.updated_at);
+    let (first, rest) = world.prs.split_first().unwrap();
+    // A total over one page makes the later pages load at once.
+    let page = |items: Vec<Value>| json!({ "total_count": 150, "incomplete_results": false, "items": items });
+    let uri = server.uri();
+    let next = format!(
+        "<{uri}/search/issues?marker=pages&per_page=100&page=2>; rel=\"next\", <{uri}/search/issues?marker=pages&per_page=100&page=2>; rel=\"last\""
+    );
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .and(query_param_contains("q", format!("involves:{ME} is:pr")))
+        .and(query_param_is_missing("page"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(page(vec![item(first)]))
+                .insert_header("link", next.as_str()),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let delay = std::time::Duration::from_secs(2);
+    let last_page_at = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .and(query_param("marker", "pages"))
+        .and(query_param("page", "2"))
+        .respond_with(Arrivals {
+            at: std::sync::Arc::clone(&last_page_at),
+            response: ResponseTemplate::new(200)
+                .set_body_json(page(rest.iter().map(item).collect()))
+                .set_delay(delay),
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let detail_at = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query PullRequestDetail"))
+        .and(body_partial_json(json!({
+            "variables": { "owner": first.owner, "name": first.name, "number": first.number }
+        })))
+        .respond_with(Arrivals {
+            at: std::sync::Arc::clone(&detail_at),
+            response: ResponseTemplate::new(200).set_body_json(world.pr_body(first)),
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let env = Env::new(&server);
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    let last_page_at = last_page_at.lock().unwrap().clone();
+    let detail_at = detail_at.lock().unwrap().clone();
+    assert_eq!(last_page_at.len(), 1);
+    assert_eq!(detail_at.len(), 1, "{} fetched once", first.number);
+    assert!(
+        detail_at[0] < last_page_at[0] + delay,
+        "fetching pull requests waited for the last search page"
+    );
+    let reqs = requests(&server).await;
+    for p in &world.prs {
+        assert_eq!(pr_detail_requests(&reqs, p.number), 1, "{}", p.number);
+    }
+    assert_eq!(pr_batch_requests(&reqs), 0);
+
+    assert_eq!(sync_result(&r), sync_result(&expected));
+    for cmd in REPORTS {
+        let a = one_page.offline_json(&[cmd]).await;
+        let b = env.offline_json(&[cmd]).await;
+        a.expect_code(0);
+        b.expect_code(0);
+        assert_eq!(without_times(a.json()), without_times(b.json()), "{cmd}");
+    }
+}
+
 /// While one search waits for the search rate limit, the default
 /// branches of the repositories pushed to are already listed, and the
 /// result is the same as without the wait.
