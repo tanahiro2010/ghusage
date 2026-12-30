@@ -97,11 +97,14 @@ lines each of your commits added and deleted.
   sync or report still succeeds. Syncs of the [terminal UI](./tui.md) do
   not fetch line counts this way; a report with `--no-cache` starts from an
   empty cache every time, so each such report is a first sync and fetches
-  them. After the normal sync, it looks for your
-  non-merge commits in the period (by committer or author date) whose line
-  counts are not in the cache yet, and fetches them through GraphQL, 100
-  commits per query, with several queries in parallel (up to
-  `--jobs`). Commits whose changes are
+  them. The sync looks for your non-merge commits in the period (by
+  committer or author date) whose line counts are not in the cache yet, and
+  fetches them through GraphQL, 100 commits per query, with several queries
+  in parallel (up to `--jobs`). Once the commits are synced, it asks for the
+  commits of repositories with no pull request left to fetch while the pull
+  requests are still being fetched; the other commits wait for their pull
+  requests, which may already contain their line counts, so no commit is
+  asked for twice. Commits whose changes are
   [counted through other commits](../reference/metrics.md#commits-counted-through-other-commits)
   are skipped, because they do not go into the totals; so are commits of
   non-public repositories with `--public-only`.

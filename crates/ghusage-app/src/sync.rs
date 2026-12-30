@@ -62,6 +62,21 @@ pub struct SyncOptions {
     /// repositories; for other users only their own repositories are
     /// visible.
     pub subject_is_viewer: bool,
+    /// Whether the sync also fetches the line counts of the subject's
+    /// commits (see [`fetch_line_counts`]).
+    pub line_counts: LineCountFetch,
+}
+
+/// When a sync also fetches commit line counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LineCountFetch {
+    /// Never.
+    #[default]
+    Never,
+    /// When the subject has no finished sync yet.
+    FirstSync,
+    /// Always.
+    Always,
 }
 
 impl SyncOptions {
@@ -78,6 +93,7 @@ impl SyncOptions {
             recheck_open_after: SignedDuration::from_secs(7 * 24 * 60 * 60),
             concurrency: 8,
             subject_is_viewer: true,
+            line_counts: LineCountFetch::Never,
         }
     }
 }
@@ -103,7 +119,7 @@ pub enum SyncProgress {
 }
 
 /// What a sync did.
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize)]
 pub struct SyncReport {
     /// Overall result, such as `success`, `partial`, or `failed`.
     pub status: String,
@@ -138,6 +154,10 @@ pub struct SyncReport {
     /// Line counts fetched with `--diff-stats`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff_stats: Option<LineCountSync>,
+    /// Why the line counts the sync was asked for were not fetched. Their
+    /// failure does not fail the sync.
+    #[serde(skip)]
+    pub line_count_error: Option<AppError>,
 }
 
 /// What fetching commit line counts did.
@@ -159,6 +179,15 @@ impl SyncReport {
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.failures.is_empty() && self.coverage.iter().all(|c| c.status.is_complete())
+    }
+
+    /// Takes the line counts fetched during the sync, or why they were not,
+    /// when the sync was asked for them.
+    pub fn take_line_counts(&mut self) -> Option<Result<LineCountSync>> {
+        match self.line_count_error.take() {
+            Some(e) => Some(Err(e)),
+            None => self.diff_stats.take().map(Ok),
+        }
     }
 }
 

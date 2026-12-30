@@ -62,6 +62,8 @@ pub struct Session {
     /// has not been checked against `GET /user` yet (see
     /// [`Session::open_deferred`]).
     unconfirmed: bool,
+    /// When [`Session::sync`] also fetches commit line counts.
+    line_counts: sync::LineCountFetch,
 }
 
 /// Account identity associated with a session.
@@ -304,6 +306,7 @@ impl Session {
                 config: cfg,
                 offline_reason: None,
                 unconfirmed: false,
+                line_counts: sync::LineCountFetch::Never,
             });
         }
         let creds = session_credentials(&cfg)?;
@@ -338,6 +341,7 @@ impl Session {
                     config: cfg,
                     offline_reason: Some(e.to_string()),
                     unconfirmed: false,
+                    line_counts: sync::LineCountFetch::Never,
                 });
             }
             Err(e) => return Err(e),
@@ -352,6 +356,7 @@ impl Session {
             config: cfg,
             offline_reason: None,
             unconfirmed: false,
+            line_counts: sync::LineCountFetch::Never,
         })
     }
 
@@ -398,6 +403,7 @@ impl Session {
             config: cfg,
             offline_reason: None,
             unconfirmed: true,
+            line_counts: sync::LineCountFetch::Never,
         })
     }
 
@@ -697,6 +703,13 @@ impl Session {
         Ok((until > period.start).then_some(until))
     }
 
+    /// Sets when [`Session::sync`] also fetches the line counts of the
+    /// subject's commits, into [`SyncReport::diff_stats`] (see
+    /// [`SyncReport::take_line_counts`]).
+    pub const fn set_line_counts(&mut self, when: sync::LineCountFetch) {
+        self.line_counts = when;
+    }
+
     /// Syncs `period` (only missing ranges unless `full`).
     pub async fn sync(
         &mut self,
@@ -717,6 +730,7 @@ impl Session {
         opts.public_only = self.config.public_only;
         opts.concurrency = concurrency;
         opts.subject_is_viewer = self.subject_is_viewer;
+        opts.line_counts = self.line_counts;
         if self.unconfirmed {
             // Check the remembered viewer while the sync starts. The sync
             // writes nothing before the check confirms it; when the check
