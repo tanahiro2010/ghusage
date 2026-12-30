@@ -762,7 +762,15 @@ impl GitHubClient {
         since: Timestamp,
         public_only: bool,
     ) -> Result<Fetched<Vec<IssueRef>>, ApiError> {
-        search::issues(&self.transport, qualifiers, kind, since, public_only, |_| {}).await
+        search::issues(
+            &self.transport,
+            qualifiers,
+            kind,
+            since,
+            public_only,
+            |_| {},
+        )
+        .await
     }
 
     /// Like [`Self::search_issues`], and passes the results of each page
@@ -776,7 +784,15 @@ impl GitHubClient {
         public_only: bool,
         on_page: impl FnMut(&[IssueRef]),
     ) -> Result<Fetched<Vec<IssueRef>>, ApiError> {
-        search::issues(&self.transport, qualifiers, kind, since, public_only, on_page).await
+        search::issues(
+            &self.transport,
+            qualifiers,
+            kind,
+            since,
+            public_only,
+            on_page,
+        )
+        .await
     }
 
     /// Who merged each of the pull requests with GraphQL node ids `ids`, as
