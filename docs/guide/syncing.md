@@ -378,7 +378,11 @@ The cache remembers, per account and data kind, which time ranges were
 fetched and how completely. This is the coverage of the cache.
 
 - A normal sync only fetches ranges that are not yet `complete`. Each missing
-  range is extended 3 days backwards to pick up items GitHub indexed late.
+  range is extended backwards to pick up items GitHub indexed late: 3 days
+  for commits, 1 hour for pull requests and issues. Pull requests and issues
+  are searched by their current update time, which moves on with every
+  change, so a longer overlap would only find items that are then skipped as
+  unchanged.
 - Pull requests whose `updated_at` has not changed since they were last
   fetched completely are skipped (`unchanged` in the sync output).
 - Open pull requests that have not been refreshed for 7 days are refetched

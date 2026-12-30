@@ -125,8 +125,12 @@ See [Lines changed](./metrics.md#lines-changed) for the definitions.
   usually never reach a default branch on their own when the pull request is
   merged by squash.
 - **Search indexing delay.** Very recent activity may not be in GitHub's
-  search index yet. Each incremental sync starts 3 days before the missing
-  range to catch late-indexed items, and the next sync picks up the rest.
+  search index yet. To catch late-indexed items, each incremental sync
+  searches commits from 3 days and pull requests and issues from 1 hour
+  before the missing range. A pull request or issue that GitHub indexed
+  more than an hour late is found the next time it is updated; open pull
+  requests are also fetched again after 7 days, and `ghusage sync --full`
+  fetches the whole period again.
 
 ## History before the first sync
 

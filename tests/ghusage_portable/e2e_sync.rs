@@ -571,6 +571,150 @@ async fn incremental_sync_refetches_only_changed_pull_requests() {
     assert_eq!(o["metrics"], o2["metrics"]);
 }
 
+/// The value of `qualifier` (such as `updated:>=`) in the search query of
+/// `r`, if it has one.
+fn query_value(r: &wiremock::Request, qualifier: &str) -> Option<String> {
+    let (_, q) = r.url.query_pairs().find(|(k, _)| k == "q")?;
+    let rest = &q[q.find(qualifier)? + qualifier.len()..];
+    Some(rest.split(' ').next().unwrap_or_default().to_string())
+}
+
+/// An incremental sync searches pull requests and issues again only from an
+/// hour before the end of what was covered, and still finds an issue
+/// updated in that hour. A search that honours `updated:>=`, as GitHub's
+/// does, then does not return what was updated before.
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_sync_searches_pull_requests_and_issues_from_an_hour_before() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    // Covers up to 2024-03-08T00:00Z.
+    env.run(&[
+        "sync",
+        "--since",
+        SINCE,
+        "--until",
+        "2024-03-07",
+        "--format",
+        "json",
+    ])
+    .await
+    .expect_code(0)
+    .assert_clean();
+
+    // Issue me/dotfiles#5 is reopened by me half an hour before the end of
+    // what was covered (GitHub indexed it only later).
+    let mut world = World::base();
+    let issue = world
+        .issues
+        .iter_mut()
+        .find(|i| i.node_id == "I_1")
+        .unwrap();
+    issue.updated_at = "2024-03-07T23:30:00Z".into();
+    issue.gql["state"] = json!("OPEN");
+    issue.gql["closedAt"] = Value::Null;
+    issue.gql["timelineItems"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(tl(
+            "ReopenedEvent",
+            "REE_1",
+            "2024-03-07T23:30:00Z",
+            user(ME),
+            json!({}),
+        ));
+    reserve(&server, &world).await;
+    let issues = world.issues.clone();
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .and(query_param_contains("q", format!("involves:{ME} is:issue")))
+        .respond_with(move |r: &wiremock::Request| {
+            let since = query_value(r, "updated:>=").expect("open update range");
+            let since: chrono::DateTime<chrono::FixedOffset> = since.parse().unwrap();
+            let items = issues
+                .iter()
+                .filter(|i| {
+                    i.updated_at
+                        .parse::<chrono::DateTime<chrono::FixedOffset>>()
+                        .unwrap()
+                        >= since
+                })
+                .map(|i| {
+                    search_issue(
+                        &i.owner,
+                        &i.name,
+                        i.number,
+                        &i.node_id,
+                        false,
+                        &i.updated_at,
+                    )
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(search_page(items))
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    let s = r.json();
+    assert_eq!(s["status"], "complete", "{s}");
+    assert_eq!(s["issues_found"], 1, "{s}");
+    assert_eq!(s["issues_fetched"], 1, "{s}");
+    let reqs = requests(&server).await;
+    let issue_searches: Vec<&wiremock::Request> = reqs
+        .iter()
+        .filter(|r| r.url.path() == "/search/issues")
+        .collect();
+    assert_eq!(issue_searches.len(), 4);
+    for r in issue_searches {
+        let start = query_value(r, "updated:>=").expect("open update range");
+        assert_eq!(start, "2024-03-07T23:00:00+00:00", "{}", r.url);
+        if let Some(merged) = query_value(r, "merged:>=") {
+            assert_eq!(merged, "2024-03-07T23:00:00+00:00", "{}", r.url);
+        }
+    }
+    let i = env.offline_json(&["issues"]).await.json();
+    let reopened = i["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["number"] == 5)
+        .unwrap();
+    assert_eq!(reopened["is_open"], true, "{i}");
+    assert_eq!(reopened["reopened_in_period"], 1, "{i}");
+
+    // The next incremental sync finds nothing new and changes no number.
+    let before: Vec<Value> = all_reports(&env).await;
+    let r = env
+        .run(&[
+            "sync",
+            "--since",
+            SINCE,
+            "--until",
+            "2024-03-11",
+            "--format",
+            "json",
+        ])
+        .await;
+    r.expect_code(0).assert_clean();
+    let s = r.json();
+    assert_eq!(s["pull_requests_fetched"], 0, "{s}");
+    assert_eq!(s["issues_fetched"], 0, "{s}");
+    assert_eq!(all_reports(&env).await, before);
+}
+
+/// Every report over the standard period, without sync times.
+async fn all_reports(env: &Env) -> Vec<Value> {
+    let mut out = Vec::new();
+    for cmd in REPORTS {
+        let r = env.offline_json(&[cmd]).await;
+        r.expect_code(0);
+        out.push(without_times(r.json()));
+    }
+    out
+}
+
 fn timeline_ids(r: &Value) -> Vec<String> {
     r["timeline"]
         .as_array()

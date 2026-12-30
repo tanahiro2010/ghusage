@@ -44,9 +44,15 @@ pub struct SyncOptions {
     pub full: bool,
     /// Current time used for freshness and coverage decisions.
     pub now: Timestamp,
-    /// How far before a missing range to start refetching, to catch data
-    /// GitHub indexed late.
+    /// How far before a missing range to start fetching commits again, to
+    /// catch commits GitHub indexed late.
     pub overlap: SignedDuration,
+    /// How far before a missing range to start the pull request and issue
+    /// searches again. These match the current update time, which moves on
+    /// with every change, so this only has to catch items GitHub indexed
+    /// late; whether a found item is fetched again depends on its update
+    /// time, not on this.
+    pub updated_overlap: SignedDuration,
     /// Open pull requests not refreshed for this long are refetched.
     pub recheck_open_after: SignedDuration,
     /// Number of pull requests/issues fetched concurrently.
@@ -68,6 +74,7 @@ impl SyncOptions {
             full: false,
             now,
             overlap: SignedDuration::from_secs(3 * 24 * 60 * 60),
+            updated_overlap: SignedDuration::from_secs(60 * 60),
             recheck_open_after: SignedDuration::from_secs(7 * 24 * 60 * 60),
             concurrency: 8,
             subject_is_viewer: true,

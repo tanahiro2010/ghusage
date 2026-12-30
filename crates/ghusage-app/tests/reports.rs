@@ -311,6 +311,51 @@ fn only_missing_ranges_are_fetched() {
 }
 
 #[test]
+fn pull_request_and_issue_searches_start_an_hour_before_the_missing_range() {
+    let period = Period::new(t(1, 0), t(20, 0)).unwrap();
+    let mut opts = SyncOptions::new(period, t(20, 0));
+    let covered = |kind| CoverageRecord {
+        kind,
+        start: t(1, 0),
+        end: t(10, 0),
+        status: CoverageStatus::Complete,
+        scope: "".into(),
+        description: String::new(),
+        reason: None,
+        recorded_at: t(10, 0),
+    };
+    let recs = vec![
+        covered(DataKind::Commits),
+        covered(DataKind::PullRequests),
+        covered(DataKind::Issues),
+    ];
+    let an_hour_before = Period::new(t(9, 23), t(20, 0)).unwrap();
+    assert_eq!(
+        ranges_to_fetch(&recs, DataKind::PullRequests, &opts),
+        vec![an_hour_before]
+    );
+    assert_eq!(
+        ranges_to_fetch(&recs, DataKind::Issues, &opts),
+        vec![an_hour_before]
+    );
+    // Commits are still searched again from three days before.
+    assert_eq!(
+        ranges_to_fetch(&recs, DataKind::Commits, &opts),
+        vec![Period::new(t(7, 0), t(20, 0)).unwrap()]
+    );
+    // Nothing covered yet, or `--full`: the whole period.
+    assert_eq!(
+        ranges_to_fetch(&recs[..1], DataKind::Issues, &opts),
+        vec![period]
+    );
+    opts.full = true;
+    assert_eq!(
+        ranges_to_fetch(&recs, DataKind::PullRequests, &opts),
+        vec![period]
+    );
+}
+
+#[test]
 fn commit_coverage_from_search_alone_is_synced_again() {
     let rec = |kind: DataKind, scope: CoverageScope| CoverageRecord {
         kind,
