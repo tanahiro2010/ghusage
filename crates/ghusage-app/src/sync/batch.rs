@@ -279,6 +279,22 @@ async fn run_inner(
     // waits for the repositories that pull request and issue search found.
     let (pr_repos_tx, pr_repos_rx) = tokio::sync::oneshot::channel();
     let (issue_repos_tx, issue_repos_rx) = tokio::sync::oneshot::channel();
+    let (queue, queued_prs) = futures::channel::mpsc::unbounded();
+    // Line counts start once the phases they depend on are done; each
+    // sender is dropped when its phase is.
+    let (commits_done_tx, commits_done) = tokio::sync::oneshot::channel::<()>();
+    let (prs_done_tx, prs_done) = tokio::sync::oneshot::channel::<()>();
+    let count_lines = match opts.line_counts {
+        LineCountFetch::Never => false,
+        LineCountFetch::FirstSync => shared.store.borrow().completed_sync_runs(&subject.login)? == 0,
+        LineCountFetch::Always => true,
+    };
+    let (search_queue, line_counts) = if count_lines {
+        let (tap, tapped) = futures::channel::mpsc::unbounded();
+        (tap, Some((tapped, queue)))
+    } else {
+        (queue, None)
+    };
     // Pull requests are fetched while the remaining searches run.
     //
     // A phase that fails (a search GitHub keeps refusing, or a rate limit
@@ -286,20 +302,21 @@ async fn run_inner(
     // phases go on; only errors that make every request fail, such as a
     // rejected token, stop the whole sync.
     let prs = async {
-        let (queue, queued_prs) = futures::channel::mpsc::unbounded();
+        let _done = prs_done_tx;
         let queued = Cell::new(0);
         // Pull requests queued before the search failed are still fetched.
+        // Boxed to keep the sync future small.
         let search = async {
             phase_result(
-                search_prs(
+                Box::pin(search_prs(
                     &shared,
                     &pr_ranges,
                     &pr_states,
                     stale_open,
                     pr_repos_tx,
-                    queue,
+                    search_queue,
                     &queued,
-                )
+                ))
                 .await,
             )
         };
@@ -320,6 +337,7 @@ async fn run_inner(
     // Commits: commit search plus the default branches of repositories the
     // subject pushed to or took part in through pull requests.
     let commits = async {
+        let _done = commits_done_tx;
         let synced = sync_commits(
             &shared,
             &commit_ranges,
@@ -341,7 +359,16 @@ async fn run_inner(
             Err(e) => phase_failed(&shared, &existing, DataKind::Issues, &e).await,
         }
     };
-    tokio::try_join!(prs, commits, issues)?;
+    let line_counts = async {
+        match line_counts {
+            // Boxed to keep the sync future small.
+            Some((tapped, queue)) => {
+                Box::pin(sync_line_counts(&shared, tapped, queue, commits_done, prs_done)).await
+            }
+            None => Ok(()),
+        }
+    };
+    tokio::try_join!(prs, commits, issues, line_counts)?;
 
     let mut report = shared.report.into_inner();
     report.api = client.stats();

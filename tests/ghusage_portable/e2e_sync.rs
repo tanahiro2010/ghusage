@@ -2554,6 +2554,137 @@ async fn a_rejected_token_while_fetching_line_counts_by_default_fails() {
         .assert_clean();
 }
 
+/// Answers line count queries as [`line_count_answer`] and records when
+/// each arrives and its query.
+struct LineCountArrivals {
+    at: std::sync::Arc<std::sync::Mutex<Vec<(std::time::Instant, String)>>>,
+}
+
+impl wiremock::Respond for LineCountArrivals {
+    fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+        let body = String::from_utf8_lossy(&req.body).into_owned();
+        self.at
+            .lock()
+            .unwrap()
+            .push((std::time::Instant::now(), body));
+        line_count_answer(req, &[])
+    }
+}
+
+/// [`World::base`] without the pull requests of acme/widget: my commit
+/// there (sha 1) is in no pull request, while me/dotfiles still has #3.
+fn world_with_a_repository_without_pull_requests() -> World {
+    let mut world = World::base();
+    world.prs.retain(|p| p.name == "dotfiles");
+    world
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn line_counts_of_repositories_without_pull_requests_do_not_wait_for_them() {
+    let world = world_with_a_repository_without_pull_requests();
+    let server = serve(&world).await;
+    let line_counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query CommitLineCounts"))
+        .respond_with(LineCountArrivals {
+            at: std::sync::Arc::clone(&line_counts),
+        })
+        .mount(&server)
+        .await;
+    // Pull request #3 answers only after 3 s.
+    let delay = std::time::Duration::from_secs(3);
+    let pr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query PullRequestDetail"))
+        .respond_with(Arrivals {
+            at: std::sync::Arc::clone(&pr),
+            response: ResponseTemplate::new(200)
+                .set_body_json(world.pr_body(&world.prs[0]))
+                .set_delay(delay),
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    let r = sync_in(&env, None, &[]).await;
+    r.expect_code(0).assert_clean();
+
+    let pr_asked = pr.lock().unwrap()[0];
+    let asked = line_counts.lock().unwrap().clone();
+    // The counts of acme/widget are asked for while #3 is still fetched.
+    assert!(
+        asked[0].0 + std::time::Duration::from_secs(1) < pr_asked + delay,
+        "line counts asked {:?} after the pull request",
+        asked[0].0 - pr_asked
+    );
+    assert!(asked[0].1.contains(&sha(1)), "{}", asked[0].1);
+    // No commit is asked for twice, and none is missed.
+    for n in [1, 3] {
+        let times = asked.iter().filter(|(_, q)| q.contains(&sha(n))).count();
+        assert_eq!(times, 1, "sha {n}");
+    }
+
+    // The same result as fetching them after the sync.
+    let s = r.json();
+    let reqs = requests(&server).await;
+    assert_eq!(s["api"]["requests"], reqs.len() as u64, "{s}");
+    let o = env.offline_json(&["overview"]).await.json();
+    let d = &o["metrics"]["diff_stats"];
+    assert_eq!(d["coverage"], "complete", "{d}");
+    let commits = d["commits"].as_u64().unwrap() - d["excluded"].as_u64().unwrap();
+    assert_eq!(
+        s["diff_stats"],
+        json!({ "commits": commits, "already_known": 0, "fetched": commits, "unavailable": 0 })
+    );
+    let after = Env::new(&server);
+    after
+        .sync(&["--no-diff-stats"])
+        .await
+        .expect_code(0)
+        .assert_clean();
+    let s = after.sync(&["--diff-stats"]).await.json();
+    assert_eq!(
+        s["diff_stats"],
+        json!({ "commits": commits, "already_known": 0, "fetched": commits, "unavailable": 0 })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn line_counts_failing_during_the_pull_request_phase_fail_as_before() {
+    let bad_credentials = ResponseTemplate::new(401).set_body_json(json!({
+        "message": "Bad credentials", "documentation_url": "https://docs.github.com/rest"
+    }));
+    for (answer, args, code) in [
+        (bad_credentials, &[][..], 3),
+        (ResponseTemplate::new(502), &[][..], 0),
+        (ResponseTemplate::new(502), &["--diff-stats"][..], 4),
+    ] {
+        let world = world_with_a_repository_without_pull_requests();
+        let server = serve(&world).await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("query CommitLineCounts"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let env = Env::new(&server);
+        let r = sync_in(&env, None, args).await;
+        r.expect_code(code).assert_clean();
+        if code == 0 {
+            assert!(r.stderr.contains("line counts not fetched"), "{}", r.stderr);
+            assert!(r.json()["diff_stats"].is_null(), "{}", r.stdout);
+        }
+        // Only the line counts failed: the sync itself is kept.
+        let o = env.offline_json(&["overview"]).await.json();
+        assert_eq!(o["metrics"]["diff_stats"]["coverage"], "unavailable");
+        for kind in ["commits", "pull_requests", "issues"] {
+            assert_eq!(coverage_status(&o, kind), "complete", "{kind}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_first_sync_leaves_the_next_one_first_and_a_partial_one_does_not() {
     let server = serve(&World::base()).await;
@@ -2752,6 +2883,96 @@ async fn pull_requests_found_are_fetched_while_another_search_waits() {
     assert_eq!(sync_result(&r), sync_result(&expected));
     for cmd in REPORTS {
         let a = unlimited.offline_json(&[cmd]).await;
+        let b = env.offline_json(&[cmd]).await;
+        a.expect_code(0);
+        b.expect_code(0);
+        assert_eq!(without_times(a.json()), without_times(b.json()), "{cmd}");
+    }
+}
+
+/// Pull requests on the first page of the `involves:` search are fetched
+/// before its last page is answered, each once, and the result is the same
+/// as with every result on one page.
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_requests_are_fetched_while_later_search_pages_load() {
+    let world = World::base();
+    let server = serve(&world).await;
+    let one_page = Env::new(&server);
+    let expected = one_page.sync(&[]).await;
+    expected.expect_code(0).assert_clean();
+
+    reserve(&server, &world).await;
+    let item =
+        |p: &PrFixture| search_issue(&p.owner, &p.name, p.number, &p.node_id, true, &p.updated_at);
+    let (first, rest) = world.prs.split_first().unwrap();
+    // A total over one page makes the later pages load at once.
+    let page = |items: Vec<Value>| json!({ "total_count": 150, "incomplete_results": false, "items": items });
+    let uri = server.uri();
+    let next = format!(
+        "<{uri}/search/issues?marker=pages&per_page=100&page=2>; rel=\"next\", <{uri}/search/issues?marker=pages&per_page=100&page=2>; rel=\"last\""
+    );
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .and(query_param_contains("q", format!("involves:{ME} is:pr")))
+        .and(query_param_is_missing("page"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(page(vec![item(first)]))
+                .insert_header("link", next.as_str()),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let delay = std::time::Duration::from_secs(2);
+    let last_page_at = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .and(query_param("marker", "pages"))
+        .and(query_param("page", "2"))
+        .respond_with(Arrivals {
+            at: std::sync::Arc::clone(&last_page_at),
+            response: ResponseTemplate::new(200)
+                .set_body_json(page(rest.iter().map(item).collect()))
+                .set_delay(delay),
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let detail_at = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("query PullRequestDetail"))
+        .and(body_partial_json(json!({
+            "variables": { "owner": first.owner, "name": first.name, "number": first.number }
+        })))
+        .respond_with(Arrivals {
+            at: std::sync::Arc::clone(&detail_at),
+            response: ResponseTemplate::new(200).set_body_json(world.pr_body(first)),
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let env = Env::new(&server);
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    let last_page_at = last_page_at.lock().unwrap().clone();
+    let detail_at = detail_at.lock().unwrap().clone();
+    assert_eq!(last_page_at.len(), 1);
+    assert_eq!(detail_at.len(), 1, "{} fetched once", first.number);
+    assert!(
+        detail_at[0] < last_page_at[0] + delay,
+        "fetching pull requests waited for the last search page"
+    );
+    let reqs = requests(&server).await;
+    for p in &world.prs {
+        assert_eq!(pr_detail_requests(&reqs, p.number), 1, "{}", p.number);
+    }
+    assert_eq!(pr_batch_requests(&reqs), 0);
+
+    assert_eq!(sync_result(&r), sync_result(&expected));
+    for cmd in REPORTS {
+        let a = one_page.offline_json(&[cmd]).await;
         let b = env.offline_json(&[cmd]).await;
         a.expect_code(0);
         b.expect_code(0);
