@@ -20,7 +20,7 @@ use ghusage_app::report::{self, QueryContext, ReportKind};
 use ghusage_app::session::{Session, SessionConfig};
 use ghusage_core::metrics::{CommitDateBasis, Dataset, Filter, VisibilityFilter};
 use ghusage_core::model::Subject;
-use ghusage_core::time::Zone;
+use ghusage_core::time::{Period, Zone, resolve_period};
 use ghusage_github::{Credentials, Secret, TokenSource};
 use ghusage_storage::{Store, WriteBatch};
 use ghusage_tui::app::{Screen, TimeRange};
@@ -328,6 +328,166 @@ fn changing_filter_or_timezone_does_not_reuse_a_dataset() {
     assert_eq!(loads.load(Ordering::Relaxed), initial + 2);
 }
 
+fn boundary_dataset() -> Dataset {
+    let mut events = Vec::new();
+    for (id, repository, at) in [
+        ("boundary-public", "R_public", "2026-11-20T16:00:00Z"),
+        ("boundary-private", "R_private", "2026-11-20T17:00:00Z"),
+        ("inside-public", "R_public", "2026-11-21T01:00:00Z"),
+        ("inside-private-1", "R_private", "2026-11-21T02:00:00Z"),
+        ("inside-private-2", "R_private", "2026-11-21T03:00:00Z"),
+        ("inside-private-3", "R_private", "2026-11-21T04:00:00Z"),
+    ] {
+        let mut e = event(
+            id,
+            ghusage_core::model::EventType::CommitAuthored,
+            alice(),
+            repository,
+            None,
+            utc(at),
+            ghusage_core::model::EventMeta::default(),
+        );
+        e.meta.set_sha(Some(id.into()));
+        events.push(e);
+    }
+    Dataset::new(
+        Subject {
+            id: Some("U1".into()),
+            login: "alice".into(),
+        },
+        true,
+        vec![
+            repo(
+                "R_public",
+                "alice",
+                "public",
+                ghusage_core::model::Visibility::Public,
+            ),
+            repo(
+                "R_private",
+                "alice",
+                "private",
+                ghusage_core::model::Visibility::Private,
+            ),
+        ],
+        vec![],
+        vec![],
+        vec![],
+        events,
+        vec![],
+    )
+}
+
+fn today(zone: &Zone) -> Period {
+    resolve_period(None, None, "today", zone, now()).unwrap()
+}
+
+const fn app_config(period: Period, zone: Zone, filter: Filter) -> ghusage_tui::app::AppConfig {
+    ghusage_tui::app::AppConfig {
+        period,
+        zone,
+        filter,
+        background_sync: false,
+    }
+}
+
+#[test]
+fn a_real_session_counts_each_timezone_and_filter_selection() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ghusage.db");
+        write_dataset(&db_path, &boundary_dataset());
+
+        let tokyo = zone();
+        let utc_zone = Zone::utc();
+        let tokyo_period = today(&tokyo);
+        let utc_period = today(&utc_zone);
+        let session = Session::open(offline_config(dir.path())).await.unwrap();
+        let mut app = ghusage_tui::app::App::inline(
+            Box::new(SessionSource::new(session)),
+            app_config(tokyo_period, tokyo.clone(), Filter::default()),
+            Box::new(now),
+        );
+
+        app.prepare();
+        assert!(app.settle(SETTLE));
+        assert_eq!(app.base_report().unwrap().metrics.commits, 6);
+        assert_eq!(app.dataset_loads(), 1);
+
+        app.zone = utc_zone.clone();
+        app.period = utc_period;
+        app.prepare();
+        assert!(app.settle(SETTLE));
+        assert_eq!(app.base_report().unwrap().metrics.commits, 4);
+        assert_eq!(app.dataset_loads(), 2);
+
+        app.filter_preset = ghusage_tui::app::FilterPreset::Public;
+        app.prepare();
+        assert!(app.settle(SETTLE));
+        assert_eq!(app.base_report().unwrap().metrics.commits, 1);
+        assert_eq!(app.dataset_loads(), 3);
+
+        app.zone = tokyo.clone();
+        app.period = tokyo_period;
+        app.prepare();
+        assert!(app.settle(SETTLE));
+        assert_eq!(app.base_report().unwrap().metrics.commits, 2);
+        assert_eq!(app.dataset_loads(), 4);
+    });
+}
+
+#[test]
+fn a_real_session_cli_and_tui_reports_match_warm_and_cold() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ghusage.db");
+        write_dataset(&db_path, &boundary_dataset());
+        let ctx = QueryContext {
+            period: today(&zone()),
+            zone: zone(),
+            filter: Filter::default(),
+            commit_basis: CommitDateBasis::default(),
+            redact_private: false,
+            synced_at: None,
+        };
+
+        let cli_session = Session::open(offline_config(dir.path())).await.unwrap();
+        let cli_data = cli_session.dataset(Some(ctx.period)).unwrap();
+        let cli_report = report::build_owned(cli_data, &ctx, ReportKind::Overview);
+
+        let warm_session = Session::open(offline_config(dir.path())).await.unwrap();
+        warm_session
+            .dataset_for(Some(ctx.period), &ctx.zone, &ctx.filter)
+            .unwrap();
+        let mut warm = ghusage_tui::app::App::inline(
+            Box::new(SessionSource::new(warm_session)),
+            app_config(ctx.period, ctx.zone.clone(), ctx.filter.clone()),
+            Box::new(now),
+        );
+        warm.prepare();
+        assert!(warm.settle(SETTLE));
+
+        let cold_session = Session::open(offline_config(dir.path())).await.unwrap();
+        let mut cold = ghusage_tui::app::App::inline(
+            Box::new(SessionSource::new(cold_session)),
+            app_config(ctx.period, ctx.zone.clone(), ctx.filter.clone()),
+            Box::new(now),
+        );
+        cold.prepare();
+        assert!(cold.settle(SETTLE));
+
+        let warm_report = warm.base_report().unwrap();
+        let cold_report = cold.base_report().unwrap();
+        assert_eq!(warm_report.metrics, cli_report.metrics);
+        assert_eq!(cold_report.metrics, cli_report.metrics);
+        assert_eq!(warm_report.metrics, cold_report.metrics);
+        assert_eq!(warm.dataset_loads(), 1);
+        assert_eq!(cold.dataset_loads(), 1);
+    });
+}
+
 fn write_dataset(path: &Path, data: &Dataset) {
     let mut store = Store::open(path).unwrap();
     store
@@ -482,7 +642,7 @@ fn search_commit(when: jiff::Timestamp) -> serde_json::Value {
     })
 }
 
-async fn mount_sync_server(server: &MockServer, period: ghusage_core::time::Period) {
+async fn mount_sync_server(server: &MockServer, period: Period) {
     Mock::given(method("GET"))
         .and(path("/users/alice"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
