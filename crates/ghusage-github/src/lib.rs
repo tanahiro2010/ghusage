@@ -391,6 +391,18 @@ pub struct PushedRepository {
     pub pushed_at: Option<Timestamp>,
 }
 
+/// Repositories a commit search covers, by whether the commit author owns
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitSearchScope {
+    /// Every repository.
+    All,
+    /// Repositories the author does not own (`-user:`).
+    OthersRepositories,
+    /// Repositories the author owns (`user:`).
+    OwnRepositories,
+}
+
 /// Distinguishes search results representing issues from pull requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueKind {
@@ -691,7 +703,19 @@ impl GitHubClient {
         period: Period,
         public_only: bool,
     ) -> Result<Fetched<Vec<CommitRecord>>, ApiError> {
-        search::commits(&self.transport, author_login, period, public_only).await
+        self.search_commits_in(author_login, period, public_only, CommitSearchScope::All)
+            .await
+    }
+
+    /// [`Self::search_commits`] limited to the repositories of `scope`.
+    pub async fn search_commits_in(
+        &self,
+        author_login: &str,
+        period: Period,
+        public_only: bool,
+        scope: CommitSearchScope,
+    ) -> Result<Fetched<Vec<CommitRecord>>, ApiError> {
+        search::commits(&self.transport, author_login, period, public_only, scope).await
     }
 
     /// Repositories pushed to at or after `pushed_since`, newest push first.

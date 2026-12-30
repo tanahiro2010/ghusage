@@ -2992,7 +2992,13 @@ async fn repositories_in_the_repository_list_are_not_looked_up() {
         name: "scratch".into(),
         gql: gql_repo("R_scratch", user(ME), "scratch", "PUBLIC", "ADMIN"),
         listed: listed_repo(&rest, "admin", "2024-03-07T12:00:00Z"),
-        default_branch: vec![],
+        default_branch: vec![list_commit(
+            &rest,
+            &sha(70),
+            Some((ME, ME_ID, "User")),
+            "2024-03-07T12:00:00Z",
+            1,
+        )],
         rest,
     });
     let server = serve(&world).await;
@@ -3690,4 +3696,128 @@ async fn an_unreadable_api_budget_is_an_invalid_argument() {
         r.all_output()
     );
     assert!(requests(&server).await.is_empty());
+}
+
+/// The `q` of every commit search request.
+fn commit_search_queries(reqs: &[wiremock::Request]) -> Vec<String> {
+    reqs.iter()
+        .filter(|r| r.url.path() == "/search/commits")
+        .map(search_query)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_in_my_repositories_come_from_their_default_branches_once() {
+    // me/dotfiles is in my repository list, so commit search leaves it out
+    // and its commits sha 2 and 3 come from its default branch.
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    let r = env.sync(&[]).await;
+    r.expect_code(0).assert_clean();
+    assert_eq!(r.json()["status"], "complete");
+    let queries = commit_search_queries(&requests(&server).await);
+    assert_ne!(queries, Vec::<String>::new());
+    for q in &queries {
+        assert!(q.contains(&format!(" -user:{ME}")), "{q}");
+    }
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"]["commits"], 6);
+    assert_eq!(coverage_status(&o, "commits"), "complete");
+    let day = |date: &str| bucket(&o, date)["summary"]["commits"].clone();
+    // 03-05: sha 2 (me/dotfiles) and the pull request commit sha 12.
+    assert_eq!(day("2024-03-05"), 2);
+    assert_eq!(day("2024-03-07"), 1);
+
+    // Syncing again changes nothing.
+    env.sync(&["--full"]).await.expect_code(0).assert_clean();
+    let again = env.offline_json(&["overview"]).await.json();
+    assert_eq!(again["metrics"], o["metrics"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn my_repositories_are_searched_when_the_repository_list_fails() {
+    let world = World::base();
+    let listed = serve(&world).await;
+    let complete = Env::new(&listed);
+    complete.sync(&[]).await.expect_code(0).assert_clean();
+    let expected = complete.offline_json(&["overview"]).await.json();
+
+    let server = serve(&world).await;
+    Mock::given(method("GET"))
+        .and(path("/user/repos"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(4);
+    let queries = commit_search_queries(&requests(&server).await);
+    assert!(
+        queries.iter().any(|q| q.contains(&format!(" user:{ME}"))),
+        "{queries:?}"
+    );
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"], expected["metrics"]);
+    assert_eq!(coverage_status(&o, "commits"), "partial");
+    assert!(
+        coverage_reasons(&o, "commits")
+            .iter()
+            .any(|r| r.contains("repository list failed")),
+        "{o}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn my_repositories_are_searched_when_listing_one_of_them_fails() {
+    let world = World::base();
+    let listed = serve(&world).await;
+    let complete = Env::new(&listed);
+    complete.sync(&[]).await.expect_code(0).assert_clean();
+    let expected = complete.offline_json(&["overview"]).await.json();
+
+    let server = serve(&world).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/{ME}/dotfiles/commits")))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(4);
+    let queries = commit_search_queries(&requests(&server).await);
+    assert!(
+        queries.iter().any(|q| q.contains(&format!(" user:{ME}"))),
+        "{queries:?}"
+    );
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"], expected["metrics"]);
+    assert_eq!(coverage_status(&o, "commits"), "partial");
+    assert!(
+        coverage_reasons(&o, "commits")
+            .iter()
+            .any(|r| r.contains("listing commits failed")),
+        "{o}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn my_repositories_are_not_searched_again_when_their_listings_succeed() {
+    // Listing acme/widget, which I do not own, fails: commit search
+    // already covers it, so my own repositories are not searched.
+    let server = serve(&World::base()).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widget/commits"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(4);
+    let queries = commit_search_queries(&requests(&server).await);
+    assert!(
+        !queries.iter().any(|q| q.contains(&format!(" user:{ME}"))),
+        "{queries:?}"
+    );
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"]["commits"], 6);
 }
