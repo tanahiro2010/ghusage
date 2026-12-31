@@ -67,7 +67,7 @@ pub struct Session {
     line_counts: sync::LineCountFetch,
     /// Dataset cache keyed by every selection that can affect a report. It is
     /// cleared before any operation that may write to the store.
-    dataset_cache: RefCell<Option<(DatasetCacheKey, Dataset)>>,
+    dataset_cache: RefCell<Option<(DatasetCacheKey, Arc<Dataset>)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -857,7 +857,7 @@ impl Session {
     }
 
     /// Loads the dataset for a period (or everything).
-    pub fn dataset(&self, period: Option<Period>) -> Result<Dataset> {
+    pub fn dataset(&self, period: Option<Period>) -> Result<Arc<Dataset>> {
         self.dataset_for(period, &Zone::utc(), &Filter::default())
     }
 
@@ -867,7 +867,7 @@ impl Session {
         period: Option<Period>,
         zone: &Zone,
         filter: &Filter,
-    ) -> Result<Dataset> {
+    ) -> Result<Arc<Dataset>> {
         let key = DatasetCacheKey {
             account_id: self.subject.id.clone(),
             account_login: self.subject.login.clone(),
@@ -880,7 +880,7 @@ impl Session {
         if let Some((cached_key, ds)) = self.dataset_cache.borrow().as_ref()
             && *cached_key == key
         {
-            return Ok(ds.clone());
+            return Ok(Arc::clone(ds));
         }
         let mut ds = self
             .store
@@ -890,8 +890,22 @@ impl Session {
         if self.config.public_only {
             restrict_public(&mut ds);
         }
-        *self.dataset_cache.borrow_mut() = Some((key, ds.clone()));
+        let ds = Arc::new(ds);
+        *self.dataset_cache.borrow_mut() = Some((key, Arc::clone(&ds)));
         Ok(ds)
+    }
+
+    /// Loads a dataset the caller keeps. The session gives up its cached
+    /// copy, so only one dataset stays in memory.
+    pub fn take_dataset_for(
+        &self,
+        period: Option<Period>,
+        zone: &Zone,
+        filter: &Filter,
+    ) -> Result<Dataset> {
+        let ds = self.dataset_for(period, zone, filter)?;
+        self.invalidate_dataset_cache();
+        Ok(Arc::unwrap_or_clone(ds))
     }
 
     /// Drops the in-session dataset cache after an external or local store

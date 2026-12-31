@@ -113,7 +113,7 @@ impl SessionSource {
 impl DataSource for SessionSource {
     fn dataset(&self, ctx: &QueryContext) -> Result<Dataset, String> {
         self.session
-            .dataset_for(Some(ctx.period), &ctx.zone, &ctx.filter)
+            .take_dataset_for(Some(ctx.period), &ctx.zone, &ctx.filter)
             .map_err(|e| e.to_string())
     }
 
