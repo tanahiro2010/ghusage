@@ -67,3 +67,5 @@ ghusage ghusage_portable e2e_reports::no_cache_reports_match_cached_reports_and_
 # A second process holding the sync lock, and terminal control characters.
 ghusage ghusage_portable e2e_sync::a_report_during_another_sync_still_shows_the_cache
 ghusage ghusage_portable e2e_sync::untrusted_text_is_sanitized_in_tables_and_escaped_in_json
+# Whether the terminal UI opens when stdout is not a terminal.
+ghusage ghusage_portable e2e_consent::tui_checks_the_account_before_the_screen_opens

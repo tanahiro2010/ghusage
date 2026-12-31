@@ -363,7 +363,10 @@ async fn tui_checks_the_account_before_the_screen_opens() {
 
     // Without a terminal the screen cannot open, but the account check comes
     // first and is not answered, so nothing is synced.
-    let r = run_without_permission(&env, &["tui", "--since", SINCE, "--until", UNTIL]).await;
+    let tui = without_permission(&env, &["tui", "--since", SINCE, "--until", UNTIL]);
+    let r = env
+        .run_command_within(tui, std::time::Duration::from_secs(60))
+        .await;
     r.assert_clean();
     assert!(r.stderr.contains("given for someone"), "{}", r.stderr);
     assert!(r.stderr.contains("showing cached data"), "{}", r.stderr);

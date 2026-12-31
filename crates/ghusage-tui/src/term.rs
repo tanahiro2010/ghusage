@@ -1,7 +1,7 @@
 //! Terminal setup and restoration, and opening URLs in a browser.
 
 use std::cell::Cell;
-use std::io::{self, Stdout, Write};
+use std::io::{self, IsTerminal, Stdout, Write};
 use std::sync::Arc;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -79,6 +79,13 @@ pub fn panic_restore_count() -> usize {
 
 /// Switches to raw mode and the alternate screen.
 pub fn enter() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
+    // The screen is drawn to stdout, but crossterm reads keys from the
+    // console (`CONIN$` on Windows, `/dev/tty` on Unix) even when stdio is
+    // redirected, so without this check the UI could open and wait for keys
+    // that never come.
+    if !io::stdout().is_terminal() {
+        return Err(io::Error::other("standard output is not a terminal"));
+    }
     enable_raw_mode()?;
     let mut out = io::stdout();
     if let Err(e) = execute!(out, EnterAlternateScreen) {
