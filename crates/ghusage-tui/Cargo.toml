@@ -14,8 +14,8 @@ workspace = true
 
 [dependencies]
 jiff = { version = "1.0.2", features = ["serde"] }
-ghusage-app = { version = "0.4.0", path = "../ghusage-app" }
-ghusage-core = { version = "0.4.0", path = "../ghusage-core" }
+ghusage-app = { version = "0.5.0", path = "../ghusage-app" }
+ghusage-core = { version = "0.5.0", path = "../ghusage-core" }
 ratatui = "0.30"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync"] }
@@ -24,8 +24,8 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync"] }
 signal-hook = "0.4.6"
 
 [dev-dependencies]
-ghusage-storage = { version = "0.4.0", path = "../ghusage-storage" }
-ghusage-github = { version = "0.4.0", path = "../ghusage-github" }
+ghusage-storage = { version = "0.5.0", path = "../ghusage-storage" }
+ghusage-github = { version = "0.5.0", path = "../ghusage-github" }
 tempfile = "3.27.0"
 serde_json = "1.0.154"
 wiremock = "0.6.5"
