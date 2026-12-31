@@ -242,7 +242,7 @@ where
 {
     let mut acc = SummaryAccumulator::default();
     for event in events {
-        acc.observe(ds, event, days, basis);
+        acc.observe(ds, event, days.local_date(event_time(event, basis)), basis);
     }
     acc.finish()
 }
@@ -263,7 +263,7 @@ impl<'a> SummaryAccumulator<'a> {
         &mut self,
         ds: &Dataset,
         event: &'a ActivityEvent,
-        days: &DayIndex,
+        date: Date,
         basis: CommitDateBasis,
     ) {
         let event_type = event.event_type;
@@ -275,7 +275,7 @@ impl<'a> SummaryAccumulator<'a> {
             }
         }
         if by_subject && !event_type.is_automation() {
-            self.days.insert(days.local_date(event_time(event, basis)));
+            self.days.insert(date);
             self.summary.last_activity = self
                 .summary
                 .last_activity

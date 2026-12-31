@@ -31,15 +31,16 @@ pub fn report_aggregates(ds: &Dataset, opts: &Options, gran: Granularity) -> Rep
     let days = DayIndex::new(&opts.zone, opts.period);
 
     for event in selected(ds, opts) {
-        summary.observe(ds, event, &days, opts.commit_basis);
+        let date = days.local_date(event_time(event, opts.commit_basis));
+        summary.observe(ds, event, date, opts.commit_basis);
         by_date
-            .entry(days.bucket_key(event_time(event, opts.commit_basis), gran))
+            .entry(gran.bucket_start(date))
             .or_default()
-            .observe(ds, event, &days, opts.commit_basis);
+            .observe(ds, event, date, opts.commit_basis);
         by_repo
             .entry(event.repository_id.as_str())
             .or_default()
-            .observe(ds, event, &days, opts.commit_basis);
+            .observe(ds, event, date, opts.commit_basis);
         if !event.event_type.is_automation()
             && let Some(pr_id) = event.parent_pr_id.as_deref()
         {
@@ -115,9 +116,10 @@ pub fn breakdown(ds: &Dataset, opts: &Options, gran: Granularity) -> Vec<BucketS
     let mut per: BTreeMap<Date, SummaryAccumulator<'_>> = BTreeMap::new();
     let days = DayIndex::new(&opts.zone, opts.period);
     for e in selected(ds, opts) {
-        per.entry(days.bucket_key(event_time(e, opts.commit_basis), gran))
+        let date = days.local_date(event_time(e, opts.commit_basis));
+        per.entry(gran.bucket_start(date))
             .or_default()
-            .observe(ds, e, &days, opts.commit_basis);
+            .observe(ds, e, date, opts.commit_basis);
     }
     bs.into_iter()
         .map(|b| {

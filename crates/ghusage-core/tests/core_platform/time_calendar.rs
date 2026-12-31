@@ -471,23 +471,3 @@ fn day_index_matches_local_date_every_hour_and_around_every_day_start() {
         }
     }
 }
-
-#[test]
-fn day_index_matches_bucket_key_in_a_fold_across_midnight() {
-    let z = zone("America/St_Johns");
-    let period = Period::new(utc("2010-11-01T00:00:00Z"), utc("2010-11-10T00:00:00Z")).unwrap();
-    let index = DayIndex::new(&z, period);
-    for t in [
-        "2010-11-07T02:30:30Z",
-        "2010-11-07T03:00:00Z",
-        "2010-11-07T12:00:00Z",
-    ] {
-        for g in [Granularity::Day, Granularity::Week, Granularity::Month] {
-            assert_eq!(
-                index.bucket_key(utc(t), g),
-                bucket_key(utc(t), &z, g),
-                "{t}"
-            );
-        }
-    }
-}

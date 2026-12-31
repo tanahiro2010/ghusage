@@ -229,12 +229,6 @@ impl DayIndex {
         }
         self.dates[i - 1]
     }
-
-    /// Returns the same calendar bucket key as [`bucket_key`].
-    #[must_use]
-    pub fn bucket_key(&self, t: Timestamp, gran: Granularity) -> Date {
-        gran.bucket_start(self.local_date(t))
-    }
 }
 
 /// Calendar unit used to partition a period into report buckets.
