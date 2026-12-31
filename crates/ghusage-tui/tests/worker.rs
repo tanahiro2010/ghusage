@@ -10,9 +10,8 @@ mod common;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use common::*;
 use ghusage_app::commit::{self, CommitTarget};
@@ -140,17 +139,25 @@ fn ui_responds_and_shows_a_placeholder_while_a_report_is_computed() {
     assert!(text.contains("Computing…"), "{text}");
     assert!(text.contains("⧗ computing"), "{text}");
 
+    // The report cannot finish until the gate opens, so a key that waited for
+    // it would hang. The watchdog opens the gate to turn a hang into a failure.
+    let (finished, watch) = mpsc::channel::<()>();
+    let open = gate.open.clone();
+    let watchdog = std::thread::spawn(move || {
+        let fired = watch.recv_timeout(SETTLE) == Err(RecvTimeoutError::Timeout);
+        if fired {
+            let _ = open.send(());
+        }
+        fired
+    });
     for k in ['3', '4', 'j', '?', '?', '8', '2'] {
-        let t = Instant::now();
         app.handle_key(key(k));
         app.poll_results();
         drop(render(&app, 120, 30));
-        assert!(
-            t.elapsed() < Duration::from_millis(50),
-            "key {k} took {:?}",
-            t.elapsed()
-        );
+        assert!(app.is_computing(), "key {k} waited for the report");
     }
+    finished.send(()).unwrap();
+    assert!(!watchdog.join().unwrap(), "the UI waited for the report");
     assert_eq!(app.screen, Screen::Overview);
 
     gate.open.send(()).unwrap();
