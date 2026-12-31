@@ -723,7 +723,6 @@ async fn report_cmd(
     details: bool,
 ) -> Result<i32> {
     let (s, period, withheld) = prepared_session(g, period(g, cmd, &zone)?, zone.clone()).await?;
-    let ds = s.dataset(Some(period))?;
     let ctx = QueryContext {
         period,
         zone,
@@ -732,6 +731,7 @@ async fn report_cmd(
         redact_private: g.format != Format::Table && !g.include_private,
         synced_at: s.last_synced_at()?,
     };
+    let ds = s.take_dataset_for(Some(period), &ctx.zone, &ctx.filter)?;
     let r = report::build_owned(ds, &ctx, kind);
     let out = match g.format {
         Format::Table => {

@@ -461,7 +461,9 @@ fn a_real_session_cli_and_tui_reports_match_warm_and_cold() {
         };
 
         let cli_session = Session::open(offline_config(dir.path())).await.unwrap();
-        let cli_data = cli_session.dataset(Some(ctx.period)).unwrap();
+        let cli_data = cli_session
+            .take_dataset_for(Some(ctx.period), &ctx.zone, &ctx.filter)
+            .unwrap();
         let cli_report = report::build_owned(cli_data, &ctx, ReportKind::Overview);
 
         let warm_session = Session::open(offline_config(dir.path())).await.unwrap();
@@ -492,6 +494,35 @@ fn a_real_session_cli_and_tui_reports_match_warm_and_cold() {
         assert_eq!(warm_report.metrics, cold_report.metrics);
         assert_eq!(warm.dataset_loads(), 1);
         assert_eq!(cold.dataset_loads(), 1);
+    });
+}
+
+#[test]
+fn a_taken_dataset_is_the_cached_one_not_a_copy() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        write_dataset(&dir.path().join("ghusage.db"), &dataset());
+        let session = Session::open(offline_config(dir.path())).await.unwrap();
+        let ctx = context(Filter::default());
+
+        let cached = session
+            .dataset_for(Some(ctx.period), &ctx.zone, &ctx.filter)
+            .unwrap();
+        assert_ne!(cached.events.len(), 0);
+        let events = cached.events.as_ptr();
+        drop(cached);
+
+        let taken = session
+            .take_dataset_for(Some(ctx.period), &ctx.zone, &ctx.filter)
+            .unwrap();
+        assert_eq!(taken.events.as_ptr(), events);
+
+        let reloaded = session
+            .dataset_for(Some(ctx.period), &ctx.zone, &ctx.filter)
+            .unwrap();
+        assert_eq!(Arc::strong_count(&reloaded), 2);
+        assert_eq!(reloaded.events, taken.events);
     });
 }
 
