@@ -1,5 +1,29 @@
 # Changelog
 
+## [v0.5.0](https://github.com/tanahiro2010/ghusage/compare/v0.4.0...v0.5.0) - 2026-12-31
+
+- ci(release): publish the packages built for the tag by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/136
+- ci(release): publish the platform packages in parallel by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/138
+- feat(app): store sync consent per API host and authentication source by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/148
+- fix(core): count instants in a fold across midnight on the day that contains them by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/149
+- fix(core): keep truncated text within its width with emoji presentation selectors by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/150
+- perf(github): send search requests one at a time by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/151
+- feat!: ask for consent before the first GitHub API request by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/152
+- feat(github): keep a rate limit reserve and add an API budget by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/153
+- feat(sync)!: ask before a large sync and report what a sync used by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/154
+- docs: describe consent, rate limit care and upgrading scripts by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/155
+- fix(github): pace only the limited resource after a secondary rate limit by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/159
+- fix(github): show the GraphQL quota that GraphQL reports by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/160
+- perf(sync): send pull request searches first and without waiting for other requests by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/161
+- perf(github): pause only searches after a secondary limit on a search by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/166
+- perf(sync): leave the user's own repositories out of commit search by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/167
+- perf(sync): search pull requests and issues again only from an hour before by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/168
+- perf(sync): fetch commit line counts while pull requests are fetched by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/169
+- perf(sync): fetch pull requests as each involves search page arrives by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/173
+- perf(tui): reuse report datasets between views by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/175
+- test(tui): check responsiveness without a wall-clock limit by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/185
+- fix(tui): refuse to open the screen when stdout is not a terminal by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/187
+
 ## [v0.4.0](https://github.com/tanahiro2010/ghusage/compare/v0.3.0...v0.4.0) - 2026-12-28
 
 - docs: add japanese contribute guideline by @T-b-t-nchos in https://github.com/tanahiro2010/ghusage/pull/97
