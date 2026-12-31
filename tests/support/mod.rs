@@ -155,6 +155,47 @@ impl Env {
             .unwrap()
     }
 
+    /// Runs a command that must exit by itself within `limit`; otherwise
+    /// the process is killed and the test fails instead of hanging.
+    pub(crate) async fn run_command_within(&self, mut c: Command, limit: Duration) -> Run {
+        tokio::task::spawn_blocking(move || {
+            let mut child = c
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let read = |mut pipe: Box<dyn std::io::Read + Send>| {
+                std::thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    pipe.read_to_end(&mut bytes).unwrap();
+                    bytes
+                })
+            };
+            let stdout = read(Box::new(child.stdout.take().unwrap()));
+            let stderr = read(Box::new(child.stderr.take().unwrap()));
+            let start = std::time::Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if start.elapsed() > limit {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    let stderr = String::from_utf8_lossy(&stderr.join().unwrap()).into_owned();
+                    panic!("{c:?} was still running after {limit:?}\nstderr: {stderr}");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            Run::from_output(Output {
+                status,
+                stdout: stdout.join().unwrap(),
+                stderr: stderr.join().unwrap(),
+            })
+        })
+        .await
+        .unwrap()
+    }
+
     /// Runs `ghusage` to completion on a blocking thread.
     pub(crate) async fn run(&self, args: &[&str]) -> Run {
         let mut c = self.command(args);
