@@ -67,25 +67,38 @@ function testFlags(targets) {
   return targets.flatMap((t) => ["--test", t]);
 }
 
-// The cargo invocations that run the platform-dependent tests: one build of
-// every target needed, the unit tests and unlisted targets in full, and the
-// named tests of listed targets.
+// The cargo-nextest invocations that run the platform-dependent tests: the
+// unit tests and unlisted targets in full, and the named tests of listed
+// targets. Only the targets needed are built. The timing-sensitive tests
+// (.config/nextest.toml) run in a second pass, after the others.
 function commands(p) {
-  const all = ["--lib", "--bins", ...testFlags(p.everywhere), ...testFlags(p.mixedTargets)];
-  const cmds = [["test", "--workspace", ...all, "--no-run"]];
-  cmds.push(["test", "--workspace", "--lib", "--bins", ...testFlags(p.everywhere), "--no-fail-fast"]);
-  if (p.mixedTests.length > 0) {
-    cmds.push([
-      "test",
-      "--workspace",
-      ...testFlags(p.mixedTargets),
-      "--no-fail-fast",
-      "--",
-      "--exact",
-      ...p.mixedTests,
-    ]);
+  const anyOf = (matcher, names) => names.map((n) => `${matcher}(=${n})`).join(" | ");
+  const filters = ["kind(lib)", "kind(bin)"];
+  if (p.everywhere.length > 0) {
+    filters.push(`(kind(test) & (${anyOf("binary", p.everywhere)}))`);
   }
-  return cmds;
+  if (p.mixedTests.length > 0) {
+    filters.push(
+      `(kind(test) & (${anyOf("binary", p.mixedTargets)}) & (${anyOf("test", p.mixedTests)}))`,
+    );
+  }
+  const run = [
+    "nextest",
+    "run",
+    "--workspace",
+    "--lib",
+    "--bins",
+    ...testFlags(p.everywhere),
+    ...testFlags(p.mixedTargets),
+    "--profile",
+    "ci",
+    "-E",
+  ];
+  const filter = filters.join(" | ");
+  return [
+    [...run, `(${filter}) & not group(timing)`],
+    [...run, `(${filter}) & group(timing)`],
+  ];
 }
 
 // Names printed by `cargo test -- --list` (`<name>: test`).
@@ -131,16 +144,9 @@ function main(mode) {
   if (mode === "run") {
     console.log(`Test targets run on every OS: ${p.everywhere.join(", ")}`);
     console.log(`Tests of platform-independent targets run on every OS: ${p.mixedTests.join(", ")}`);
-    let failed = false;
-    for (const args of commands(p)) {
-      const r = cargo(args);
-      if (r.status !== 0) {
-        failed = true;
-        // Nothing can run without a build.
-        if (args.includes("--no-run")) break;
-      }
-    }
-    process.exit(failed ? 1 : 0);
+    // Both passes run even when the first fails, to report every failure.
+    const statuses = commands(p).map((args) => cargo(args).status);
+    process.exit(statuses.every((status) => status === 0) ? 0 : 1);
   }
   if (mode === "check") {
     // Every named test must exist, or it would silently stop running.

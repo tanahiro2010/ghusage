@@ -58,20 +58,25 @@ test("entries for targets that do not exist are errors", () => {
   assert.deepEqual(p.errors, ["core gone is not a test target of the workspace"]);
 });
 
-test("builds once, then runs unit tests, unlisted targets and named tests", () => {
+test("runs unit tests, unlisted targets and named tests, timing-sensitive ones last", () => {
   const p = plan(parseManifest("core scenarios\ncore scenarios dst_day\napp reports\n"), targets);
+  const run = ["nextest", "run", "--workspace", "--lib", "--bins", "--test", "properties",
+    "--test", "store", "--test", "scenarios", "--profile", "ci", "-E"];
+  const filter = "kind(lib) | kind(bin) | (kind(test) & (binary(=properties) | binary(=store)))"
+    + " | (kind(test) & (binary(=scenarios)) & (test(=dst_day)))";
   assert.deepEqual(commands(p), [
-    ["test", "--workspace", "--lib", "--bins", "--test", "properties", "--test", "store",
-      "--test", "scenarios", "--no-run"],
-    ["test", "--workspace", "--lib", "--bins", "--test", "properties", "--test", "store",
-      "--no-fail-fast"],
-    ["test", "--workspace", "--test", "scenarios", "--no-fail-fast", "--", "--exact", "dst_day"],
+    [...run, `(${filter}) & not group(timing)`],
+    [...run, `(${filter}) & group(timing)`],
   ]);
 });
 
-test("without named tests no filtered run is added", () => {
+test("without named tests the filter selects only whole targets", () => {
   const p = plan(parseManifest("app reports\n"), targets);
-  assert.equal(commands(p).length, 2);
+  assert.equal(
+    commands(p)[0].at(-1),
+    "(kind(lib) | kind(bin) | (kind(test) & (binary(=properties) | binary(=scenarios) | binary(=store))))"
+      + " & not group(timing)",
+  );
 });
 
 test("reads test names from cargo test --list output", () => {
