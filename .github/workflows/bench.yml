@@ -63,27 +63,94 @@ jobs:
       # reuse the other side's build of the workspace crates.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
+          # The repository cache is size-limited, so only dev and the release
+          # pull requests save their build.
+          save-if: ${{ github.ref == 'refs/heads/dev' || startsWith(github.head_ref, 'tagpr-from-') }}
           workspaces: |
             . -> target
             .bench-base -> target
       - name: Keep Criterion results out of the cached target directory
         run: echo "CRITERION_HOME=$RUNNER_TEMP/criterion" >> "$GITHUB_ENV"
 
+      # The bench binaries are built once per side and then run directly, so
+      # a cache hit runs exactly the binaries the first run built.
+      - id: bin
+        name: Locate the bench binaries
+        run: |
+          echo "BENCH_BIN=$RUNNER_TEMP/bench-bin" >> "$GITHUB_ENV"
+          echo "base-sha=$(git -C .bench-base rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - id: base-cache
+        name: Restore the base bench binaries
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/bench-bin/base
+          key: bench-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.bin.outputs.rustc }}-${{ steps.bin.outputs.base-sha }}
+      - name: Build the bench binaries
+        env:
+          BUILD_BASE: ${{ steps.base-cache.outputs.cache-hit != 'true' }}
+        run: |
+          # Copies the aggregation and latency bench executables of one
+          # checkout to $BENCH_BIN/<side> with a checksum manifest.
+          build_side() {
+            local side=$1 dir=$2 out="$BENCH_BIN/$1"
+            (cd "$dir" && cargo bench --no-run --bench aggregation --bench latency \
+              --message-format=json-render-diagnostics) > "$RUNNER_TEMP/build-$side.json"
+            mkdir -p "$out"
+            jq -r 'select(.reason == "compiler-artifact" and .executable != null
+                     and (.target.kind | index("bench")))
+                   | "\(.target.name)\t\(.executable)"' "$RUNNER_TEMP/build-$side.json" |
+              while IFS=$'\t' read -r name exe; do cp "$exe" "$out/$name"; done
+            (cd "$out" && test -x aggregation && test -x latency \
+              && sha256sum aggregation latency > SHA256SUMS)
+          }
+          pids=()
+          if [ "$BUILD_BASE" = true ]; then
+            build_side base .bench-base 2> "$RUNNER_TEMP/build-base.log" &
+            pids+=("base:$!")
+          fi
+          build_side head . 2> "$RUNNER_TEMP/build-head.log" &
+          pids+=("head:$!")
+          status=0
+          for entry in "${pids[@]}"; do
+            side=${entry%%:*}
+            if ! wait "${entry#*:}"; then
+              echo "::error::building the $side bench binaries failed"
+              status=1
+            fi
+            echo "::group::$side build log"
+            cat "$RUNNER_TEMP/build-$side.log"
+            echo "::endgroup::"
+          done
+          exit "$status"
+      - name: Save the base bench binaries
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/bench-bin/base
+          key: ${{ steps.base-cache.outputs.cache-primary-key }}
+      - name: Verify the bench binaries
+        run: |
+          (cd "$BENCH_BIN/base" && sha256sum -c SHA256SUMS)
+          (cd "$BENCH_BIN/head" && sha256sum -c SHA256SUMS)
+
+      # The binaries run from their checkout with the `--bench` flag, as
+      # `cargo bench` runs them, with the same Criterion settings as before.
       - name: Benchmark the base
         working-directory: .bench-base
         run: |
           # shellcheck disable=SC2086
-          cargo bench --bench aggregation -- $CRITERION_ARGS --save-baseline base
+          "$BENCH_BIN/base/aggregation" --bench $CRITERION_ARGS --save-baseline base
           # The latency bench exits non-zero when a percentile misses its
           # target; the report shows that, so keep going.
-          cargo bench --bench latency > "$RUNNER_TEMP/latency-base.txt" \
+          "$BENCH_BIN/base/latency" --bench > "$RUNNER_TEMP/latency-base.txt" \
             || echo "::warning::latency targets missed on the base"
           cat "$RUNNER_TEMP/latency-base.txt"
       - name: Benchmark the pull request
         run: |
           # shellcheck disable=SC2086
-          cargo bench --bench aggregation -- $CRITERION_ARGS --save-baseline head
-          cargo bench --bench latency > "$RUNNER_TEMP/latency-head.txt" \
+          "$BENCH_BIN/head/aggregation" --bench $CRITERION_ARGS --save-baseline head
+          "$BENCH_BIN/head/latency" --bench > "$RUNNER_TEMP/latency-head.txt" \
             || echo "::warning::latency targets missed on the pull request"
           cat "$RUNNER_TEMP/latency-head.txt"
 
@@ -91,8 +158,8 @@ jobs:
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_REF: ${{ steps.base.outputs.tag }}
+          BASE_SHA: ${{ steps.bin.outputs.base-sha }}
         run: |
-          BASE_SHA=$(git -C .bench-base rev-parse HEAD)
           node scripts/bench-report.mjs \
             --criterion "$CRITERION_HOME" \
             --base-name base --head-name head \
