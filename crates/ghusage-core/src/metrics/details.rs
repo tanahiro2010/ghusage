@@ -389,6 +389,7 @@ pub struct CommitRow {
 #[must_use]
 pub fn commit_rows(ds: &Dataset, opts: &Options) -> Vec<CommitRow> {
     let mut seen: HashSet<&str> = HashSet::new();
+    let days = DayIndex::new(&opts.zone, opts.period);
     let mut rows: Vec<CommitRow> = selected(ds, opts)
         .filter(|e| e.event_type == EventType::CommitAuthored && e.actor.is(&ds.subject))
         .filter(|e| seen.insert(e.event_id.as_str()))
@@ -398,7 +399,7 @@ pub fn commit_rows(ds: &Dataset, opts: &Options) -> Vec<CommitRow> {
                 event_id: e.event_id.0.clone(),
                 sha: e.meta.sha().map(String::from),
                 committed_at,
-                date: opts.zone.local_date(committed_at),
+                date: days.local_date(committed_at),
                 repository: ds.repo_name(&e.repository_id),
                 is_merge_commit: e.meta.is_merge_commit == Some(true),
                 url: e.url.clone(),

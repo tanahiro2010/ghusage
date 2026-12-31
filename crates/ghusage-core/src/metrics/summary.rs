@@ -236,13 +236,13 @@ impl DiffTotals {
 }
 
 /// Computes a summary over `events` (already filtered to one scope).
-fn summarize_events<'a, I>(ds: &Dataset, events: I, zone: Zone, basis: CommitDateBasis) -> Summary
+fn summarize_events<'a, I>(ds: &Dataset, events: I, days: &DayIndex, basis: CommitDateBasis) -> Summary
 where
     I: Iterator<Item = &'a ActivityEvent>,
 {
     let mut acc = SummaryAccumulator::default();
     for event in events {
-        acc.observe(ds, event, &zone, basis);
+        acc.observe(ds, event, days.local_date(event_time(event, basis)), basis);
     }
     acc.finish()
 }
@@ -263,7 +263,7 @@ impl<'a> SummaryAccumulator<'a> {
         &mut self,
         ds: &Dataset,
         event: &'a ActivityEvent,
-        zone: &Zone,
+        date: Date,
         basis: CommitDateBasis,
     ) {
         let event_type = event.event_type;
@@ -275,7 +275,7 @@ impl<'a> SummaryAccumulator<'a> {
             }
         }
         if by_subject && !event_type.is_automation() {
-            self.days.insert(zone.local_date(event_time(event, basis)));
+            self.days.insert(date);
             self.summary.last_activity = self
                 .summary
                 .last_activity
@@ -413,6 +413,11 @@ fn thread_started_by_other(ds: &Dataset, e: &ActivityEvent) -> bool {
 /// Summary for the whole period.
 #[must_use]
 pub fn summary(ds: &Dataset, opts: &Options) -> Summary {
-    summarize_events(ds, selected(ds, opts), opts.zone.clone(), opts.commit_basis)
+    summarize_events(
+        ds,
+        selected(ds, opts),
+        &DayIndex::new(&opts.zone, opts.period),
+        opts.commit_basis,
+    )
 }
 

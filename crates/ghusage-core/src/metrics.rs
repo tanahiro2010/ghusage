@@ -9,7 +9,7 @@ use crate::model::{
     ActivityEvent, Actor, CheckOutcome, EventCategory, EventId, EventType, Issue, PrState,
     PullRequest, Repository, ReviewState, ReviewThread, Subject, Visibility,
 };
-use crate::time::{Bucket, Granularity, Period, Zone, bucket_key, buckets};
+use crate::time::{Bucket, DayIndex, Granularity, Period, Zone, buckets};
 
 include!("metrics/dataset.rs");
 include!("metrics/filter.rs");

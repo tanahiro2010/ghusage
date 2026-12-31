@@ -61,7 +61,7 @@ impl Zone {
     /// repeated end of the previous day lies after the next day has begun.
     #[must_use]
     pub fn local_date(&self, t: Timestamp) -> Date {
-        let date = t.to_zoned_datetime(self.0.clone()).date();
+        let date = self.0.to_datetime(t).date();
         match date.tomorrow() {
             Ok(next) if self.start_of_day(next) <= t => next,
             _ => date,
@@ -76,9 +76,14 @@ impl Zone {
     /// Panics if the date cannot be represented in this time zone.
     #[must_use]
     pub fn start_of_day(&self, date: Date) -> Timestamp {
-        date.to_zoned_datetime(self.0.clone())
-            .expect("valid calendar date")
-            .timestamp()
+        self.try_start_of_day(date).expect("valid calendar date")
+    }
+
+    fn try_start_of_day(&self, date: Date) -> Option<Timestamp> {
+        self.0
+            .to_ambiguous_timestamp(date.to_datetime(jiff::civil::Time::midnight()))
+            .compatible()
+            .ok()
     }
 
     /// Formats an instant using a Jiff strftime pattern in this zone.
@@ -175,6 +180,54 @@ impl Period {
             .checked_sub(SignedDuration::from_nanos(1))
             .expect("period end is representable");
         (zone.local_date(self.start), zone.local_date(last))
+    }
+}
+
+/// The starts of the local days around a period, for finding the
+/// [`Zone::local_date`] of many instants without converting each one.
+#[derive(Debug, Clone)]
+pub struct DayIndex {
+    zone: Zone,
+    starts: Vec<Timestamp>,
+    dates: Vec<Date>,
+}
+
+impl DayIndex {
+    /// Indexes the local days of the period, with one extra day on each side.
+    #[must_use]
+    pub fn new(zone: &Zone, period: Period) -> Self {
+        let (first, last) = period.local_dates(zone);
+        let first = first.yesterday().unwrap_or(first);
+        let last = last.tomorrow().and_then(Date::tomorrow).unwrap_or(last);
+        let mut starts = Vec::new();
+        let mut dates = Vec::new();
+        let mut date = first;
+        while date <= last {
+            let Some(start) = zone.try_start_of_day(date) else {
+                break;
+            };
+            starts.push(start);
+            dates.push(date);
+            match date.tomorrow() {
+                Ok(next) => date = next,
+                Err(_) => break,
+            }
+        }
+        Self {
+            zone: zone.clone(),
+            starts,
+            dates,
+        }
+    }
+
+    /// Returns the same date as [`Zone::local_date`].
+    #[must_use]
+    pub fn local_date(&self, t: Timestamp) -> Date {
+        let i = self.starts.partition_point(|&start| start <= t);
+        if i == 0 || i == self.starts.len() {
+            return self.zone.local_date(t);
+        }
+        self.dates[i - 1]
     }
 }
 
