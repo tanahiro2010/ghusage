@@ -5,7 +5,9 @@
 use crate::common::*;
 use ghusage_core::metrics::{self, summary};
 use ghusage_core::model::Visibility;
-use ghusage_core::time::{Granularity, Period, bucket_key, buckets, parse_bound, resolve_period};
+use ghusage_core::time::{
+    DayIndex, Granularity, Period, bucket_key, buckets, parse_bound, resolve_period,
+};
 use jiff::SignedDuration;
 
 fn commits_dataset(times: &[&str]) -> metrics::Dataset {
@@ -429,4 +431,63 @@ fn an_instant_lies_inside_its_day_bucket_in_a_fold_across_midnight() {
     let day = bucket_key(t, &z, Granularity::Day);
     assert!(z.start_of_day(day) <= t);
     assert!(t < z.start_of_day(Granularity::Day.next(day)));
+}
+
+// Santiago, Havana, Gaza, Sao Paulo and Cairo have moved clocks at midnight,
+// St. John's folded across midnight in 2010 and Apia skipped 2011-12-30.
+const MIDNIGHT_TRANSITION_ZONES: &[&str] = &[
+    "America/Santiago",
+    "America/Havana",
+    "Asia/Gaza",
+    "America/Sao_Paulo",
+    "Africa/Cairo",
+    "America/St_Johns",
+    "Pacific/Apia",
+    "Australia/Lord_Howe",
+    "America/New_York",
+    "Asia/Tokyo",
+];
+
+#[test]
+fn day_index_matches_local_date_every_hour_and_around_every_day_start() {
+    let period = Period::new(utc("2005-01-01T07:30:00Z"), utc("2025-01-01T00:00:00Z")).unwrap();
+    let one_ns = SignedDuration::from_nanos(1);
+    for &name in MIDNIGHT_TRANSITION_ZONES {
+        let z = zone(name);
+        let index = DayIndex::new(&z, period);
+        let mut t = period.start - SignedDuration::from_hours(72);
+        while t < period.end + SignedDuration::from_hours(72) {
+            assert_eq!(index.local_date(t), z.local_date(t), "{t} in {name}");
+            t += SignedDuration::from_hours(1);
+        }
+        let (first, last) = period.local_dates(&z);
+        let mut day = first.yesterday().unwrap();
+        while day <= last.tomorrow().unwrap().tomorrow().unwrap() {
+            let start = z.start_of_day(day);
+            for t in [start - one_ns, start, start + one_ns] {
+                assert_eq!(index.local_date(t), z.local_date(t), "{t} in {name}");
+            }
+            day = day.tomorrow().unwrap();
+        }
+    }
+}
+
+#[test]
+fn day_index_matches_bucket_key_in_a_fold_across_midnight() {
+    let z = zone("America/St_Johns");
+    let period = Period::new(utc("2010-11-01T00:00:00Z"), utc("2010-11-10T00:00:00Z")).unwrap();
+    let index = DayIndex::new(&z, period);
+    for t in [
+        "2010-11-07T02:30:30Z",
+        "2010-11-07T03:00:00Z",
+        "2010-11-07T12:00:00Z",
+    ] {
+        for g in [Granularity::Day, Granularity::Week, Granularity::Month] {
+            assert_eq!(
+                index.bucket_key(utc(t), g),
+                bucket_key(utc(t), &z, g),
+                "{t}"
+            );
+        }
+    }
 }
