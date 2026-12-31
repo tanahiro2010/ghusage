@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.5.1](https://github.com/tanahiro2010/ghusage/compare/v0.5.0...v0.5.1) - 2026-12-31
+
+- perf(core): map instants to local dates through precomputed day starts by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/189
+- ci: run tests with cargo-nextest and save Rust caches only from dev by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/183
+- ci(bench): build both sides in parallel and cache the base binaries by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/181
+- perf(app): hand the loaded dataset to reports without copying it by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/192
+
 ## [v0.5.0](https://github.com/tanahiro2010/ghusage/compare/v0.4.0...v0.5.0) - 2026-12-31
 
 - ci(release): publish the packages built for the tag by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/136
