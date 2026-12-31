@@ -17,6 +17,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Only `dev` and the release pull request save Rust caches. Caches saved
+  # by other pull requests would evict the ones every run restores.
+  SAVE_RUST_CACHE: >-
+    ${{ github.ref == 'refs/heads/dev' || startsWith(github.head_ref, 'tagpr-from-') }}
 
 jobs:
   # Content hashes of what each job verifies. A job whose inputs were
@@ -47,7 +51,7 @@ jobs:
             printf '%s\n' "$files" | sha256sum | cut -c1-40
           }
           # Assignments, so a failing digest stops the step (bash -e).
-          rust=$(digest crates src tests benches Cargo.toml Cargo.lock .cargo rust-toolchain rust-toolchain.toml .github/actions/setup-rust scripts/tui-pty-smoke.py .github/platform-independent-tests.txt .github/scripts/platform-tests.cjs .github/workflows/ci.yml)
+          rust=$(digest crates src tests benches Cargo.toml Cargo.lock .cargo rust-toolchain rust-toolchain.toml .github/actions/setup-rust scripts/tui-pty-smoke.py .github/platform-independent-tests.txt .github/scripts/platform-tests.cjs .config/nextest.toml .github/workflows/ci.yml)
           npm=$(digest npm scripts/bench-report.mjs scripts/bench-report.test.mjs .github/scripts/pr-guidance.cjs .github/scripts/pr-guidance.test.cjs .github/scripts/release-labels.cjs .github/scripts/release-labels.test.cjs .github/scripts/perf-bench.cjs .github/scripts/perf-bench.test.cjs .github/scripts/platform-tests.cjs .github/scripts/platform-tests.test.cjs .github/platform-independent-tests.txt .github/workflows/ci.yml)
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "npm=$npm" >> "$GITHUB_OUTPUT"
@@ -131,6 +135,14 @@ jobs:
         with:
           # Keep compiled dependencies even when a test fails.
           cache-on-failure: true
+          save-if: ${{ env.SAVE_RUST_CACHE }}
+      # cargo-nextest runs the tests of every binary side by side. The
+      # timing-sensitive tests (.config/nextest.toml) run afterwards, one
+      # binary at a time (.github/scripts/platform-tests.cjs).
+      - if: steps.verified.outputs.cache-matched-key == ''
+        uses: taiki-e/install-action@v2.91.13
+        with:
+          tool: cargo-nextest@0.9.154
       - if: steps.verified.outputs.cache-matched-key == '' && matrix.os == env.FULL_OS
         run: cargo fmt --all -- --check
       # Clippy is covered once on FULL_OS; repeating it on every OS only
@@ -138,21 +150,21 @@ jobs:
       - if: steps.verified.outputs.cache-matched-key == '' && matrix.os == env.FULL_OS
         run: cargo clippy --workspace --all-targets -- -D warnings
       - if: steps.verified.outputs.cache-matched-key == '' && matrix.os == env.FULL_OS
-        name: cargo test (workspace tests)
+        name: cargo nextest (workspace tests)
         # Bench targets run in bench.yml with release optimizations. Keeping
         # CI focused on test targets avoids rebuilding and executing the same
         # benchmark binaries here while preserving the full test suite.
-        run: cargo test --workspace --lib --bins --tests --no-fail-fast
+        run: node .github/scripts/platform-tests.cjs all
       - if: steps.verified.outputs.cache-matched-key == '' && matrix.os == env.FULL_OS
         name: Check the list of platform-independent tests
         run: node .github/scripts/platform-tests.cjs check
       - if: >-
           steps.verified.outputs.cache-matched-key == '' && matrix.os != env.FULL_OS
           && steps.scope.outputs.scope == 'all'
-        name: cargo test (without the platform-independent 100k-event checks)
+        name: cargo nextest (without the platform-independent 100k-event checks)
         run: >-
-          cargo test --workspace --lib --bins --tests --no-fail-fast
-          -- --skip first_render_and_interaction_latency_on_100k_events
+          node .github/scripts/platform-tests.cjs all
+          "not test(first_render_and_interaction_latency_on_100k_events)"
       - if: >-
           steps.verified.outputs.cache-matched-key == '' && matrix.os != env.FULL_OS
           && steps.scope.outputs.scope == 'platform'
@@ -207,6 +219,7 @@ jobs:
         with:
           # Keep compiled dependencies even when a later step fails.
           cache-on-failure: true
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - if: steps.verified.outputs.cache-hit != 'true'
         run: cargo build --workspace --release
       - name: Smoke test release binary
@@ -364,6 +377,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - run: cargo check --workspace --locked
 
   unused-dependencies:

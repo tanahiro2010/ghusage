@@ -1,0 +1,36 @@
+# Tests that assert tight timings: key handling within 50 ms, 100k-event
+# latency, request spacing and rate-limit waits, plus the panic hook. By
+# default each runs alone. CI runs them after the other tests, one binary at
+# a time (.github/scripts/platform-tests.cjs), where only the 100k-event
+# check still needs the machine to itself.
+[test-groups]
+timing = { max-threads = "num-cpus" }
+
+[[profile.default.overrides]]
+filter = """
+binary_id(ghusage-tui::worker)
+| binary_id(ghusage-tui::performance)
+| binary_id(ghusage-tui::terminal)
+| binary_id(ghusage-github::search_rate_limit)
+| binary_id(ghusage-github::rate_limit_gate)
+| binary_id(ghusage-github::search_concurrency)
+"""
+test-group = "timing"
+threads-required = "num-cpus"
+
+[profile.ci]
+# Report every failure, and never hide a flaky test behind a retry.
+fail-fast = false
+retries = 0
+failure-output = "immediate-final"
+
+# Tests of one binary run side by side, as with `cargo test`.
+[[profile.ci.overrides]]
+filter = """
+binary_id(ghusage-tui::worker)
+| binary_id(ghusage-tui::terminal)
+| binary_id(ghusage-github::search_rate_limit)
+| binary_id(ghusage-github::rate_limit_gate)
+| binary_id(ghusage-github::search_concurrency)
+"""
+threads-required = 1
