@@ -137,13 +137,12 @@ jobs:
           cache-on-failure: true
           save-if: ${{ env.SAVE_RUST_CACHE }}
       # cargo-nextest runs the tests of every binary side by side. The
-      # timing-sensitive tests (.config/nextest.toml) run in a second pass,
-      # so the others never compete with them for the CPU. Both passes run
-      # even when the first fails.
+      # timing-sensitive tests (.config/nextest.toml) run afterwards, one
+      # binary at a time (.github/scripts/platform-tests.cjs).
       - if: steps.verified.outputs.cache-matched-key == ''
         uses: taiki-e/install-action@v2.91.13
         with:
-          tool: cargo-nextest@0.9.155
+          tool: cargo-nextest@0.9.154
       - if: steps.verified.outputs.cache-matched-key == '' && matrix.os == env.FULL_OS
         run: cargo fmt --all -- --check
       # Clippy is covered once on FULL_OS; repeating it on every OS only
@@ -155,12 +154,7 @@ jobs:
         # Bench targets run in bench.yml with release optimizations. Keeping
         # CI focused on test targets avoids rebuilding and executing the same
         # benchmark binaries here while preserving the full test suite.
-        shell: bash
-        run: |
-          status=0
-          cargo nextest run --workspace --lib --bins --tests --profile ci -E 'not group(timing)' || status=1
-          cargo nextest run --workspace --lib --bins --tests --profile ci -E 'group(timing)' || status=1
-          exit $status
+        run: node .github/scripts/platform-tests.cjs all
       - if: steps.verified.outputs.cache-matched-key == '' && matrix.os == env.FULL_OS
         name: Check the list of platform-independent tests
         run: node .github/scripts/platform-tests.cjs check
@@ -168,13 +162,9 @@ jobs:
           steps.verified.outputs.cache-matched-key == '' && matrix.os != env.FULL_OS
           && steps.scope.outputs.scope == 'all'
         name: cargo nextest (without the platform-independent 100k-event checks)
-        shell: bash
-        run: |
-          status=0
-          skip='not test(first_render_and_interaction_latency_on_100k_events)'
-          cargo nextest run --workspace --lib --bins --tests --profile ci -E "$skip & not group(timing)" || status=1
-          cargo nextest run --workspace --lib --bins --tests --profile ci -E "$skip & group(timing)" || status=1
-          exit $status
+        run: >-
+          node .github/scripts/platform-tests.cjs all
+          "not test(first_render_and_interaction_latency_on_100k_events)"
       - if: >-
           steps.verified.outputs.cache-matched-key == '' && matrix.os != env.FULL_OS
           && steps.scope.outputs.scope == 'platform'

@@ -1,8 +1,13 @@
 // Selects the tests that must run on every OS, from
 // .github/platform-independent-tests.txt.
 //
-//   node .github/scripts/platform-tests.cjs run    run the platform-dependent tests
-//   node .github/scripts/platform-tests.cjs check  fail on stale or unknown entries
+//   node .github/scripts/platform-tests.cjs run           run the platform-dependent tests
+//   node .github/scripts/platform-tests.cjs all [filter]  run every test (matching filter)
+//   node .github/scripts/platform-tests.cjs check         fail on stale or unknown entries
+//
+// Tests run with cargo-nextest. The timing-sensitive tests (the `timing`
+// group of .config/nextest.toml) run after the others, one binary at a
+// time, so tests of different binaries never compete with them.
 
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
@@ -67,11 +72,12 @@ function testFlags(targets) {
   return targets.flatMap((t) => ["--test", t]);
 }
 
-// The cargo-nextest invocations that run the platform-dependent tests: the
-// unit tests and unlisted targets in full, and the named tests of listed
-// targets. Only the targets needed are built. The timing-sensitive tests
-// (.config/nextest.toml) run in a second pass, after the others.
-function commands(p) {
+const ALL_TARGETS = ["--workspace", "--lib", "--bins", "--tests", "--profile", "ci"];
+
+// The targets to build and the filterset that run the platform-dependent
+// tests: the unit tests and unlisted targets in full, and the named tests of
+// listed targets. Only the targets needed are built.
+function selection(p) {
   const anyOf = (matcher, names) => names.map((n) => `${matcher}(=${n})`).join(" | ");
   const filters = ["kind(lib)", "kind(bin)"];
   if (p.everywhere.length > 0) {
@@ -82,9 +88,7 @@ function commands(p) {
       `(kind(test) & (${anyOf("binary", p.mixedTargets)}) & (${anyOf("test", p.mixedTests)}))`,
     );
   }
-  const run = [
-    "nextest",
-    "run",
+  const targets = [
     "--workspace",
     "--lib",
     "--bins",
@@ -92,13 +96,44 @@ function commands(p) {
     ...testFlags(p.mixedTargets),
     "--profile",
     "ci",
-    "-E",
   ];
-  const filter = filters.join(" | ");
+  return { targets, filter: filters.join(" | ") };
+}
+
+// The filtersets of each pass: every test outside the timing group, then
+// the timing-sensitive tests of each binary on their own.
+function passFilters(filter, timingBinaries) {
   return [
-    [...run, `(${filter}) & not group(timing)`],
-    [...run, `(${filter}) & group(timing)`],
+    `(${filter}) & not group(timing)`,
+    ...timingBinaries.map((id) => `(${filter}) & group(timing) & binary_id(=${id})`),
   ];
+}
+
+// Binary IDs (`<package>::<target>`) printed by `cargo nextest list
+// --message-format json` that have a selected test.
+function binariesWithTests(listJson) {
+  return Object.entries(JSON.parse(listJson)["rust-suites"])
+    .filter(([, suite]) =>
+      Object.values(suite.testcases).some((t) => t["filter-match"].status === "matches"),
+    )
+    .map(([id]) => id);
+}
+
+// Runs every pass, even after a failure, to report every failure.
+function runPasses({ targets, filter }) {
+  const statuses = [cargo(["nextest", "run", ...targets, "-E", passFilters(filter, [])[0]]).status];
+  const listArgs = ["nextest", "list", ...targets, "-E", `(${filter}) & group(timing)`];
+  console.log(`$ cargo ${listArgs.join(" ")}`);
+  const list = spawnSync("cargo", [...listArgs, "--message-format", "json"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "inherit"],
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (list.status !== 0) return false;
+  for (const f of passFilters(filter, binariesWithTests(list.stdout)).slice(1)) {
+    statuses.push(cargo(["nextest", "run", ...targets, "-E", f]).status);
+  }
+  return statuses.every((status) => status === 0);
 }
 
 // Names printed by `cargo test -- --list` (`<name>: test`).
@@ -138,15 +173,16 @@ function fail(errors) {
   process.exit(1);
 }
 
-function main(mode) {
+function main(mode, filter) {
+  if (mode === "all") {
+    process.exit(runPasses({ targets: ALL_TARGETS, filter: filter ?? "all()" }) ? 0 : 1);
+  }
   const { manifest, p, errors } = load();
   if (errors.length > 0) fail(errors);
   if (mode === "run") {
     console.log(`Test targets run on every OS: ${p.everywhere.join(", ")}`);
     console.log(`Tests of platform-independent targets run on every OS: ${p.mixedTests.join(", ")}`);
-    // Both passes run even when the first fails, to report every failure.
-    const statuses = commands(p).map((args) => cargo(args).status);
-    process.exit(statuses.every((status) => status === 0) ? 0 : 1);
+    process.exit(runPasses(selection(p)) ? 0 : 1);
   }
   if (mode === "check") {
     // Every named test must exist, or it would silently stop running.
@@ -169,10 +205,10 @@ function main(mode) {
     console.log("Every entry names an existing test target or test.");
     return;
   }
-  console.error("usage: platform-tests.cjs run|check");
+  console.error("usage: platform-tests.cjs run|all [filter]|check");
   process.exit(2);
 }
 
-if (require.main === module) main(process.argv[2]);
+if (require.main === module) main(process.argv[2], process.argv[3]);
 
-module.exports = { parseManifest, plan, commands, listedTests };
+module.exports = { parseManifest, plan, selection, passFilters, binariesWithTests, listedTests };

@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
 
-const { parseManifest, plan, commands, listedTests } = require("./platform-tests.cjs");
+const { parseManifest, plan, selection, passFilters, binariesWithTests, listedTests } = require("./platform-tests.cjs");
 
 const targets = [
   { pkg: "core", target: "scenarios" },
@@ -58,25 +58,40 @@ test("entries for targets that do not exist are errors", () => {
   assert.deepEqual(p.errors, ["core gone is not a test target of the workspace"]);
 });
 
-test("runs unit tests, unlisted targets and named tests, timing-sensitive ones last", () => {
+test("builds the needed targets and selects unit tests, unlisted targets and named tests", () => {
   const p = plan(parseManifest("core scenarios\ncore scenarios dst_day\napp reports\n"), targets);
-  const run = ["nextest", "run", "--workspace", "--lib", "--bins", "--test", "properties",
-    "--test", "store", "--test", "scenarios", "--profile", "ci", "-E"];
-  const filter = "kind(lib) | kind(bin) | (kind(test) & (binary(=properties) | binary(=store)))"
-    + " | (kind(test) & (binary(=scenarios)) & (test(=dst_day)))";
-  assert.deepEqual(commands(p), [
-    [...run, `(${filter}) & not group(timing)`],
-    [...run, `(${filter}) & group(timing)`],
-  ]);
+  assert.deepEqual(selection(p), {
+    targets: ["--workspace", "--lib", "--bins", "--test", "properties", "--test", "store",
+      "--test", "scenarios", "--profile", "ci"],
+    filter: "kind(lib) | kind(bin) | (kind(test) & (binary(=properties) | binary(=store)))"
+      + " | (kind(test) & (binary(=scenarios)) & (test(=dst_day)))",
+  });
 });
 
 test("without named tests the filter selects only whole targets", () => {
   const p = plan(parseManifest("app reports\n"), targets);
   assert.equal(
-    commands(p)[0].at(-1),
-    "(kind(lib) | kind(bin) | (kind(test) & (binary(=properties) | binary(=scenarios) | binary(=store))))"
-      + " & not group(timing)",
+    selection(p).filter,
+    "kind(lib) | kind(bin) | (kind(test) & (binary(=properties) | binary(=scenarios) | binary(=store)))",
   );
+});
+
+test("timing-sensitive tests run after the others, one binary per pass", () => {
+  assert.deepEqual(passFilters("all()", ["a::x", "b::y"]), [
+    "(all()) & not group(timing)",
+    "(all()) & group(timing) & binary_id(=a::x)",
+    "(all()) & group(timing) & binary_id(=b::y)",
+  ]);
+});
+
+test("reads the binaries with selected tests from cargo nextest list", () => {
+  const json = JSON.stringify({
+    "rust-suites": {
+      "a::x": { testcases: { t: { "filter-match": { status: "matches" } } } },
+      "b::y": { testcases: { t: { "filter-match": { status: "mismatch", reason: "expression" } } } },
+    },
+  });
+  assert.deepEqual(binariesWithTests(json), ["a::x"]);
 });
 
 test("reads test names from cargo test --list output", () => {
