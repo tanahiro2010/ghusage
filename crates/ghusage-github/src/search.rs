@@ -68,6 +68,11 @@ impl Range {
         }
     }
 
+    /// Whether both halves would hold at least one second.
+    const fn can_split(self) -> bool {
+        self.hi - self.lo > 1
+    }
+
     /// The earlier and the later half. Only the later half of an open
     /// range stays open.
     const fn halves(self) -> (Self, Self) {
@@ -135,18 +140,36 @@ enum Continuation {
 /// Decides how to go on after the results of `range`, given by `keys`: the
 /// sort keys of the results that have one, in the order returned. Results
 /// are sorted ascending by the key, which must be the field the range
-/// filters on, at whole-second precision.
-fn continuation(keys: &[i64], range: Range) -> Continuation {
+/// filters on, at whole-second precision. The search returns at most `cap`
+/// results per query.
+fn continuation(keys: &[i64], range: Range, cap: u64) -> Continuation {
     let in_order = keys.windows(2).all(|w| w[0] <= w[1]);
     let in_range = keys.iter().all(|k| (range.lo..range.hi).contains(k));
     match keys.last() {
         Some(&last) if in_order && in_range && last > range.lo => Continuation::From(last),
-        Some(_)
-            if in_order && in_range && u64::try_from(keys.len()).is_ok_and(|n| n >= SEARCH_CAP) =>
-        {
+        Some(_) if in_order && in_range && u64::try_from(keys.len()).is_ok_and(|n| n >= cap) => {
             Continuation::CrowdedFirstSecond
         }
         _ => Continuation::Halves,
+    }
+}
+
+/// The parts of `range`, which can be split, that are still to be searched,
+/// in the order to push them on the stack: the one to search first is last.
+const fn remaining(next: &Continuation, range: Range) -> [Option<Range>; 2] {
+    match *next {
+        Continuation::From(lo) => [Some(Range { lo, ..range }), None],
+        Continuation::CrowdedFirstSecond => [
+            Some(Range {
+                lo: range.lo + 1,
+                ..range
+            }),
+            None,
+        ],
+        Continuation::Halves => {
+            let (earlier, later) = range.halves();
+            [Some(later), Some(earlier)]
+        }
     }
 }
 
@@ -200,7 +223,7 @@ async fn search<T>(
             .ok_or_else(|| {
                 ApiError::InvalidResponse("search response without total_count".into())
             })?;
-        let splittable = total > SEARCH_CAP && range.hi - range.lo > 1;
+        let splittable = total > SEARCH_CAP && range.can_split();
         if splittable && sort_key.is_none() {
             let (earlier, later) = range.halves();
             // Later half pushed first so the earlier half is processed first.
@@ -289,29 +312,19 @@ async fn search<T>(
             ));
         }
         if sort_key.is_some() && splittable {
-            match continuation(&keys, range) {
-                Continuation::From(lo) => stack.push(Range { lo, ..range }),
-                Continuation::CrowdedFirstSecond => {
-                    let second = Range {
-                        hi: range.lo + 1,
-                        open: false,
-                        ..range
-                    };
-                    reasons.push(format!(
-                        "more than {SEARCH_CAP} results may fall in the one-second range {}; only the first {SEARCH_CAP} are available",
-                        second.qualifier()
-                    ));
-                    stack.push(Range {
-                        lo: range.lo + 1,
-                        ..range
-                    });
-                }
-                Continuation::Halves => {
-                    let (earlier, later) = range.halves();
-                    stack.push(later);
-                    stack.push(earlier);
-                }
+            let next = continuation(&keys, range, SEARCH_CAP);
+            if matches!(next, Continuation::CrowdedFirstSecond) {
+                let second = Range {
+                    hi: range.lo + 1,
+                    open: false,
+                    ..range
+                };
+                reasons.push(format!(
+                    "more than {SEARCH_CAP} results may fall in the one-second range {}; only the first {SEARCH_CAP} are available",
+                    second.qualifier()
+                ));
             }
+            stack.extend(remaining(&next, range).into_iter().flatten());
         }
     }
     Ok(reasons)
@@ -601,6 +614,94 @@ fn owner_name(repository_url: &str) -> Option<(String, String)> {
         return None;
     }
     Some((owner, name))
+}
+
+/// Bounded proofs that every range the search goes on with is a strictly
+/// narrower part of the one it came from, so the search ends.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const MAX_KEYS: usize = 5;
+    const MAX_CAP: u64 = 3;
+
+    /// A range as [`Range::of`] and [`Range::since`] build them.
+    fn any_range() -> Range {
+        let (lo, hi, open) = (kani::any(), kani::any(), kani::any());
+        let (min, max) = (Timestamp::MIN.as_second(), Timestamp::MAX.as_second());
+        kani::assume(min <= lo && lo <= max);
+        kani::assume(lo < hi && hi <= max + 1);
+        Range { lo, hi, open }
+    }
+
+    /// Whether the search of `range` asks for the second `at`.
+    fn asks_for(range: Range, at: i64) -> bool {
+        range.lo <= at && (range.open || at < range.hi)
+    }
+
+    fn assert_narrower_part(child: Range, parent: Range) {
+        assert!(parent.lo <= child.lo && child.lo < child.hi && child.hi <= parent.hi);
+        assert!(child.hi - child.lo < parent.hi - parent.lo);
+        // Only a part reaching the parent's end may stay open.
+        assert!(child.open == (parent.open && child.hi == parent.hi));
+    }
+
+    #[kani::proof]
+    fn halves_partition_the_range() {
+        let range = any_range();
+        kani::assume(range.can_split());
+        let (earlier, later) = range.halves();
+        assert_narrower_part(earlier, range);
+        assert_narrower_part(later, range);
+        assert!(earlier.lo == range.lo && earlier.hi == later.lo && later.hi == range.hi);
+        assert!(!earlier.open && later.open == range.open);
+        let at: i64 = kani::any();
+        assert!(asks_for(range, at) == (asks_for(earlier, at) || asks_for(later, at)));
+        assert!(!(asks_for(earlier, at) && asks_for(later, at)));
+        kani::cover!(range.open);
+        kani::cover!(!range.open);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn search_goes_on_with_narrower_parts() {
+        let range = any_range();
+        kani::assume(range.can_split());
+        let all_keys: [i64; MAX_KEYS] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_KEYS);
+        let keys = &all_keys[..len];
+        let cap: u64 = kani::any();
+        kani::assume(1 <= cap && cap <= MAX_CAP);
+
+        let next = continuation(keys, range, cap);
+        let parts = remaining(&next, range);
+        for part in parts.into_iter().flatten() {
+            assert_narrower_part(part, range);
+        }
+        let at: i64 = kani::any();
+        kani::assume(asks_for(range, at));
+        let asked_again = parts.into_iter().flatten().any(|part| asks_for(part, at));
+        match next {
+            Continuation::From(lo) => {
+                assert!(keys.last() == Some(&lo));
+                assert!(keys.windows(2).all(|w| w[0] <= w[1]));
+                assert!(keys.iter().all(|k| (range.lo..range.hi).contains(k)));
+                // Only seconds before the last result are left out.
+                assert!(asked_again == (at >= lo));
+            }
+            Continuation::CrowdedFirstSecond => {
+                assert!(len as u64 >= cap);
+                assert!(keys.iter().all(|&k| k == range.lo));
+                assert!(asked_again == (at != range.lo));
+            }
+            Continuation::Halves => assert!(asked_again),
+        }
+        kani::cover!(matches!(next, Continuation::From(_)) && len == MAX_KEYS);
+        kani::cover!(matches!(next, Continuation::CrowdedFirstSecond));
+        kani::cover!(matches!(next, Continuation::Halves) && len > 0);
+        kani::cover!(range.open && matches!(next, Continuation::From(_)));
+    }
 }
 
 #[cfg(test)]
