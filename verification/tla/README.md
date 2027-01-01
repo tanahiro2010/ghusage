@@ -19,8 +19,8 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -workers auto -confi
 
 | Config | Result |
 |---|---|
-| `Sync.cfg` (period ends now) | passes: 4,041,489 distinct states, about 1.5 min on 10 cores |
-| `Future.cfg` (period ends ahead of now) | passes: 5,246,115 distinct states |
+| `Sync.cfg` (period ends now) | passes: 4,041,489 distinct states, about 3 to 5 min on 10 cores |
+| `Future.cfg` (period ends ahead of now) | passes: 4,500,639 distinct states |
 | `FutureOld.cfg` (the same, without the fix) | **violates `NoFalseComplete`** (see below) |
 
 ## Invariants
@@ -52,7 +52,7 @@ Paths are under `crates/`; `sync/` is `ghusage-app/src/sync/`.
 | `ListComplete` | `sync/commits.rs:809`, `:831`-`:872` |
 | `ListPartial`, `ListError` | `sync/commits.rs:806`-`:822` |
 | `PersistRange` | `sync/commits.rs:21`, `:98`, `:176` |
-| `Record` (latest record wins, complete ends at the run start) | `ghusage-core/src/coverage.rs`, `write.rs:955`, `sync/batch.rs` `record` |
+| `Record` (latest record wins, ends at the run start) | `ghusage-core/src/coverage.rs`, `write.rs:955`, `sync/batch.rs` `record` |
 | `Upsert` (unique event id) | `write.rs:627` |
 | `Crash`, `Finish` | any point; the OS releases the file lock |
 
@@ -90,6 +90,6 @@ next midnight), and released versions recorded coverage up to that end.
       records the range complete without the second commit.
 
 The `fix/future-coverage` pull request reproduces both with Rust tests and fixes them: a
-complete record ends at the run start, and a stored listing ends no later than when it was
-made. It also cuts complete records written by older versions at their recording time; the
+record of any status ends at the run start, and a stored listing ends no later than when it
+was made. It also cuts records written by older versions at their recording time; the
 model starts from an empty cache and does not cover that.

@@ -61,10 +61,10 @@ Upsert(d, x, S) ==
                       ELSE d.events[x][t]]]
 
 \* The latest record wins; records of one run that disagree are not complete.
-\* A complete record ends where the run started: later times were not observed.
+\* A record ends where the run started: later times were not observed.
 \* Mutation "noClamp" keeps the whole period, as released versions did.
 Record(d, k, S, status, now) ==
-  LET T == IF status = "complete" /\ Mutation # "noClamp"
+  LET T == IF Mutation # "noClamp"
            THEN {t \in S : t <= now} ELSE S
   IN
   [d EXCEPT !.cov[k] =

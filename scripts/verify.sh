@@ -28,6 +28,25 @@ run_kani() {
     -Z unstable-options --harness-timeout 15m
 }
 
+# Fails unless every `#print axioms' reports only Lean's standard axioms.
+check_axioms() {
+  local report expected reported axiom
+  report=$(lake env lean Sanitize/Proofs.lean | tr '\n' ' ')
+  echo "$report"
+  expected=$(grep -c '^#print axioms' Sanitize/Proofs.lean)
+  reported=$({ grep -oE 'depends on (axioms: \[[^]]*\]|any axioms)' <<<"$report" || true; } | wc -l)
+  if [ "$expected" -eq 0 ] || [ "$reported" -ne "$expected" ]; then
+    echo "expected $expected axiom reports, got $((reported))" >&2
+    return 1
+  fi
+  for axiom in $(grep -oE 'axioms: \[[^]]*\]' <<<"$report" | sed 's/^axioms: \[//; s/\]$//' | tr ',' ' '); do
+    case $axiom in
+      propext | Classical.choice | Quot.sound) ;;
+      *) echo "the proofs depend on $axiom" >&2 && return 1 ;;
+    esac
+  done
+}
+
 run_lean() {
   # Keeps cases.txt equal to what the Rust code does before Lean reads it.
   cd "$root"
@@ -38,6 +57,7 @@ run_lean() {
     return 1
   fi
   timed "lean: build" lake build --wfail
+  timed "lean: axioms" check_axioms
   timed "lean: differential check" lake exe check
 }
 

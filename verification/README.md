@@ -9,8 +9,9 @@ scripts/verify.sh kani         # or: lean, tla
 verified code, weekly and on demand. It is not a required check. Tool versions:
 Kani 0.69.0, Lean as in `lean/lean-toolchain`, TLA+ tools 1.7.4.
 
-A local run on a 10-core Apple silicon Mac, took
-about 6 minutes: Kani (16 harnesses) 255 s, Lean 10 s, TLA+ 128 s.
+On a 10-core Apple silicon Mac a full run took about 23 minutes (Kani, 16
+harnesses, 945 s), and 44 minutes while the machine was heavily loaded (Kani
+2098 s, TLA+ about 9 minutes).
 
 ## What is proved
 
@@ -25,17 +26,21 @@ Each result holds for every input within the bound, and says nothing beyond it.
 | overall coverage status | complete only if every segment is complete | 7 segments |
 | whole coverage kernel | the segments partition the range and have the right status | **1 record** |
 | ranges to fetch (`app/src/sync/coverage.rs`) | every gap is covered; ranges stay in the period, are ordered and disjoint | 1 to 4 gaps, `u8` times |
-| search splitting (`github/src/search.rs`) | the parts are non-empty, narrower and inside the range; halves partition it; only seconds already returned are left out | 5 results, cap 3 |
+| search splitting (`github/src/search.rs`) | the parts are non-empty, narrower and inside the range; halves partition it; only seconds already returned are left out, except with `CrowdedFirstSecond`, which also skips the first second although it may hold results the search cannot return (the sync reports this) | 5 results, cap 3 |
 | `enclosing` (day lookup) | finds the interval of ascending starts | 5 starts |
 | `sanitize_line` kernel | no unsafe character in the output; sanitizing twice changes nothing | 4 characters |
 
 That the coverage segments partition the range for 3 records follows from the
-step proofs by induction on paper; Kani does not check that argument.
+step proofs by induction on paper; Kani does not check that argument. The
+proofs decide a segment with the status part of the closure in `summarize` only,
+so the merging of reasons is not proved.
 
 ### Lean (any length, on a model)
 
 `lean/` proves that `sanitize` returns no unsafe or control character, is
-idempotent and leaves safe text unchanged. The theorems are about a
+idempotent and leaves safe text unchanged. `scripts/verify.sh` fails if they
+depend on any axiom other than `propext`, `Classical.choice` and `Quot.sound`.
+The theorems are about a
 hand-written model. Its agreement with `sanitize_line` is tested, not proved:
 `lean/cases.txt` holds 5081 inputs with the Rust output.
 
