@@ -1,0 +1,88 @@
+name: Proofs
+
+# Not a required check. See verification/README.md.
+on:
+  pull_request:
+    paths:
+      - crates/ghusage-core/**
+      - crates/ghusage-app/**
+      - crates/ghusage-github/**
+      - crates/ghusage-storage/**
+      - verification/**
+      - scripts/verify.sh
+      - .github/workflows/proofs.yml
+      - .github/actions/setup-rust/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proofs-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kani:
+    name: Kani
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      KANI_VERSION: "0.69.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+      - run: scripts/verify.sh kani
+
+  lean:
+    name: Lean
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ELAN_VERSION: "4.5.0"
+      ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      # The Lean version comes from verification/lean/lean-toolchain.
+      - name: Install elan
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o elan.tar.gz "https://github.com/leanprover/elan/releases/download/v$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$ELAN_SHA256  elan.tar.gz" | sha256sum -c -
+          tar xzf elan.tar.gz
+          ./elan-init -y --default-toolchain none --no-modify-path
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - run: scripts/verify.sh lean
+
+  tla:
+    name: TLA+
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: scripts/verify.sh tla
