@@ -410,3 +410,47 @@ mod tests {
         assert_eq!(CoverageStatus::combine([]), NotYetSynced);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_status() -> CoverageStatus {
+        match kani::any::<u8>() {
+            0 => CoverageStatus::Complete,
+            1 => CoverageStatus::Partial,
+            2 => CoverageStatus::NotAvailable,
+            3 => CoverageStatus::NotYetSynced,
+            _ => CoverageStatus::Unknown,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn combine_complete_iff_nonempty_and_all_complete() {
+        let parts = [any_status(), any_status(), any_status()];
+        let len: usize = kani::any();
+        kani::assume(len <= parts.len());
+        let parts = &parts[..len];
+
+        let combined = CoverageStatus::combine(parts.iter().copied());
+        let all_complete = parts.iter().all(|s| s.is_complete());
+
+        assert_eq!(combined.is_complete(), !parts.is_empty() && all_complete);
+        kani::cover!(combined.is_complete());
+        kani::cover!(parts.is_empty());
+        kani::cover!(!parts.is_empty() && !combined.is_complete());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn combine_ignores_order_of_three_parts() {
+        let [a, b, c] = [any_status(), any_status(), any_status()];
+        let combined = CoverageStatus::combine([a, b, c]);
+
+        // These two swaps generate every permutation of three parts.
+        assert_eq!(CoverageStatus::combine([b, a, c]), combined);
+        assert_eq!(CoverageStatus::combine([a, c, b]), combined);
+        kani::cover!(a != b && b != c && a != c);
+    }
+}

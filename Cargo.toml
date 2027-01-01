@@ -28,6 +28,7 @@ trivial_numeric_casts = "warn"
 # dev-dependencies per test target instead of identifying real package-level
 # dependency mistakes. `cargo machete` provides the dedicated check.
 unused_crate_dependencies = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
 # `all` is Clippy's default lint set; the broader groups are enabled explicitly.
