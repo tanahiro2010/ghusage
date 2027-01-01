@@ -1511,8 +1511,17 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
 {
+    kill_sync_until(env, UNTIL, ready).await
+}
+
+/// [`kill_sync_when`] for a period ending at `until`.
+async fn kill_sync_until<F, Fut>(env: &Env, until: &str, ready: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
     let mut child = env
-        .command(&["sync", "--since", SINCE, "--until", UNTIL])
+        .command(&["sync", "--since", SINCE, "--until", until, "--yes"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -1902,4 +1911,77 @@ async fn rerun_stores_a_repository_renamed_since_its_listing_was_kept_with_its_n
     let clean = Env::new(&clean_server);
     clean.sync(&[]).await.expect_code(0);
     assert_eq!(stored_repositories(&env), stored_repositories(&clean));
+}
+
+/// An end far enough in the future for any run of these tests.
+const FUTURE: &str = "2099-12-31";
+
+/// `sync` of a period that has not ended yet.
+const FUTURE_SYNC: [&str; 8] = [
+    "sync", "--since", SINCE, "--until", FUTURE, "--yes", "--format", "json",
+];
+
+async fn future_overview(env: &Env) -> Value {
+    let r = env
+        .run(&[
+            "overview",
+            "--since",
+            SINCE,
+            "--until",
+            FUTURE,
+            "--offline",
+            "--format",
+            "json",
+        ])
+        .await;
+    r.expect_code(0);
+    r.json()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn time_that_has_not_happened_is_not_recorded_as_complete() {
+    let world = World::base();
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    env.run(&FUTURE_SYNC).await.expect_code(0).assert_clean();
+    let o = future_overview(&env).await;
+    for kind in ["commits", "pull_requests", "issues"] {
+        assert_ne!(coverage_status(&o, kind), "complete", "{kind}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_pushed_after_a_killed_sync_of_an_unfinished_period_is_listed() {
+    let mut world = World::base();
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    Mock::given(method("GET"))
+        .and(path("/search/commits"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(search_page(vec![]))
+                .set_delay(Duration::from_secs(60)),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let reached = kill_sync_until(&env, FUTURE, || async { finished_listings(&env) == 3 }).await;
+    assert!(reached, "the default branch listings were never stored");
+
+    let now = jiff::Timestamp::now().to_string();
+    let widget = &mut world.repos[0];
+    let new = list_commit(&widget.rest, &sha(90), Some((ME, ME_ID, "User")), &now, 1);
+    widget.default_branch.insert(0, new);
+    widget.listed["pushed_at"] = json!(now);
+
+    let clean_server = serve(&world).await;
+    let clean = Env::new(&clean_server);
+    clean.run(&FUTURE_SYNC).await.expect_code(0);
+
+    reserve(&server, &world).await;
+    env.run(&FUTURE_SYNC).await.expect_code(0).assert_clean();
+    assert_eq!(
+        future_overview(&env).await["metrics"],
+        future_overview(&clean).await["metrics"]
+    );
 }

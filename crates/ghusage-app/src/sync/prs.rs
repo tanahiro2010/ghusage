@@ -399,10 +399,10 @@ async fn record_pr_coverage(
         sh.writable().await?;
         sh.store.borrow_mut().apply(&WriteBatch {
             account: subject.login.clone(),
-            coverage: vec![rec.clone()],
+            coverage: rec.clone().into_iter().collect(),
             ..Default::default()
         })?;
-        sh.report.borrow_mut().coverage.push(rec);
+        sh.report.borrow_mut().coverage.extend(rec);
     }
     let mut report = sh.report.borrow_mut();
     report.failures.extend(pr_failures);
