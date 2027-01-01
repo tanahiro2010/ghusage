@@ -61,10 +61,15 @@ Upsert(d, x, S) ==
                       ELSE d.events[x][t]]]
 
 \* The latest record wins; records of one run that disagree are not complete.
+\* A complete record ends where the run started: later times were not observed.
+\* Mutation "noClamp" keeps the whole period, as released versions did.
 Record(d, k, S, status, now) ==
+  LET T == IF status = "complete" /\ Mutation # "noClamp"
+           THEN {t \in S : t <= now} ELSE S
+  IN
   [d EXCEPT !.cov[k] =
      [t \in Times |->
-        IF t \notin S THEN d.cov[k][t]
+        IF t \notin T THEN d.cov[k][t]
         ELSE IF d.cov[k][t].at = now /\ d.cov[k][t].st # status
              THEN [st |-> "partial", at |-> now]
              ELSE [st |-> status, at |-> now]]]
@@ -176,12 +181,18 @@ WriteCoverage(p, k) ==
 -----------------------------------------------------------------------------
 (* Commits: default branch listings with their resume cursors *)
 
+\* A stored listing saw nothing after it started, whatever its period says.
+Cursor(r) ==
+  LET c == db.listCur[r]
+  IN IF c = NoList \/ Mutation = "noClamp" THEN c
+     ELSE [c EXCEPT !.end = Min({c.end, c.at})]
+
 \* What is left to list, given the cursor of an interrupted sync.
 Left(p, r) ==
   LET range == run[p].range["commits"]
       lo == Min(range)
       hi == Max(range)
-      c == db.listCur[r]
+      c == Cursor(r)
       usable == ~run[p].full /\ c # NoList /\ c.start <= lo /\ lo <= c.end
       since == Min({c.at, c.end})
       pushed == Max(remote[r])
@@ -200,7 +211,7 @@ PlanListings(p) ==
 ListComplete(p, r) ==
   /\ run[p].active /\ run[p].pc["commits"] = "fetch" /\ r \in run[p].todo["commits"]
   /\ LET left == Left(p, r)
-         c == db.listCur[r]
+         c == Cursor(r)
          hi == Max(run[p].range["commits"])
          cur == IF ~run[p].full /\ c # NoList /\ c.start <= Min(run[p].range["commits"])
                    /\ Min(run[p].range["commits"]) <= c.end

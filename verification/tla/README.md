@@ -1,7 +1,11 @@
 # TLA+ model of the sync protocol
 
-`Sync.tla` models `ghusage sync` as the code at the time of writing does it: one SQLite
-transaction per action, crash between any two of them, then another sync.
+`Sync.tla` models `ghusage sync`: one SQLite transaction per action, crash between any
+two of them, then another sync.
+
+**Depends on the `fix/future-coverage` pull request** (`fix(sync): do not record time after
+the sync started as complete`). The model describes the code with that fix. Until it is
+merged, the code behaves like `Mutation = "noClamp"` (`FutureOld.cfg`).
 
 ## Run
 
@@ -9,14 +13,15 @@ Needs Java and `tla2tools.jar` from the
 [tlaplus releases](https://github.com/tlaplus/tlaplus/releases) (v1.7.4 used).
 
 ```sh
-java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -workers auto Sync.tla
+scripts/verify.sh tla    # from the repository root; runs every row below and the mutations
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -workers auto -config Future.cfg Sync.tla
 ```
 
 | Config | Result |
 |---|---|
 | `Sync.cfg` (period ends now) | passes: 4,041,489 distinct states, about 1.5 min on 10 cores |
-| `Future.cfg` (period ends ahead of now) | **violates `NoFalseComplete`** (see below) |
+| `Future.cfg` (period ends ahead of now) | passes: 5,246,115 distinct states |
+| `FutureOld.cfg` (the same, without the fix) | **violates `NoFalseComplete`** (see below) |
 
 ## Invariants
 
@@ -43,11 +48,11 @@ Paths are under `crates/`; `sync/` is `ghusage-app/src/sync/`.
 | `FetchError` | `sync/prs.rs:308`, `sync/issues.rs:119` |
 | `WriteCoverage` | `sync/prs.rs:367`-`:404`, `sync/issues.rs:147` |
 | `PlanListings` | `sync/commits.rs:368` |
-| `Left` | `sync/commits.rs:904`, `:919`-`:936` |
+| `Cursor`, `Left` | `sync/commits.rs`, `ListedBefore::load` and `left_to_list` |
 | `ListComplete` | `sync/commits.rs:809`, `:831`-`:872` |
 | `ListPartial`, `ListError` | `sync/commits.rs:806`-`:822` |
 | `PersistRange` | `sync/commits.rs:21`, `:98`, `:176` |
-| `Record` (latest record wins) | `ghusage-core/src/coverage.rs:247`, `write.rs:955` |
+| `Record` (latest record wins, complete ends at the run start) | `ghusage-core/src/coverage.rs`, `write.rs:955`, `sync/batch.rs` `record` |
 | `Upsert` (unique event id) | `write.rs:627` |
 | `Crash`, `Finish` | any point; the OS releases the file lock |
 
@@ -61,7 +66,7 @@ Paths are under `crates/`; `sync/` is `ghusage-app/src/sync/`.
 
 ## Non-vacuity
 
-Set `Mutation` in `Sync.cfg`; each is reported within seconds:
+Set `Mutation` in `Sync.cfg`; each is reported within seconds (`scripts/verify.sh` does):
 
 | Mutation | Violated |
 |---|---|
@@ -72,19 +77,19 @@ Set `Mutation` in `Sync.cfg`; each is reported within seconds:
 
 ## Finding: a period that ends in the future
 
-`--until` is not clamped to the current time (`ghusage-core/src/time.rs:408`-`:411`; a date
-such as `--until today` ends at the next midnight), and coverage is recorded up to that end
-(`sync/batch.rs:12`).
+`--until` is not clamped to the current time (a date such as `--until today` ends at the
+next midnight), and released versions recorded coverage up to that end.
 
-1. Without any crash, times that have not come are recorded complete (`NotAhead`), so a
-   later sync does not fetch them (`sync/coverage.rs:36`). The overlap before the next gap
-   only partly makes up for it.
-2. With a crash (`Future.cfg`, `NoFalseComplete`):
+1. Without any crash, times that have not come were recorded complete (`NotAhead`), so a
+   later sync did not fetch them.
+2. With a crash (`FutureOld.cfg`, `NoFalseComplete`):
    1. A commit is pushed; a sync lists the repository and stores the cursor with `end`
       = the future period end.
    2. Another commit is pushed; the sync is killed before the range is written.
-   3. The next sync with the same `--until` sees `self.end >= range.end`
-      (`sync/commits.rs:928`), does not list the repository again, and records the range
-      complete without the second commit.
+   3. The next sync with the same `--until` does not list the repository again and
+      records the range complete without the second commit.
 
-Both were checked by reading the code; no Rust test reproduces them yet.
+The `fix/future-coverage` pull request reproduces both with Rust tests and fixes them: a
+complete record ends at the run start, and a stored listing ends no later than when it was
+made. It also cuts complete records written by older versions at their recording time; the
+model starts from an empty cache and does not cover that.
