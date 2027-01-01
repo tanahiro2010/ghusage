@@ -180,7 +180,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `--offline` | キャッシュのデータだけを使い、GitHub には接続しません。`--yes`、`GHUSAGE_ALLOW_SYNC=1`、`CI` があっても同じです |
 | `-y`、`--yes` | 確認せずに、この実行で GitHub API を使うことを許可します。[大きな同期](../guide/syncing.md#large-syncs)も確認しません。同意は保存しません(`GHUSAGE_ALLOW_SYNC=1` と同じ)。`--offline` を指定したときは `--offline` が優先されます |
 | `--no-cache` | ローカルのキャッシュではなく、一時的なキャッシュに最新のデータを取得します |
-| `--require-complete` | 期間内に不完全なデータが1つでもあれば、終了コード 6 で終わります |
+| `--require-complete` | 期間内に不完全なデータが1つでもあれば、終了コード 6 で終わります。まだ経過していない時間は不足に数えません。終わっていない期間を同期するレポートは、その同期の時点までを対象にします |
 | `--no-color` | 色を付けません(`NO_COLOR` も参照します) |
 | `--include-private` | JSON / CSV の出力に、private リポジトリの名前とタイトルを含めます |
 | `--public-only` | 公開リポジトリだけを取得・表示します |

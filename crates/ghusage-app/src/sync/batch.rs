@@ -1,5 +1,5 @@
 /// Coverage of `p`, or `None` when nothing of it can be recorded: time
-/// after the sync started was not observed, so it is never complete.
+/// after the sync started was not observed, so it has no status.
 fn record(
     kind: DataKind,
     p: Period,
@@ -8,11 +8,7 @@ fn record(
     subject: &Subject,
     opts: &SyncOptions,
 ) -> Option<CoverageRecord> {
-    let end = if status.is_complete() {
-        p.end.min(opts.now)
-    } else {
-        p.end
-    };
+    let end = p.end.min(opts.now);
     (p.start < end).then(|| CoverageRecord {
         kind,
         start: p.start,

@@ -107,8 +107,8 @@ impl Store {
 }
 
 /// The stored coverage records. Released versions recorded syncs of an
-/// unfinished period as complete up to its end, so a complete record is cut at
-/// the time it was recorded.
+/// unfinished period up to its end, so every record is cut at the time it was
+/// recorded.
 fn coverage_for(conn: &Connection, account_id: i64) -> Result<Vec<CoverageRecord>> {
     let mut records = query_list(
         conn,
@@ -143,9 +143,7 @@ fn coverage_for(conn: &Connection, account_id: i64) -> Result<Vec<CoverageRecord
         },
     )?;
     records.retain_mut(|r| {
-        if r.status == CoverageStatus::Complete {
-            r.end = r.end.min(r.recorded_at);
-        }
+        r.end = r.end.min(r.recorded_at);
         r.start < r.end
     });
     Ok(records)
