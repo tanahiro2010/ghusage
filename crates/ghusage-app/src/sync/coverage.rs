@@ -35,7 +35,7 @@ pub fn ranges_to_fetch(
     widen_and_merge(
         summary.gaps().map(|g| (g.start, g.end)),
         opts.period.start,
-        |start| start - overlap,
+        |start| start.checked_sub(overlap).unwrap_or(opts.period.start),
     )
     .into_iter()
     .filter_map(|(s, e)| Period::new(s, e).ok())
@@ -68,16 +68,16 @@ mod range_tests {
     use super::*;
     use ghusage_core::time::{Zone, parse_bound};
 
-    // Known bug: a period starting less than the overlap after
-    // `Timestamp::MIN` panics instead of being clipped to the period.
     #[test]
-    #[should_panic(expected = "subtracting signed duration from timestamp overflowed")]
-    fn a_period_at_the_earliest_timestamp_panics() {
+    fn a_period_at_the_earliest_timestamp_is_clipped_to_the_period() {
         let now: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
         let since = "-009999-01-02T01:59:59Z";
         let start = parse_bound(since, &Zone::utc(), false, now).unwrap();
         let opts = SyncOptions::new(Period::new(start, now).unwrap(), now);
-        drop(ranges_to_fetch(&[], DataKind::Commits, &opts));
+        assert_eq!(
+            ranges_to_fetch(&[], DataKind::Commits, &opts),
+            vec![opts.period]
+        );
     }
 }
 
