@@ -1985,3 +1985,43 @@ async fn a_commit_pushed_after_a_killed_sync_of_an_unfinished_period_is_listed()
         future_overview(&clean).await["metrics"]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn complete_coverage_stored_past_its_recording_time_is_fetched_again() {
+    let mut world = World::base();
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    env.run(&FUTURE_SYNC).await.expect_code(0).assert_clean();
+    // What released versions stored: complete up to the requested end.
+    let db = rusqlite::Connection::open(env.db_path()).unwrap();
+    let future = "2200-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
+    let changed = db
+        .execute(
+            "UPDATE coverage_intervals SET end_at = ?1, end_at_ns = 0 WHERE status = 'complete'",
+            [future.as_second()],
+        )
+        .unwrap();
+    assert!(changed > 0);
+    drop(db);
+    let o = future_overview(&env).await;
+    for kind in ["commits", "pull_requests", "issues"] {
+        assert_ne!(coverage_status(&o, kind), "complete", "{kind}");
+    }
+
+    let now = jiff::Timestamp::now().to_string();
+    let widget = &mut world.repos[0];
+    let new = list_commit(&widget.rest, &sha(90), Some((ME, ME_ID, "User")), &now, 1);
+    widget.default_branch.insert(0, new);
+    widget.listed["pushed_at"] = json!(now);
+
+    let clean_server = serve(&world).await;
+    let clean = Env::new(&clean_server);
+    clean.run(&FUTURE_SYNC).await.expect_code(0);
+
+    reserve(&server, &world).await;
+    env.run(&FUTURE_SYNC).await.expect_code(0).assert_clean();
+    assert_eq!(
+        future_overview(&env).await["metrics"],
+        future_overview(&clean).await["metrics"]
+    );
+}
