@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use ghusage_core::coverage::{self, CoverageRecord, DataKind};
 use ghusage_core::time::{Period, Zone};
+use jiff::Timestamp;
 use jiff::civil::Date;
 
 use crate::error::{AppError, Result};
@@ -40,13 +41,15 @@ impl LargeSync {
 }
 
 /// The days of `period` that no data kind has completely fetched yet (all
-/// of them with `full`), when there are more than [`THRESHOLD_DAYS`].
+/// of them with `full`), when there are more than [`THRESHOLD_DAYS`]. Time
+/// after `now` has nothing to fetch yet and is not counted.
 #[must_use]
 pub fn unfetched(
     records: &[CoverageRecord],
     period: Period,
     full: bool,
     zone: &Zone,
+    now: Timestamp,
 ) -> Option<LargeSync> {
     let gaps: Vec<Period> = if full {
         vec![period]
@@ -63,6 +66,9 @@ pub fn unfetched(
     };
     let mut dates = BTreeSet::new();
     for gap in gaps {
+        let Ok(gap) = Period::new(gap.start, gap.end.min(now)) else {
+            continue;
+        };
         let (mut day, last) = gap.local_dates(zone);
         while day <= last {
             dates.insert(day);
@@ -104,7 +110,7 @@ pub fn check(
     } else {
         Vec::new()
     };
-    Ok(unfetched(&records, period, full, zone))
+    Ok(unfetched(&records, period, full, zone, Timestamp::now()))
 }
 
 #[cfg(test)]
@@ -113,10 +119,13 @@ mod tests {
     use ghusage_core::coverage::{
         CoverageGeneration, CoverageScope, CoverageStatus, CoverageVisibility,
     };
-    use jiff::Timestamp;
 
     fn at(s: &str) -> Timestamp {
         s.parse().unwrap()
+    }
+
+    fn now() -> Timestamp {
+        at("2025-01-01T00:00:00Z")
     }
 
     fn period(start: &str, end: &str) -> Period {
@@ -142,7 +151,7 @@ mod tests {
     #[test]
     fn a_first_sync_over_ninety_days_is_large() {
         let p = period("2024-01-01T00:00:00Z", "2024-04-01T00:00:00Z");
-        let large = unfetched(&[], p, false, &Zone::utc()).unwrap();
+        let large = unfetched(&[], p, false, &Zone::utc(), now()).unwrap();
         assert_eq!(large.days, 91);
         assert_eq!(large.first.to_string(), "2024-01-01");
         assert_eq!(large.last.to_string(), "2024-03-31");
@@ -152,7 +161,7 @@ mod tests {
     #[test]
     fn ninety_days_are_not_large() {
         let p = period("2024-01-01T00:00:00Z", "2024-03-31T00:00:00Z");
-        assert_eq!(unfetched(&[], p, false, &Zone::utc()), None);
+        assert_eq!(unfetched(&[], p, false, &Zone::utc(), now()), None);
     }
 
     #[test]
@@ -162,12 +171,12 @@ mod tests {
             .iter()
             .map(|k| complete(*k, "2024-02-01T00:00:00Z", "2024-07-01T00:00:00Z"))
             .collect();
-        assert_eq!(unfetched(&fetched, p, false, &Zone::utc()), None);
+        assert_eq!(unfetched(&fetched, p, false, &Zone::utc(), now()), None);
         // Missing for one kind is still missing.
-        let large = unfetched(&fetched[1..], p, false, &Zone::utc()).unwrap();
+        let large = unfetched(&fetched[1..], p, false, &Zone::utc(), now()).unwrap();
         assert_eq!(large.days, 182);
         // `--full` fetches everything again.
-        let large = unfetched(&fetched, p, true, &Zone::utc()).unwrap();
+        let large = unfetched(&fetched, p, true, &Zone::utc(), now()).unwrap();
         assert_eq!(large.days, 182);
     }
 
@@ -175,10 +184,24 @@ mod tests {
     fn days_are_local_dates() {
         // 90 days in UTC touch 91 dates in Tokyo.
         let p = period("2024-01-01T00:00:00Z", "2024-03-31T00:00:00Z");
-        assert_eq!(unfetched(&[], p, false, &Zone::utc()), None);
+        assert_eq!(unfetched(&[], p, false, &Zone::utc(), now()), None);
         let tokyo = Zone::parse("Asia/Tokyo").unwrap();
-        let large = unfetched(&[], p, false, &tokyo).unwrap();
+        let large = unfetched(&[], p, false, &tokyo, now()).unwrap();
         assert_eq!(large.days, 91);
         assert_eq!(large.last.to_string(), "2024-03-31");
+    }
+
+    #[test]
+    fn days_that_have_not_happened_are_not_counted() {
+        let p = period("2024-01-01T00:00:00Z", "2030-01-01T00:00:00Z");
+        let fetched: Vec<CoverageRecord> = DataKind::ALL
+            .iter()
+            .map(|k| complete(*k, "2024-01-01T00:00:00Z", "2024-12-31T12:00:00Z"))
+            .collect();
+        assert_eq!(unfetched(&fetched, p, false, &Zone::utc(), now()), None);
+        // `--full` fetches up to today again.
+        let large = unfetched(&fetched, p, true, &Zone::utc(), now()).unwrap();
+        assert_eq!(large.days, 366);
+        assert_eq!(large.last.to_string(), "2024-12-31");
     }
 }

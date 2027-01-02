@@ -1,3 +1,5 @@
+/// Coverage of `p`, or `None` when nothing of it can be recorded: time
+/// after the sync started was not observed, so it has no status.
 fn record(
     kind: DataKind,
     p: Period,
@@ -5,11 +7,12 @@ fn record(
     reason: Option<String>,
     subject: &Subject,
     opts: &SyncOptions,
-) -> CoverageRecord {
-    CoverageRecord {
+) -> Option<CoverageRecord> {
+    let end = p.end.min(opts.now);
+    (p.start < end).then(|| CoverageRecord {
         kind,
         start: p.start,
-        end: p.end,
+        end,
         status,
         scope: CoverageScope {
             visibility: if opts.public_only { CoverageVisibility::PublicOnly } else { CoverageVisibility::All },
@@ -22,7 +25,7 @@ fn record(
         description: coverage_description(kind, subject, opts),
         reason,
         recorded_at: opts.now,
-    }
+    })
 }
 
 fn coverage_description(kind: DataKind, subject: &Subject, opts: &SyncOptions) -> String {
@@ -420,7 +423,7 @@ async fn phase_failed(
     let records: Vec<CoverageRecord> = summary
         .gaps()
         .filter_map(|g| Period::new(g.start, g.end).ok())
-        .map(|p| {
+        .filter_map(|p| {
             record(
                 kind,
                 p,

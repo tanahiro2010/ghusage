@@ -271,7 +271,7 @@ Cache: /Users/me/Library/Application Support/dev.ghusage.ghusage/ghusage.db
 | `--offline` | Use only cached data; never contact GitHub, even with `--yes`, `GHUSAGE_ALLOW_SYNC=1` or `CI` |
 | `-y`, `--yes` | Allow this run to use the GitHub API without asking, also for a [large sync](../guide/syncing.md#large-syncs); the consent is not remembered (also `GHUSAGE_ALLOW_SYNC=1`). `--offline` still wins |
 | `--no-cache` | Fetch fresh data into a temporary cache instead of the local cache |
-| `--require-complete` | Exit with code 6 if any data for the period is incomplete |
+| `--require-complete` | Exit with code 6 if any data for the period is incomplete. Time that has not happened yet is not missing: a report that syncs a period still running ends at that sync |
 | `--no-color` | Disable colors (also honors `NO_COLOR`) |
 | `--include-private` | Include private repository names and titles in JSON / CSV output |
 | `--public-only` | Only fetch and show public repositories |

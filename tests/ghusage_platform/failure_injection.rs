@@ -1511,8 +1511,17 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
 {
+    kill_sync_until(env, UNTIL, ready).await
+}
+
+/// [`kill_sync_when`] for a period ending at `until`.
+async fn kill_sync_until<F, Fut>(env: &Env, until: &str, ready: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
     let mut child = env
-        .command(&["sync", "--since", SINCE, "--until", UNTIL])
+        .command(&["sync", "--since", SINCE, "--until", until, "--yes"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -1902,4 +1911,207 @@ async fn rerun_stores_a_repository_renamed_since_its_listing_was_kept_with_its_n
     let clean = Env::new(&clean_server);
     clean.sync(&[]).await.expect_code(0);
     assert_eq!(stored_repositories(&env), stored_repositories(&clean));
+}
+
+/// An end far enough in the future for any run of these tests.
+const FUTURE: &str = "2099-12-31";
+
+/// `sync` of a period that has not ended yet.
+const FUTURE_SYNC: [&str; 8] = [
+    "sync", "--since", SINCE, "--until", FUTURE, "--yes", "--format", "json",
+];
+
+async fn future_overview(env: &Env) -> Value {
+    let r = env
+        .run(&[
+            "overview",
+            "--since",
+            SINCE,
+            "--until",
+            FUTURE,
+            "--offline",
+            "--format",
+            "json",
+        ])
+        .await;
+    r.expect_code(0);
+    r.json()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn time_that_has_not_happened_is_not_recorded_as_complete() {
+    let world = World::base();
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    env.run(&FUTURE_SYNC).await.expect_code(0).assert_clean();
+    let o = future_overview(&env).await;
+    for kind in ["commits", "pull_requests", "issues"] {
+        assert_ne!(coverage_status(&o, kind), "complete", "{kind}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_pushed_after_a_killed_sync_of_an_unfinished_period_is_listed() {
+    let mut world = World::base();
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    Mock::given(method("GET"))
+        .and(path("/search/commits"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(search_page(vec![]))
+                .set_delay(Duration::from_secs(60)),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let reached = kill_sync_until(&env, FUTURE, || async { finished_listings(&env) == 3 }).await;
+    assert!(reached, "the default branch listings were never stored");
+
+    let now = jiff::Timestamp::now().to_string();
+    let widget = &mut world.repos[0];
+    let new = list_commit(&widget.rest, &sha(90), Some((ME, ME_ID, "User")), &now, 1);
+    widget.default_branch.insert(0, new);
+    widget.listed["pushed_at"] = json!(now);
+
+    let clean_server = serve(&world).await;
+    let clean = Env::new(&clean_server);
+    clean.run(&FUTURE_SYNC).await.expect_code(0);
+
+    reserve(&server, &world).await;
+    env.run(&FUTURE_SYNC).await.expect_code(0).assert_clean();
+    assert_eq!(
+        future_overview(&env).await["metrics"],
+        future_overview(&clean).await["metrics"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn complete_coverage_stored_past_its_recording_time_is_fetched_again() {
+    let mut world = World::base();
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    env.run(&FUTURE_SYNC).await.expect_code(0).assert_clean();
+    // What released versions stored: complete up to the requested end.
+    let db = rusqlite::Connection::open(env.db_path()).unwrap();
+    let future = "2200-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
+    let changed = db
+        .execute(
+            "UPDATE coverage_intervals SET end_at = ?1, end_at_ns = 0 WHERE status = 'complete'",
+            [future.as_second()],
+        )
+        .unwrap();
+    assert!(changed > 0);
+    drop(db);
+    let o = future_overview(&env).await;
+    for kind in ["commits", "pull_requests", "issues"] {
+        assert_ne!(coverage_status(&o, kind), "complete", "{kind}");
+    }
+
+    let now = jiff::Timestamp::now().to_string();
+    let widget = &mut world.repos[0];
+    let new = list_commit(&widget.rest, &sha(90), Some((ME, ME_ID, "User")), &now, 1);
+    widget.default_branch.insert(0, new);
+    widget.listed["pushed_at"] = json!(now);
+
+    let clean_server = serve(&world).await;
+    let clean = Env::new(&clean_server);
+    clean.run(&FUTURE_SYNC).await.expect_code(0);
+
+    reserve(&server, &world).await;
+    env.run(&FUTURE_SYNC).await.expect_code(0).assert_clean();
+    assert_eq!(
+        future_overview(&env).await["metrics"],
+        future_overview(&clean).await["metrics"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_of_an_unfinished_period_is_complete_up_to_its_start() {
+    let mut world = World::base();
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    let before = jiff::Timestamp::now().as_second();
+    env.run(&FUTURE_SYNC).await.expect_code(0).assert_clean();
+    let after = jiff::Timestamp::now().as_second();
+    let db = rusqlite::Connection::open(env.db_path()).unwrap();
+    let (first, last): (i64, i64) = db
+        .query_row(
+            "SELECT MIN(end_at), MAX(end_at) FROM coverage_intervals WHERE status = 'complete'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(before <= first && last <= after, "{first} {last}");
+    drop(db);
+
+    let widget = &mut world.repos[0];
+    widget.listed["pushed_at"] = json!(jiff::Timestamp::now().to_string());
+    reserve(&server, &world).await;
+    env.run(&FUTURE_SYNC).await.expect_code(0).assert_clean();
+    let reqs = requests(&server).await;
+    let listings: Vec<i64> = reqs
+        .iter()
+        .filter(|r| r.url.path().starts_with("/repos/") && r.url.path().ends_with("/commits"))
+        .map(|r| {
+            let since = r.url.query_pairs().find(|(k, _)| k == "since").unwrap().1;
+            since.parse::<jiff::Timestamp>().unwrap().as_second()
+        })
+        .collect();
+    assert_ne!(listings, Vec::<i64>::new());
+    // Three days before the first sync, less the margin of a day every
+    // listing is asked with, from the start of that day.
+    let day = 24 * 60 * 60;
+    let back = 4 * day;
+    for since in listings {
+        assert!(
+            (before - back - day..=after - back).contains(&since),
+            "{since} is not {back} s before the first sync"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successful_sync_leaves_no_failure_reason_in_future_time() {
+    let world = World::base();
+    let server = serve(&world).await;
+    pr_detail_mock("acme", "widget", 20, server_error(), 1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    env.run(&FUTURE_SYNC).await.expect_code(4).assert_clean();
+    let o = future_overview(&env).await;
+    assert!(!coverage_reasons(&o, "pull_requests").is_empty(), "{o}");
+
+    reserve(&server, &world).await;
+    env.run(&FUTURE_SYNC).await.expect_code(0).assert_clean();
+    let o = future_overview(&env).await;
+    assert_eq!(
+        coverage_reasons(&o, "pull_requests"),
+        Vec::<String>::new(),
+        "{o}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_period_is_complete_on_the_first_run_and_on_a_rerun() {
+    let world = World::base();
+    let server = serve(&world).await;
+    let env = Env::new(&server);
+    let report = [
+        "overview",
+        "--since",
+        SINCE,
+        "--until",
+        FUTURE,
+        "--yes",
+        "--require-complete",
+        "--format",
+        "json",
+    ];
+    let first = env.run(&report).await;
+    first.expect_code(0).assert_clean();
+    let rerun = env.run(&report).await;
+    rerun.expect_code(0).assert_clean();
+    assert_eq!(first.json()["period"], rerun.json()["period"]);
 }

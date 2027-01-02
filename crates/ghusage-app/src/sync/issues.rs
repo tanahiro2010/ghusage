@@ -146,11 +146,11 @@ async fn sync_issues(
         sh.writable().await?;
         sh.store.borrow_mut().apply(&WriteBatch {
             account: subject.login.clone(),
-            coverage: vec![rec.clone()],
+            coverage: rec.clone().into_iter().collect(),
             ..Default::default()
         })?;
         let mut report = sh.report.borrow_mut();
-        report.coverage.push(rec);
+        report.coverage.extend(rec);
         report.failures.extend(failures);
     }
     Ok(())

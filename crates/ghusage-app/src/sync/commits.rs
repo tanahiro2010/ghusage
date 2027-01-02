@@ -165,7 +165,7 @@ async fn persist_commit_range(
     let status = CoverageStatus::combine(statuses);
     let reason = (!reasons.is_empty()).then(|| reasons.join("; "));
     let rec = record(DataKind::Commits, range, status, reason, subject, opts);
-    batch.coverage.push(rec.clone());
+    batch.coverage.extend(rec.clone());
     if !stale_copies.is_empty() {
         sh.writable().await?;
         sh.store
@@ -174,7 +174,7 @@ async fn persist_commit_range(
     }
     sh.writable().await?;
     sh.store.borrow_mut().apply(&batch)?;
-    sh.report.borrow_mut().coverage.push(rec);
+    sh.report.borrow_mut().coverage.extend(rec);
     Ok(())
 }
 
@@ -911,6 +911,12 @@ impl ListedBefore {
             .cursor(&sh.subject.login, &listing_key(sh.opts, repository_id))?;
         Ok(stored
             .and_then(|value| value.parse::<Self>().ok())
+            // The listing saw nothing after it started, even when its
+            // period ends later.
+            .map(|b| Self {
+                end: b.end.min(b.listed_at),
+                ..b
+            })
             .filter(|b| (b.start..b.end).contains(&range.start)))
     }
 

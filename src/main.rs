@@ -457,8 +457,9 @@ async fn run(cli: Cli) -> Result<i32> {
 }
 
 /// Opens a session and fills gaps for `period` unless offline. Returns the
-/// period to report: when the cache was synced within `--max-age`, it ends
-/// at that sync instead of fetching the last few minutes again.
+/// period to report: an unfinished period ends at the sync, and when the cache
+/// was synced within `--max-age`, at that sync instead of fetching the last few
+/// minutes again.
 /// Without consent, it shows the cache without syncing, and the third value
 /// says why.
 async fn prepared_session(
@@ -584,6 +585,14 @@ async fn synced_session(
                     }
                     Some(Err(e)) => eprintln!("warning: line counts not fetched: {}", clean(&e)),
                     _ => {}
+                }
+                // Time that has not happened yet is not missing: an unfinished
+                // period ends where this sync saw it, as when it is reused.
+                if let Some(until) = s.synced_until(period)?
+                    && now <= until
+                    && until < period.end
+                {
+                    shown = Period::new(period.start, until)?;
                 }
             }
             Err(
