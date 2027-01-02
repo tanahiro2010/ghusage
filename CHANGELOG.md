@@ -1,5 +1,14 @@
 # Changelog
 
+## [v0.6.0](https://github.com/tanahiro2010/ghusage/compare/v0.5.2...v0.6.0) - 2027-01-02
+
+- perf(github): ask the first page of the repository list conditionally by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/199
+- feat(app): say in the result when it was not fetched from GitHub by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/200
+- fix(cache): hide private repository names in cache status output by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/202
+- fix(sync): do not recheck open pull requests of unreadable repositories by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/204
+- test(github): make the unpaced search pages test independent of machine speed by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/205
+- fix(pr): hide team slugs of private repositories in redacted timelines by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/203
+
 ## [v0.5.2](https://github.com/tanahiro2010/ghusage/compare/v0.5.1...v0.5.2) - 2027-01-02
 
 - perf(storage): lower the SQLite page cache to 2 MiB by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/194
