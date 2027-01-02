@@ -807,6 +807,13 @@ async fn list_default_branches(
         )));
         match res {
             Ok(found) => {
+                // Access that was lost earlier is back.
+                if known.get(&repo.id).is_some_and(|k| !k.accessible) {
+                    sh.writable().await?;
+                    sh.store
+                        .borrow_mut()
+                        .set_repository_accessible(&repo.owner, &repo.name, true)?;
+                }
                 if found.status.is_complete() {
                     store_listing(sh, range, &repo, before, &found.items, known).await?;
                 }

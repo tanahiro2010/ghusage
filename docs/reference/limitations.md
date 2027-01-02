@@ -44,7 +44,9 @@ before relying on the numbers.
   refused (for example HTTP 403 because of organization SSO, or 404 after
   access was removed), commits coverage is `partial` and names the
   repository, and the repository is marked as no longer accessible. Empty
-  repositories are skipped without affecting coverage.
+  repositories are skipped without affecting coverage. Open pull requests
+  of a repository so marked keep their cached state and are not rechecked
+  until the repository can be read again.
 - **Commits must be linked to your account.** A commit is attributed to you
   when GitHub links its author to your account, usually by the commit email.
   Commits made with an email that is not associated with your account are

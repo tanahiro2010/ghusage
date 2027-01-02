@@ -4187,3 +4187,100 @@ async fn my_repositories_are_not_searched_again_when_their_listings_succeed() {
     let o = env.offline_json(&["overview"]).await.json();
     assert_eq!(o["metrics"]["commits"], 6);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_open_pull_request_of_a_deleted_repository_does_not_keep_later_periods_partial() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0);
+
+    // acme/widget, with the open pull request #20, is deleted and no search
+    // finds anything in it any more. A week passes, so #20 is rechecked.
+    let mut world = World::base();
+    world
+        .commits
+        .retain(|c| c["repository"]["full_name"] != "acme/widget");
+    world.prs.retain(|p| p.name != "widget");
+    world.issues.retain(|i| i.name != "widget");
+    reserve(&server, &world).await;
+    mount_widget_deleted(&server, &world).await;
+    rusqlite::Connection::open(env.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE pull_requests SET synced_at = synced_at - 8 * 86400",
+            [],
+        )
+        .unwrap();
+
+    // A later period, in which the deleted repository has no activity.
+    let sync = [
+        "sync",
+        "--since",
+        "2024-04-01",
+        "--until",
+        "2024-04-08",
+        "--format",
+        "json",
+    ];
+    env.run(&sync).await;
+    let s = env.run(&sync).await.json();
+    assert_eq!(s["status"], "complete", "{s:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_is_rechecked_again_once_its_repository_is_readable_again() {
+    let server = serve(&World::base()).await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(0);
+    let db = rusqlite::Connection::open(env.db_path()).unwrap();
+    let age = "UPDATE pull_requests SET synced_at = synced_at - 8 * 86400";
+    let synced_at = || -> i64 {
+        db.query_row(
+            "SELECT synced_at FROM pull_requests WHERE number = 20",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    // No search finds anything in acme/widget, before or after access returns.
+    let mut world = World::base();
+    world
+        .commits
+        .retain(|c| c["repository"]["full_name"] != "acme/widget");
+    world.prs.retain(|p| p.name != "widget");
+    world.issues.retain(|i| i.name != "widget");
+    reserve(&server, &world).await;
+    mount_widget_deleted(&server, &world).await;
+    db.execute(age, []).unwrap();
+    env.sync(&["--full"]).await.expect_code(4);
+
+    // Access returns: listing the repository succeeds with nothing new.
+    world.repo_mut("acme", "widget").default_branch.clear();
+    reserve(&server, &world).await;
+    env.sync(&["--full"]).await.expect_code(0);
+    let accessible: bool = db
+        .query_row(
+            "SELECT accessible FROM repositories WHERE name = 'widget'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(accessible);
+
+    reserve(&server, &World::base()).await;
+    db.execute(age, []).unwrap();
+    let aged = synced_at();
+    env.run(&[
+        "sync",
+        "--since",
+        "2024-04-01",
+        "--until",
+        "2024-04-08",
+        "--format",
+        "json",
+    ])
+    .await
+    .expect_code(0);
+    assert!(synced_at() > aged, "#20 was not rechecked");
+}
