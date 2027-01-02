@@ -894,3 +894,57 @@ async fn a_large_first_sync_asks_on_a_terminal_even_with_stored_consent() {
         assert_eq!(sent > 0, code == 0, "{answer:?}: {sent} requests");
     }
 }
+
+#[test]
+fn cache_status_json_hides_private_repository_names() {
+    use ghusage_core::coverage::{
+        CoverageGeneration, CoverageRecord, CoverageScope, CoverageStatus, CoverageVisibility,
+        DataKind,
+    };
+
+    let d = tempfile::tempdir().unwrap();
+    let now = jiff::Timestamp::now();
+    let start = now - jiff::SignedDuration::from_hours(24);
+    let reason = "1 repositories not accessible: acme/secret-plans";
+    {
+        let mut store =
+            ghusage_storage::Store::open(&ghusage_app::paths::db_path(d.path())).unwrap();
+        let run = store.begin_sync_run("me", None, start).unwrap();
+        store
+            .finish_sync_run(
+                run,
+                "partial",
+                now,
+                None,
+                Some("acme/secret-plans#7: not found or not accessible"),
+            )
+            .unwrap();
+        store
+            .apply(&ghusage_storage::WriteBatch {
+                account: "me".into(),
+                coverage: vec![CoverageRecord {
+                    kind: DataKind::Commits,
+                    start,
+                    end: now,
+                    status: CoverageStatus::Partial,
+                    scope: CoverageScope {
+                        visibility: CoverageVisibility::All,
+                        generation: CoverageGeneration::CommitsListingSearchV1,
+                    },
+                    description: String::new(),
+                    reason: Some(reason.into()),
+                    recorded_at: now,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let out = ghusage(&d)
+        .args(["cache", "status", "--format", "json", "--user", "me"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("\"partial\""), "{stdout}");
+    assert!(!stdout.contains("secret-plans"), "{stdout}");
+}

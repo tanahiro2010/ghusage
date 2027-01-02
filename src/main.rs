@@ -1246,7 +1246,8 @@ fn cache_cmd(g: &GlobalArgs, c: CacheCommand, zone: Zone) -> Result<i32> {
             print_stdout("Cache cleared. Credentials were not changed.\n")?;
         }
         CacheCommand::Status => {
-            let status = commands::cache_status(&cfg, g.user.as_deref(), Timestamp::now())?;
+            let redact = g.format != Format::Table && !g.include_private;
+            let status = commands::cache_status(&cfg, g.user.as_deref(), Timestamp::now(), redact)?;
             if g.format == Format::Json {
                 let v = serde_json::json!({
                     "path": status.path,

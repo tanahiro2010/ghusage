@@ -442,7 +442,7 @@ error: --format csv is not available for this command; use table or json
 | プルリクエストと Issue の URL | 空文字列 |
 | レビュー、コメント、イベントの URL、リポジトリの URL | `null` |
 | レビュースレッドのファイルパス、ラベル名とマイルストーン名、変更前のタイトル、CI のチェック名 | 削除 |
-| カバレッジの理由と `sync` の失敗の説明に出てくるリポジトリ名 | `[private repository]`(公開だと分かっていないリポジトリすべて) |
+| カバレッジの理由、`sync` の失敗の説明、`cache status` の `last_sync.message` に出てくるリポジトリ名 | `[private repository]`(公開だと分かっていないリポジトリすべて) |
 | 公開だと分かっていないリポジトリの `ghusage commit` | リポジトリは `private/repo-<16 進数 8 文字>`、`url` は `null`、メッセージは `[private]`、ファイルパスは `[private]`。旧パス、diff、git の名前は出さない |
 
 人のログイン名(自分の分もほかの人の分も)と GitHub node ID は伏せません。表形式の出力とターミナル UI は、自分にだけ表示されるものなので、常に実際の名前を表示します。
