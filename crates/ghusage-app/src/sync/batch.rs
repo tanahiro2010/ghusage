@@ -487,7 +487,12 @@ fn stale_open_prs(
                 .is_none_or(|t| opts.now - t > opts.recheck_open_after)
         })
         .filter_map(|pr| {
-            let repo = ds.repositories.get(&pr.repository_id)?;
+            // A repository that cannot be read would fail every sync and
+            // leave every period partial.
+            let repo = ds
+                .repositories
+                .get(&pr.repository_id)
+                .filter(|repo| repo.accessible)?;
             Some((
                 pr.id.clone(),
                 (RepositoryRef::new(repo.owner.clone(), repo.name.clone()), pr.number),
