@@ -4,6 +4,7 @@
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
+use ghusage_app::freshness::NotFetchedReason;
 use ghusage_app::session::{Session, SessionConfig};
 use ghusage_app::sync::SyncProgress;
 use ghusage_core::time::Period;
@@ -28,7 +29,11 @@ pub enum SyncMsg {
         failures: Vec<String>,
         /// Human-readable summary of the run.
         summary: String,
+        /// Why the run fetched nothing, when it did not.
+        not_fetched: Option<NotFetchedReason>,
     },
+    /// GitHub could not be reached; a [`SyncMsg::Failed`] follows.
+    Unreachable,
     /// The sync could not run or stopped with an error (including network
     /// loss). Cached data stays usable.
     Failed(String),
@@ -103,6 +108,10 @@ fn sync_blocking(
         let progress = |p: SyncProgress| {
             drop(tx.send(SyncMsg::Progress(describe_progress(&p))));
         };
+        if session.offline_state().reason.is_some() {
+            drop(tx.send(SyncMsg::Unreachable));
+        }
+        let complete_before = !session.needs_sync(period).map_err(|e| e.to_string())?;
         let report = session
             .sync(period, false, concurrency.max(1), &progress)
             .await
@@ -129,7 +138,16 @@ fn sync_blocking(
             report.issues_found,
             report.api.requests
         );
+        let found_nothing = report.commits_found == 0
+            && report.pull_requests_fetched == 0
+            && report.issues_fetched == 0;
+        let not_fetched = if report.fetched_nothing() {
+            Some(NotFetchedReason::SyncFailed)
+        } else {
+            (complete_before && found_nothing).then_some(NotFetchedReason::AlreadySynced)
+        };
         drop(tx.send(SyncMsg::Finished {
+            not_fetched,
             complete: report.is_complete(),
             failures: report.failures.clone(),
             summary,

@@ -6,6 +6,7 @@ pub mod commit;
 pub mod consent;
 pub mod csv_out;
 pub mod error;
+pub mod freshness;
 pub mod gate;
 pub mod large_sync;
 pub mod paths;

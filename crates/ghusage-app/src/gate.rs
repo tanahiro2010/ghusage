@@ -1,6 +1,7 @@
 //! Decides, before any request, whether a run may contact GitHub, and asks
 //! the user when it has to.
 
+use crate::freshness::NotFetchedReason;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -355,6 +356,16 @@ pub enum Withheld {
 }
 
 impl Withheld {
+    /// The same cause, as shown with the cached result.
+    #[must_use]
+    pub const fn reason(&self) -> NotFetchedReason {
+        match self {
+            Self::NoConsent => NotFetchedReason::NoConsent,
+            Self::AccountRefused(_) => NotFetchedReason::AccountRefused,
+            Self::LargeSync(_) => NotFetchedReason::LargeSyncRefused,
+        }
+    }
+
     /// Explains what happened and how to allow syncing; `what` follows the
     /// explanation, e.g. "; showing cached data".
     #[must_use]

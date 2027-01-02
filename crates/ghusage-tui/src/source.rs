@@ -145,7 +145,7 @@ impl DataSource for SessionSource {
             status: r.status,
             message: r.message,
         });
-        info.synced_at = info.last_sync.as_ref().and_then(|r| r.finished_at);
+        info.synced_at = self.session.last_synced_at().ok().flatten();
         if !cache.errors.is_empty() {
             info.error = Some(cache.errors.join("; "));
         }

@@ -59,6 +59,7 @@ fn without_times(mut value: Value) -> Value {
                         k.as_str(),
                         "generated_at"
                             | "synced_at"
+                            | "last_synced_at"
                             | "observed_at"
                             | "started_at"
                             | "finished_at"

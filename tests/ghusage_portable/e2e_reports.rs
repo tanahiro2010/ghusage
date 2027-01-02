@@ -810,6 +810,8 @@ async fn no_cache_reports_match_cached_reports_and_leave_no_database() {
         // The time of the last sync is the only thing allowed to differ.
         a.as_object_mut().unwrap().remove("synced_at");
         b.as_object_mut().unwrap().remove("synced_at");
+        a.as_object_mut().unwrap().remove("not_fetched_from_github");
+        b.as_object_mut().unwrap().remove("not_fetched_from_github");
         assert_eq!(a, b, "{cmd}: --no-cache differs from the cached report");
     }
     // The fresh run fetched the whole base world.

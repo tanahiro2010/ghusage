@@ -8,4 +8,5 @@ mod common;
 mod commits;
 mod details;
 mod navigation;
+mod not_fetched;
 mod screens;

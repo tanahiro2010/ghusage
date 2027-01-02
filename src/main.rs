@@ -10,7 +10,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
+use ghusage_app::commit::CommitSource;
 use ghusage_app::consent::NoNetworkReason;
+use ghusage_app::freshness::{NotFetched, NotFetchedReason};
 use ghusage_app::gate::{self, Access, AccountChange, Withheld};
 use ghusage_app::report::{self, QueryContext, ReportKind};
 use ghusage_app::session::{Session, SessionConfig};
@@ -460,13 +462,13 @@ async fn run(cli: Cli) -> Result<i32> {
 /// period to report: an unfinished period ends at the sync, and when the cache
 /// was synced within `--max-age`, at that sync instead of fetching the last few
 /// minutes again.
-/// Without consent, it shows the cache without syncing, and the third value
-/// says why.
+/// Without consent, it shows the cache without syncing. The third value says
+/// why nothing was fetched, when nothing was.
 async fn prepared_session(
     g: &GlobalArgs,
     period: Period,
     zone: Zone,
-) -> Result<(Session, Period, Option<Withheld>)> {
+) -> Result<(Session, Period, Option<NotFetchedReason>)> {
     let mut cfg = session_config(g);
     let mut withheld = match authorize(g, &mut cfg, Some((period, false, &zone)))? {
         Access::Denied(NoNetworkReason::NoConsent) => Some(Withheld::NoConsent),
@@ -494,10 +496,10 @@ async fn prepared_session(
         print_failed_usage(&usage.stats(), &usage.rate_limits());
     }
     match report_failed_usage(&usage, synced)? {
-        Ok((s, shown)) => Ok((s, shown, None)),
+        Ok((s, shown, not_fetched)) => Ok((s, shown, not_fetched)),
         Err(withheld) => {
             let s = cached_session(cfg, &withheld).await?;
-            Ok((s, period, Some(withheld)))
+            Ok((s, period, Some(withheld.reason())))
         }
     }
 }
@@ -507,19 +509,25 @@ async fn synced_session(
     cfg: SessionConfig,
     period: Period,
     zone: &Zone,
-) -> Result<(Session, Period)> {
+) -> Result<(Session, Period, Option<NotFetchedReason>)> {
     // A remembered viewer is checked at the same time as the sync starts;
     // when nothing is synced, it is checked before the cache is shown.
     let mut s = Session::open_deferred(cfg).await?;
     s.set_line_counts(line_counts_while_syncing(g, false));
     let mut shown = period;
-    loop {
+    let not_fetched = loop {
         if s.is_offline() || !s.needs_sync(period)? {
             if s.is_unconfirmed() {
                 s.confirm_subject().await?;
                 continue;
             }
-            break;
+            break Some(if s.offline_state().reason.is_some() {
+                NotFetchedReason::Unreachable
+            } else if s.is_offline() {
+                NotFetchedReason::Offline
+            } else {
+                NotFetchedReason::AlreadySynced
+            });
         }
         let now = Timestamp::now();
         let max_age =
@@ -543,7 +551,7 @@ async fn synced_session(
                 zone.format(until, "%Y-%m-%d %H:%M")
             );
             shown = Period::new(period.start, until)?;
-            break;
+            break Some(NotFetchedReason::RecentlySynced);
         }
         let progress = progress::Progress::start(s.api_activity());
         let mut synced = s
@@ -562,8 +570,12 @@ async fn synced_session(
             Err(_) => None,
         };
         drop(progress);
+        let mut failed = Some(NotFetchedReason::SyncFailed);
         match synced {
             Ok(mut r) => {
+                if !r.fetched_nothing() {
+                    failed = None;
+                }
                 update_api_stats(&mut r, &s);
                 let rejected = matches!(
                     counted,
@@ -623,15 +635,19 @@ async fn synced_session(
                 eprintln!("warning: sync failed, showing cached data: {}", clean(&e));
             }
         }
-        break;
-    }
+        break if s.offline_state().reason.is_some() {
+            failed.map(|_| NotFetchedReason::Unreachable)
+        } else {
+            failed
+        };
+    };
     if let Some(reason) = &s.offline_state().reason {
         eprintln!(
             "warning: GitHub is not reachable ({}); showing cached data",
             clean(reason)
         );
     }
-    Ok((s, shown))
+    Ok((s, shown, not_fetched))
 }
 
 /// When a sync fetches line counts while it runs: with `--diff-stats`, and
@@ -731,7 +747,8 @@ async fn report_cmd(
     kind: ReportKind,
     details: bool,
 ) -> Result<i32> {
-    let (s, period, withheld) = prepared_session(g, period(g, cmd, &zone)?, zone.clone()).await?;
+    let (s, period, not_fetched) =
+        prepared_session(g, period(g, cmd, &zone)?, zone.clone()).await?;
     let ctx = QueryContext {
         period,
         zone,
@@ -741,7 +758,11 @@ async fn report_cmd(
         synced_at: s.last_synced_at()?,
     };
     let ds = s.take_dataset_for(Some(period), &ctx.zone, &ctx.filter)?;
-    let r = report::build_owned(ds, &ctx, kind);
+    let mut r = report::build_owned(ds, &ctx, kind);
+    r.not_fetched_from_github = not_fetched.map(|reason| NotFetched {
+        reason,
+        last_synced_at: ctx.synced_at,
+    });
     let out = match g.format {
         Format::Table => {
             render::report(&r, kind, details, style(g, std::io::stdout().is_terminal()))
@@ -756,8 +777,10 @@ async fn report_cmd(
     };
     print_stdout(&out)?;
     // Without consent, the note printed when opening the cache says enough.
-    if s.is_offline()
-        && withheld.is_none()
+    if matches!(
+        not_fetched,
+        Some(NotFetchedReason::Offline | NotFetchedReason::Unreachable)
+    ) && s.is_offline()
         && !r.overall_coverage().is_complete()
         && g.format == Format::Table
     {
@@ -793,9 +816,11 @@ async fn pr_cmd(g: &GlobalArgs, a: &cli::PrArgs, zone: Zone) -> Result<i32> {
         );
     }
     let loaded = s.load_pr(&owner, &name, number).await;
+    let mut not_fetched = single_item_reason(&s, withheld.as_ref());
     let loaded = match loaded {
         Ok(result) => {
             if let Some(error) = result.refresh_error.as_deref() {
+                not_fetched = Some(NotFetchedReason::SyncFailed);
                 eprintln!(
                     "warning: could not refresh pull request, showing cached data: {}",
                     clean(&error)
@@ -823,8 +848,12 @@ async fn pr_cmd(g: &GlobalArgs, a: &cli::PrArgs, zone: Zone) -> Result<i32> {
     };
     let ds = s.pr_dataset(&pr_id)?;
     let redact = g.format != Format::Table && !g.include_private;
-    let r = report::pr_report(&ds, &pr_id, &types, zone, redact)
+    let mut r = report::pr_report(&ds, &pr_id, &types, zone, redact)
         .ok_or_else(|| AppError::Other("pull request not found in cache".into()))?;
+    r.not_fetched_from_github = not_fetched.map(|reason| NotFetched {
+        reason,
+        last_synced_at: r.synced_at,
+    });
     let out = match g.format {
         Format::Table => render::pr(&r, a.timeline, style(g, std::io::stdout().is_terminal())),
         Format::Json => to_json(&r)?,
@@ -833,6 +862,17 @@ async fn pr_cmd(g: &GlobalArgs, a: &cli::PrArgs, zone: Zone) -> Result<i32> {
     };
     print_stdout(&out)?;
     Ok(require_complete(g, r.coverage))
+}
+
+/// Why a `pr` or `commit` session cannot fetch, when it cannot.
+fn single_item_reason(s: &Session, withheld: Option<&Withheld>) -> Option<NotFetchedReason> {
+    if let Some(withheld) = withheld {
+        Some(withheld.reason())
+    } else if s.offline_state().reason.is_some() {
+        Some(NotFetchedReason::Unreachable)
+    } else {
+        s.is_offline().then_some(NotFetchedReason::Offline)
+    }
 }
 
 /// Opens a session for `pr` and `commit`, and why GitHub was left out when
@@ -886,7 +926,14 @@ async fn commit_cmd(g: &GlobalArgs, a: &cli::CommitArgs, zone: Zone) -> Result<i
         (loaded, _) => loaded?,
     };
     let redact = g.format != Format::Table && !g.include_private;
-    let r = ghusage_app::commit::report(&loaded, a.patch, redact);
+    let mut r = ghusage_app::commit::report(&loaded, a.patch, redact);
+    if r.source == CommitSource::Cache {
+        r.not_fetched_from_github = Some(NotFetched {
+            reason: single_item_reason(&s, withheld.as_ref())
+                .unwrap_or(NotFetchedReason::AlreadyCached),
+            last_synced_at: Some(r.fetched_at),
+        });
+    }
     let out = match g.format {
         Format::Json => to_json(&r)?,
         _ => render::commit(&r, zone, style(g, std::io::stdout().is_terminal())),
@@ -1071,6 +1118,8 @@ async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {
         Access::LargeSyncRefused(large) => Some(Withheld::LargeSync(large)),
         _ => None,
     };
+    // Why the background sync will not run, when it will not.
+    let mut cache_only = None;
     // The TUI reads from the cache and syncs in the background.
     cfg.offline = true;
     let cached = Session::open(cfg.clone()).await.map(drop);
@@ -1089,6 +1138,7 @@ async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {
             Err(e) if cached.is_ok() => {
                 eprintln!("warning: {}; showing cached data", clean(&e));
                 online = false;
+                cache_only = Some(NotFetchedReason::SyncFailed);
             }
             Err(e) => return Err(e),
         }
@@ -1110,6 +1160,7 @@ async fn tui_cmd(g: &GlobalArgs, cmd: &Command, zone: Zone) -> Result<i32> {
         filter: filter(g),
         session: cfg,
         background_sync: online,
+        not_fetched: withheld.as_ref().map(Withheld::reason).or(cache_only),
         concurrency: g.jobs as usize,
         commit_basis: commit_basis(g),
     };

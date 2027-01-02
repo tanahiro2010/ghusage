@@ -1316,6 +1316,7 @@ fn json_output_matches_documented_schema() {
         "activity_breakdown",
         "coverage",
         "synced_at",
+        "not_fetched_from_github",
         "private_repositories_redacted",
     ];
     let check_summary = |s: &serde_json::Value| {
@@ -1574,6 +1575,7 @@ fn json_output_matches_documented_schema() {
             "timeline",
             "coverage",
             "synced_at",
+            "not_fetched_from_github",
             "private_repositories_redacted",
         ],
     );

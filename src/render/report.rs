@@ -12,6 +12,7 @@ pub(crate) fn report(r: &Report, kind: ReportKind, details: bool, style: Style) 
         ReportKind::Commits => render_commits(&mut out, r, &zone, style),
     }
     out.push('\n');
+    out.push_str(&not_fetched_line(r.not_fetched_from_github, &zone, style));
     out.push_str(&coverage_lines(&r.coverage, r.synced_at, &zone, style));
     out
 }

@@ -142,6 +142,7 @@ async fn commit_is_fetched_once_then_shown_from_the_cache() {
         assert!(out.contains(needle), "missing {needle:?}:\n{out}");
     }
     assert!(!out.contains('\u{1b}'), "escape sequence in output:\n{out}");
+    assert!(!out.contains("Not fetched from GitHub!"), "{out}");
 
     // The same commit is read from the cache, offline, by full SHA.
     assert!(
@@ -153,6 +154,7 @@ async fn commit_is_fetched_once_then_shown_from_the_cache() {
     assert_eq!(v["repository"], "acme/widget");
     assert_eq!(v["sha"], SHA);
     assert_eq!(v["source"], "cache");
+    assert_eq!(v["not_fetched_from_github"]["reason"], "offline");
     assert_eq!(v["is_merge"], false);
     assert_eq!(v["stats"]["files"], 2);
     assert_eq!(v["files"][0]["patch_available"], true);

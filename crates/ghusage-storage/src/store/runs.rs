@@ -117,6 +117,24 @@ impl Store {
         Ok(u64::try_from(n).unwrap_or_default())
     }
 
+    /// When the latest sync that fetched data for an account finished.
+    pub fn last_data_sync_at(&self, account: &str) -> Result<Option<Timestamp>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT s.*, a.login FROM sync_runs s JOIN accounts a ON a.id = s.account_id \
+                 WHERE a.login = ?1 AND s.status IN ('success', 'partial', 'incomplete') \
+                 ORDER BY s.started_at DESC, s.started_at_ns DESC, s.id DESC LIMIT 1",
+                params![account],
+                |r| Ok(sync_run_from_row(r)),
+            )
+            .optional()
+            .map_err(|e| classify(e.into()))?
+            .transpose()
+            .map_err(classify)?
+            .and_then(|r| r.finished_at))
+    }
+
     /// Returns the most recently started sync record for an account.
     pub fn last_sync_run(&self, account: &str) -> Result<Option<SyncRun>> {
         self.conn

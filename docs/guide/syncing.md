@@ -502,6 +502,16 @@ needed). It cannot be combined with `sync` or `--no-cache`.
   `error: no cached data for the authenticated user; run `ghusage sync` online first or pass --user`.
 - `ghusage pr --offline` only works for pull requests already in the cache.
 
+## Results that were not fetched {#not-fetched}
+
+When a report is built from the cache without asking GitHub (`--offline`,
+data newer than `--max-age`, no consent, a large sync that was not allowed,
+GitHub not reachable, or a sync that failed), the result says so. Tables and
+Markdown show a line such as
+`Not fetched from GitHub! (--offline; last sync: 2026-01-02 09:30)`, JSON has
+`not_fetched_from_github`, and the TUI status bar shows the same line. CSV is
+unchanged, and the warnings on stderr stay. A run that synced shows nothing.
+
 ## `--no-cache`
 
 `--no-cache` fetches the requested period into a temporary in-memory database

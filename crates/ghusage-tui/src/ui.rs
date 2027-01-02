@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 
+use ghusage_app::freshness::NotFetched;
 use ghusage_app::report::Report;
 use ghusage_core::coverage::CoverageStatus;
 use ghusage_core::metrics::{IssueRow, ReviewDirection, Summary};

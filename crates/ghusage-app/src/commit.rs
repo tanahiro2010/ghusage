@@ -9,6 +9,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::error::AppError;
+use crate::freshness::NotFetched;
 use crate::report::{SCHEMA_VERSION, short_hash};
 use crate::session::Session;
 
@@ -207,6 +208,8 @@ pub struct CommitReport {
     pub fetched_at: Timestamp,
     /// Whether private repository details were redacted.
     pub private_repositories_redacted: bool,
+    /// Set when nothing was fetched from GitHub for this result.
+    pub not_fetched_from_github: Option<NotFetched>,
 }
 
 /// Builds a report for a commit.
@@ -277,5 +280,6 @@ pub fn report(loaded: &LoadedCommit, include_patch: bool, redact_private: bool) 
         source: loaded.source,
         fetched_at: d.fetched_at,
         private_repositories_redacted: redact_private,
+        not_fetched_from_github: None,
     }
 }

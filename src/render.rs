@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 
 use ghusage_app::commit::{CommitReport, CommitSource, PersonReport};
+use ghusage_app::freshness::NotFetched;
 use ghusage_app::report::{PrReport, Report, ReportKind};
 use ghusage_core::commit::DiffLineKind;
 use ghusage_core::coverage::{CoverageStatus, CoverageSummary};
@@ -213,6 +214,11 @@ fn header(r: &Report, zone: &Zone, title: &str, style: Style) -> String {
         s.push_str(&style.dim("private repository names are hidden\n"));
     }
     s
+}
+
+/// Says that the result is cached data only; empty when it was fetched.
+fn not_fetched_line(not_fetched: Option<NotFetched>, zone: &Zone, style: Style) -> String {
+    not_fetched.map_or_else(String::new, |n| style.warn(&n.line(zone)) + "\n")
 }
 
 /// Coverage footer: always shown so incomplete data is never silent.
@@ -697,6 +703,7 @@ pub(crate) fn pr(r: &PrReport, timeline: bool, style: Style) -> String {
         ));
     }
     out.push('\n');
+    out.push_str(&not_fetched_line(r.not_fetched_from_github, &zone, style));
     out.push_str(&style.dim(&format!(
         "Coverage: {}  (synced: {})\n",
         r.coverage.as_str(),
@@ -840,6 +847,7 @@ pub(crate) fn commit(r: &CommitReport, zone: Zone, style: Style) -> String {
             }
         }
     }
+    out.push_str(&not_fetched_line(r.not_fetched_from_github, &zone, style));
     if r.private_repositories_redacted && r.message == "[private]" {
         out.push_str(&style.dim(
             "Repository name, message, file paths and diffs of a private repository are hidden; use --include-private to show them.\n",
@@ -905,6 +913,9 @@ pub(crate) fn report_markdown(r: &Report, kind: ReportKind) -> Option<String> {
                     .chain([r.metrics.diff_stats]),
             )));
         }
+    }
+    if let Some(n) = r.not_fetched_from_github {
+        let _ = writeln!(out, "\n**{}**", md_text(&n.line(&zone)));
     }
     let mut notes = vec![format!(
         "Coverage: {}",

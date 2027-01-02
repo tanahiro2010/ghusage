@@ -115,7 +115,9 @@ pub async fn run(
             // finished sync (see `Store::completed_sync_runs`): it did not
             // fetch what it was asked for, so a sync that does is still the
             // first one.
-            let sync_status = if !report.failed_phases.is_empty() {
+            let sync_status = if report.fetched_nothing() {
+                "failed"
+            } else if !report.failed_phases.is_empty() {
                 "incomplete"
             } else if report.is_complete() {
                 "success"

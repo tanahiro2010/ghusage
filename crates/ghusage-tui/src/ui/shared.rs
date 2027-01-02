@@ -148,6 +148,16 @@ pub const fn key_hint(app: &App) -> &'static str {
     }
 }
 
+fn not_fetched_line(app: &App) -> Option<String> {
+    app.not_fetched.filter(|_| !app.sync.running).map(|reason| {
+        NotFetched {
+            reason,
+            last_synced_at: app.system.synced_at,
+        }
+        .line(&app.zone)
+    })
+}
+
 fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
     if app.search_mode {
         let q = app
@@ -161,14 +171,18 @@ fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
         );
         return;
     }
-    let mut parts = vec!["cached".to_string()];
+    let not_fetched = not_fetched_line(app);
+    let synced = not_fetched.is_none();
+    let mut parts = vec![not_fetched.unwrap_or_else(|| "cached".into())];
     if let Some(c) = app.coverage() {
         parts.push(format!("coverage: {}", coverage_text(c)));
     }
-    parts.push(match app.system.synced_at {
-        Some(t) => format!("synced {}", app.zone.format(t, "%m-%d %H:%M")),
-        None => "never synced".into(),
-    });
+    if synced {
+        parts.push(match app.system.synced_at {
+            Some(t) => format!("synced {}", app.zone.format(t, "%m-%d %H:%M")),
+            None => "never synced".into(),
+        });
+    }
     if app.is_computing() {
         parts.push("⧗ computing".into());
     }
@@ -422,9 +436,12 @@ fn coverage_line(app: &App, r: &Report) -> String {
             });
         }
     }
-    parts.push(match app.system.synced_at {
-        Some(t) => format!("synced {}", app.zone.format(t, "%Y-%m-%d %H:%M")),
-        None => "never synced".into(),
+    parts.push(match not_fetched_line(app) {
+        Some(line) => line,
+        None => match app.system.synced_at {
+            Some(t) => format!("synced {}", app.zone.format(t, "%Y-%m-%d %H:%M")),
+            None => "never synced".into(),
+        },
     });
     parts.join(" · ")
 }

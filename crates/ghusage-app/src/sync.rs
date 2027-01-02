@@ -181,6 +181,12 @@ impl SyncReport {
         self.failures.is_empty() && self.coverage.iter().all(|c| c.status.is_complete())
     }
 
+    /// Whether every phase failed, so the run fetched no data.
+    #[must_use]
+    pub const fn fetched_nothing(&self) -> bool {
+        self.failed_phases.len() == DataKind::ALL.len()
+    }
+
     /// Takes the line counts fetched during the sync, or why they were not,
     /// when the sync was asked for them.
     pub fn take_line_counts(&mut self) -> Option<Result<LineCountSync>> {
