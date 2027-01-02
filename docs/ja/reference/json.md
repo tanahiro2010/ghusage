@@ -441,7 +441,7 @@ error: --format csv is not available for this command; use table or json
 | コミットメッセージの1行目(`commits`) | JSON では `null`、CSV では空 |
 | プルリクエストと Issue の URL | 空文字列 |
 | レビュー、コメント、イベントの URL、リポジトリの URL | `null` |
-| レビュースレッドのファイルパス、ラベル名とマイルストーン名、変更前のタイトル、CI のチェック名 | 削除 |
+| レビュースレッドのファイルパス、レビュー依頼先の team の slug、ラベル名とマイルストーン名、変更前のタイトル、CI のチェック名 | 削除 |
 | カバレッジの理由、`sync` の失敗の説明、`cache status` の `last_sync.message` に出てくるリポジトリ名 | `[private repository]`(公開だと分かっていないリポジトリすべて) |
 | 公開だと分かっていないリポジトリの `ghusage commit` | リポジトリは `private/repo-<16 進数 8 文字>`、`url` は `null`、メッセージは `[private]`、ファイルパスは `[private]`。旧パス、diff、git の名前は出さない |
 

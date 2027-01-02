@@ -617,11 +617,11 @@ fn append_timeline(
                 EventType::PrHeadForcePushed
             }
             "ReviewRequestedEvent" => {
-                meta.set_target(Named::label(&item.requested_reviewer));
+                set_requested_reviewer(&mut meta, &item.requested_reviewer);
                 EventType::ReviewRequested
             }
             "ReviewRequestRemovedEvent" => {
-                meta.set_target(Named::label(&item.requested_reviewer));
+                set_requested_reviewer(&mut meta, &item.requested_reviewer);
                 EventType::ReviewRequestRemoved
             }
             "AssignedEvent" => {
@@ -942,4 +942,10 @@ fn append_checks(
         );
     }
     tracker.skipped(Collection::Checks, "checks", bad);
+}
+
+fn set_requested_reviewer(meta: &mut EventMeta, reviewer: &Option<Named>) {
+    meta.set_target(Named::label(reviewer));
+    let is_login = reviewer.as_ref().is_some_and(|r| r.login.is_some());
+    meta.target_is_login = is_login.then_some(true);
 }

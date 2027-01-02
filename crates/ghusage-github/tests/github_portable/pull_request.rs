@@ -550,6 +550,16 @@ async fn review_threads_resolved_and_outdated() {
 }
 
 #[tokio::test]
+async fn only_requested_accounts_are_marked_as_logins() {
+    let b = fetch_rich().await;
+    let user = find(&b, &EventId::timeline("RRE_1"));
+    assert_eq!(user.meta.target_is_login, Some(true));
+    let team = find(&b, &EventId::timeline("RRE_2"));
+    assert_eq!(team.meta.target(), Some("core"));
+    assert_eq!(team.meta.target_is_login, None);
+}
+
+#[tokio::test]
 async fn force_push_and_current_commit_set() {
     let b = fetch_rich().await;
     assert_eq!(b.current_commit_shas, vec![oid(1), oid(3)]);

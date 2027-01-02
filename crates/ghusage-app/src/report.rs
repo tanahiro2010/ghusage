@@ -580,8 +580,27 @@ pub fn redact_owned(mut out: Dataset) -> Dataset {
             c.reason = Some(scrub_names(r, &public));
         }
     }
+    // A requested reviewer that is not known to be an account may be a
+    // team, whose slug is private.
+    let logins: BTreeSet<String> = out
+        .events
+        .iter()
+        .filter_map(|e| e.actor.login.as_deref())
+        .chain([out.subject.login.as_str()])
+        .map(str::to_ascii_lowercase)
+        .collect();
     for e in &mut out.events {
         if private.contains(&e.repository_id) {
+            if matches!(
+                e.event_type,
+                EventType::ReviewRequested | EventType::ReviewRequestRemoved
+            ) && e.meta.target_is_login != Some(true)
+                && e.meta
+                    .target()
+                    .is_some_and(|t| !logins.contains(&t.to_ascii_lowercase()))
+            {
+                e.meta.set_target(None);
+            }
             e.url = None;
             e.meta.set_previous_title(None);
             if matches!(

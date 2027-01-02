@@ -508,7 +508,7 @@ way.
 | Commit message headlines (`commits`) | `null` in JSON, empty in CSV |
 | Pull request and issue URLs | empty string |
 | Review, comment and event URLs, repository URLs | `null` |
-| Review thread file paths, label and milestone names, previous titles, CI check names | removed |
+| Review thread file paths, team slugs of review requests, label and milestone names, previous titles, CI check names | removed |
 | Repository names in coverage reasons, in `sync` failures and in the `last_sync.message` of `cache status` | `[private repository]` (any repository not known to be public) |
 | `ghusage commit` of a repository not known to be public | repository `private/repo-<8 hex characters>`, `url` `null`, message `[private]`, file paths `[private]`, no previous paths, diffs and git names removed |
 

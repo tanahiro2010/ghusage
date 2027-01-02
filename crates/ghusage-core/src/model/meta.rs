@@ -26,6 +26,9 @@ pub struct EventMeta {
     /// to existing review threads (GitHub records every thread reply as a
     /// review with no body). Such reviews are not counted as submissions.
     pub thread_reply_only: Option<bool>,
+    /// Set on a review request event when the requested reviewer is an
+    /// account. Unset for a team, and for events cached before this field.
+    pub target_is_login: Option<bool>,
     /// Set when a resync observed that the source object no longer exists.
     pub removed_observed_at: Option<Timestamp>,
     commit: Option<Box<CommitDetails>>,
@@ -252,6 +255,8 @@ struct MetaJson<'a> {
     removed_observed_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message_headline: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_is_login: Option<bool>,
 }
 
 /// [`MetaJson`] as read back; a missing key is an unset field.
@@ -295,6 +300,8 @@ struct StoredMetaJson {
     removed_observed_at: Option<Timestamp>,
     #[serde(default)]
     message_headline: Option<String>,
+    #[serde(default)]
+    target_is_login: Option<bool>,
 }
 
 impl Serialize for EventMeta {
@@ -319,6 +326,7 @@ impl Serialize for EventMeta {
             thread_reply_only: self.thread_reply_only,
             removed_observed_at: self.removed_observed_at,
             message_headline: self.message_headline(),
+            target_is_login: self.target_is_login,
         }
         .serialize(serializer)
     }
@@ -333,6 +341,7 @@ impl<'de> Deserialize<'de> for EventMeta {
             check_outcome: json.check_outcome,
             via_merge: json.via_merge,
             thread_reply_only: json.thread_reply_only,
+            target_is_login: json.target_is_login,
             removed_observed_at: json.removed_observed_at,
             commit: boxed_unless_empty(CommitDetails {
                 sha: json.sha,
