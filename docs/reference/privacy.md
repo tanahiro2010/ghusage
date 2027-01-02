@@ -63,7 +63,7 @@ JSON, CSV and Markdown output are often shared or committed somewhere, so
 by default they hide information about private and internal repositories: repository
 names become `<owner>/repo-<hash>` (with `private` as owner for repositories
 you do not own), pull request and issue titles become `[private]`, and URLs,
-file paths, label names, previous titles and CI check names are removed. The
+file paths, team slugs of review requests, label names, previous titles and CI check names are removed. The
 numbers do not change.
 
 Pass `--include-private` to include real names, titles and URLs.
