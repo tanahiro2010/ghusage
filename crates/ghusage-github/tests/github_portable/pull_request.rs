@@ -556,7 +556,7 @@ async fn only_requested_accounts_are_marked_as_logins() {
     assert_eq!(user.meta.target_is_login, Some(true));
     let team = find(&b, &EventId::timeline("RRE_2"));
     assert_eq!(team.meta.target(), Some("core"));
-    assert_eq!(team.meta.target_is_login, None);
+    assert_eq!(team.meta.target_is_login, Some(false));
 }
 
 #[tokio::test]

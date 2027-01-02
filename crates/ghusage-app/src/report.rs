@@ -580,8 +580,8 @@ pub fn redact_owned(mut out: Dataset) -> Dataset {
             c.reason = Some(scrub_names(r, &public));
         }
     }
-    // A requested reviewer that is not known to be an account may be a
-    // team, whose slug is private.
+    // A requested reviewer that is a team has a private slug. Events cached
+    // without the kind keep a target only if it is a known login.
     let logins: BTreeSet<String> = out
         .events
         .iter()
@@ -594,11 +594,11 @@ pub fn redact_owned(mut out: Dataset) -> Dataset {
             if matches!(
                 e.event_type,
                 EventType::ReviewRequested | EventType::ReviewRequestRemoved
-            ) && e.meta.target_is_login != Some(true)
-                && e.meta
+            ) && !e.meta.target_is_login.unwrap_or_else(|| {
+                e.meta
                     .target()
-                    .is_some_and(|t| !logins.contains(&t.to_ascii_lowercase()))
-            {
+                    .is_some_and(|t| logins.contains(&t.to_ascii_lowercase()))
+            }) {
                 e.meta.set_target(None);
             }
             e.url = None;

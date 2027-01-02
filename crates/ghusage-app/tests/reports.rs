@@ -1782,6 +1782,20 @@ fn redacted_pr_timeline_hides_the_team_slug_of_a_private_repository() {
     request.meta.set_target(Some("silent-reviewer".into()));
     request.meta.target_is_login = Some(true);
     ds.events.push(request);
+    let mut request = ev(
+        "rr3",
+        EventType::ReviewRequested,
+        me(),
+        "R_priv",
+        Some("PR_2"),
+        t(1, 11),
+    );
+    request.meta.set_target(me().login);
+    request.meta.target_is_login = Some(false);
+    ds.events.push(request);
+    let redacted = report::redact_owned(ds.clone());
+    let team = redacted.events.last().unwrap();
+    assert_eq!(team.meta.target(), None);
     let r = report::pr_report(&ds, "PR_2", &[], Zone::utc(), true).unwrap();
     let json = serde_json::to_string(&r).unwrap();
     assert!(!json.contains("secret-plans"), "{json}");

@@ -26,8 +26,8 @@ pub struct EventMeta {
     /// to existing review threads (GitHub records every thread reply as a
     /// review with no body). Such reviews are not counted as submissions.
     pub thread_reply_only: Option<bool>,
-    /// Set on a review request event when the requested reviewer is an
-    /// account. Unset for a team, and for events cached before this field.
+    /// On a review request event, whether the requested reviewer is an
+    /// account rather than a team. Unset for events cached before this field.
     pub target_is_login: Option<bool>,
     /// Set when a resync observed that the source object no longer exists.
     pub removed_observed_at: Option<Timestamp>,
