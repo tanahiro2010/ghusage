@@ -457,13 +457,22 @@ async fn an_exhausted_search_limit_holds_searches_until_the_reset() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn searches_are_not_paced_without_a_limit() {
-    let s = setup_with(700, Limit::None, 8, LONG_BASE).await;
-    let r = s.client.search_commits(LOGIN, jan1(), false).await.unwrap();
+    // Paced searches are two backoff bases apart. A base this long keeps
+    // pacing apart from a slow machine, which can take well over
+    // `LONG_SPACING` to get through a page.
+    let base = Duration::from_secs(30);
+    let spacing = base * 2;
+    let s = setup_with(700, Limit::None, 8, base).await;
+    let search = s.client.search_commits(LOGIN, jan1(), false);
+    let r = tokio::time::timeout(spacing, search)
+        .await
+        .expect("the pages were paced")
+        .unwrap();
     assert_eq!(r.items.len(), 700);
     let later: Vec<_> = s.arrivals().into_iter().filter(|a| a.page > 1).collect();
     assert_eq!(later.len(), 6);
-    // Paced, the six pages would take at least five slots.
-    assert!(spread(&later) < LONG_SPACING * 4, "{later:?}");
+    // Paced, no two of the six pages would be closer than one slot.
+    assert!(spread(&later) < spacing, "{later:?}");
     assert_eq!(s.client.stats().rate_limit_waits, 0);
 }
 
