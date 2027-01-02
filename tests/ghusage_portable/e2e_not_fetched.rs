@@ -153,3 +153,22 @@ async fn a_pull_request_shown_from_the_cache_says_so() {
     c.env("GHUSAGE_API_URL", failing.uri());
     assert_notice(&env.run_command(c).await, "sync failed");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_that_saved_data_before_every_phase_failed_does_not_say_so() {
+    let server = serve(&World::base()).await;
+    for search in ["/search/issues", "/search/commits"] {
+        Mock::given(method("GET"))
+            .and(path(search))
+            .respond_with(ResponseTemplate::new(422))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    let env = Env::new(&server);
+
+    let json = env.run(&report_args(&["--format", "json"])).await.json();
+    assert!(json["metrics"]["commits"].as_u64() > Some(0), "{json}");
+    assert!(json["not_fetched_from_github"].is_null(), "{json}");
+    assert!(!json["synced_at"].is_null(), "{json}");
+}

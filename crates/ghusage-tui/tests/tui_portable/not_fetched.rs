@@ -57,3 +57,15 @@ fn a_failed_sync_says_why_nothing_was_fetched() {
     app.on_sync(SyncMsg::Failed("boom".into()));
     assert!(status(&app).contains("sync failed;"), "{}", status(&app));
 }
+
+#[test]
+fn a_narrow_status_bar_shortens_the_notice_and_keeps_messages() {
+    let mut app = app_with(dataset(), true);
+    app.on_sync(SyncMsg::Started { auth: None });
+    app.on_sync(SyncMsg::Failed("boom".into()));
+    for width in [80, 100, 120] {
+        let s = render(&app, width, 20).pop().unwrap();
+        assert!(s.to_lowercase().contains("not fetched"), "{width}: {s}");
+        assert!(s.contains("! sync failed: boom"), "{width}: {s}");
+    }
+}

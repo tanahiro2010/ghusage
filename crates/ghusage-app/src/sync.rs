@@ -144,6 +144,10 @@ pub struct SyncReport {
     /// ran to the end.
     #[serde(skip)]
     pub failed_phases: Vec<String>,
+    /// Whether commits or the coverage of a range were saved, which the
+    /// counts of fetched pull requests and issues do not show.
+    #[serde(skip)]
+    pub stored_data: bool,
     /// Coverage records written by the run.
     pub coverage: Vec<CoverageRecord>,
     /// API request statistics for the run.
@@ -181,10 +185,13 @@ impl SyncReport {
         self.failures.is_empty() && self.coverage.iter().all(|c| c.status.is_complete())
     }
 
-    /// Whether every phase failed, so the run fetched no data.
+    /// Whether every phase failed and nothing was saved before they did.
     #[must_use]
     pub const fn fetched_nothing(&self) -> bool {
         self.failed_phases.len() == DataKind::ALL.len()
+            && !self.stored_data
+            && self.pull_requests_fetched == 0
+            && self.issues_fetched == 0
     }
 
     /// Takes the line counts fetched during the sync, or why they were not,

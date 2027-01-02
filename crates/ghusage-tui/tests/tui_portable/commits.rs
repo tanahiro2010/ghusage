@@ -486,7 +486,7 @@ fn offline_and_failed_loads_explain_themselves() {
     app.handle_key(code(KeyCode::Tab));
     press(&mut app, "j");
     enter(&mut app);
-    assert!(screen_text(&app, 160, 30).contains("⧗ loading commit"));
+    assert!(screen_text(&app, 120, 30).contains("⧗ loading commit"));
     app.on_commit(CommitMsg {
         key: key_a(),
         result: Err(CommitFailure {

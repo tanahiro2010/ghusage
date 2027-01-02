@@ -271,7 +271,7 @@ error: data for the requested period is not_yet_synced (--require-complete)
 
 ## GitHub から取得しなかった結果 {#not-fetched}
 
-GitHub に問い合わせず、キャッシュだけでレポートを作ったときは、結果にそのことを示します。対象は `--offline`、`--max-age` 以内のデータ、同意がない場合、許可されなかった大きな同期、GitHub に接続できない場合、同期に失敗した場合です。表形式と Markdown には `Not fetched from GitHub! (--offline; last sync: 2026-01-02 09:30)` のような行を出し、JSON では `not_fetched_from_github` に入れ、TUI のステータスバーにも同じ行を出します。CSV は変わらず、stderr の警告もそのままです。同期した実行には何も出しません。
+GitHub に問い合わせず、キャッシュだけでレポートを作ったときは、結果にそのことを示します。対象は `--offline`、`--max-age` 以内のデータ、同意がない場合、許可されなかった大きな同期、GitHub に接続できない場合、同期に失敗した場合です。表形式と Markdown には `Not fetched from GitHub! (--offline; last sync: 2026-01-02 09:30)` のような行を出し、JSON では `not_fetched_from_github` に入れ、TUI のステータスバーにも同じ行を出します(狭い端末では、進行状況やエラーが隠れないように短くします)。CSV は変わらず、stderr の警告もそのままです。同期した実行には何も出しません。
 
 ## `--no-cache`
 

@@ -509,7 +509,8 @@ data newer than `--max-age`, no consent, a large sync that was not allowed,
 GitHub not reachable, or a sync that failed), the result says so. Tables and
 Markdown show a line such as
 `Not fetched from GitHub! (--offline; last sync: 2026-01-02 09:30)`, JSON has
-`not_fetched_from_github`, and the TUI status bar shows the same line. CSV is
+`not_fetched_from_github`, and the TUI status bar shows the same line,
+shortened on narrow terminals so that progress and errors stay visible. CSV is
 unchanged, and the warnings on stderr stay. A run that synced shows nothing.
 
 ## `--no-cache`

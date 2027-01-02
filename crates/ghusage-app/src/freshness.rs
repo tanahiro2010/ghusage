@@ -31,7 +31,9 @@ pub enum NotFetchedReason {
 }
 
 impl NotFetchedReason {
-    const fn text(self) -> &'static str {
+    /// The reason in words.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
         match self {
             Self::Offline => "--offline",
             Self::RecentlySynced => "synced within --max-age",

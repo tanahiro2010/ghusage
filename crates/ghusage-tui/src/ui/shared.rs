@@ -158,6 +158,41 @@ fn not_fetched_line(app: &App) -> Option<String> {
     })
 }
 
+/// The not-fetched notice, from the full line to the shortest form.
+fn not_fetched_notices(app: &App) -> Option<[String; 3]> {
+    let full = not_fetched_line(app)?;
+    let reason = app.not_fetched?;
+    Some([
+        full,
+        format!("Not fetched from GitHub! ({})", reason.text()),
+        "not fetched".into(),
+    ])
+}
+
+/// Joins the status parts into at most `width` columns where possible: a
+/// long notice is shortened, and then moved behind the other messages, so
+/// that progress and errors stay visible.
+fn status_text(
+    notices: Option<[String; 3]>,
+    context: Vec<String>,
+    messages: Vec<String>,
+    width: usize,
+) -> String {
+    let join = |first: &[String], second: &[String]| [first, second].concat().join(" · ");
+    let Some(notices) = notices else {
+        return join(&context, &messages);
+    };
+    let mut short = Vec::new();
+    for notice in notices {
+        short = [vec![notice], context.clone()].concat();
+        let text = join(&short, &messages);
+        if display_width(&text) <= width {
+            return text;
+        }
+    }
+    join(&messages, &short)
+}
+
 fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
     if app.search_mode {
         let q = app
@@ -171,43 +206,46 @@ fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
         );
         return;
     }
-    let not_fetched = not_fetched_line(app);
-    let synced = not_fetched.is_none();
-    let mut parts = vec![not_fetched.unwrap_or_else(|| "cached".into())];
-    if let Some(c) = app.coverage() {
-        parts.push(format!("coverage: {}", coverage_text(c)));
+    let notices = not_fetched_notices(app);
+    let mut context = Vec::new();
+    if notices.is_none() {
+        context.push("cached".into());
     }
-    if synced {
-        parts.push(match app.system.synced_at {
+    if let Some(c) = app.coverage() {
+        context.push(format!("coverage: {}", coverage_text(c)));
+    }
+    if notices.is_none() {
+        context.push(match app.system.synced_at {
             Some(t) => format!("synced {}", app.zone.format(t, "%m-%d %H:%M")),
             None => "never synced".into(),
         });
     }
+    let mut messages = Vec::new();
     if app.is_computing() {
-        parts.push("⧗ computing".into());
+        messages.push("⧗ computing".into());
     }
     if app.screen == Screen::CommitDetail
         && matches!(app.commit_state(), Some(CommitState::Loading))
     {
-        parts.push("⧗ loading commit".into());
+        messages.push("⧗ loading commit".into());
     }
     if app.sync.running {
-        parts.push(format!(
+        messages.push(format!(
             "⟳ sync: {}",
             clean(app.sync.progress.as_deref().unwrap_or("running"))
         ));
     } else if let Some(e) = &app.sync.last_error {
-        parts.push(format!("! sync failed: {}", clean(e)));
+        messages.push(format!("! sync failed: {}", clean(e)));
     } else if !app.sync.warnings.is_empty() {
-        parts.push(format!(
+        messages.push(format!(
             "! sync incomplete ({} warnings)",
             app.sync.warnings.len()
         ));
     } else if !app.background_sync {
-        parts.push("offline".into());
+        messages.push("offline".into());
     }
     if let Some(m) = &app.message {
-        parts.push(clean(m));
+        messages.push(clean(m));
     }
     let base = "  ? help · q quit ";
     let with_hint = format!("  {} ·{}", key_hint(app), &base[1..]);
@@ -217,7 +255,8 @@ fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
         base
     };
     let left_w = (area.width as usize).saturating_sub(display_width(right));
-    let left = fit(&format!(" {}", parts.join(" · ")), left_w);
+    let text = status_text(notices, context, messages, left_w.saturating_sub(1));
+    let left = fit(&format!(" {text}"), left_w);
     let pad = left_w.saturating_sub(display_width(&left));
     let line = Line::from(vec![
         Span::raw(left),
