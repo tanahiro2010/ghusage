@@ -1,0 +1,9 @@
+name = "sanitize"
+defaultTargets = ["Sanitize", "check"]
+
+[[lean_lib]]
+name = "Sanitize"
+
+[[lean_exe]]
+name = "check"
+root = "Check"

@@ -223,12 +223,15 @@ impl DayIndex {
     /// Returns the same date as [`Zone::local_date`].
     #[must_use]
     pub fn local_date(&self, t: Timestamp) -> Date {
-        let i = self.starts.partition_point(|&start| start <= t);
-        if i == 0 || i == self.starts.len() {
-            return self.zone.local_date(t);
-        }
-        self.dates[i - 1]
+        enclosing(&self.starts, &t).map_or_else(|| self.zone.local_date(t), |i| self.dates[i - 1])
     }
+}
+
+/// For ascending `starts`, returns `i` with `starts[i - 1] <= t < starts[i]`,
+/// or `None` when `t` lies outside them.
+fn enclosing<T: Ord>(starts: &[T], t: &T) -> Option<usize> {
+    let i = starts.partition_point(|start| start <= t);
+    (i != 0 && i != starts.len()).then_some(i)
 }
 
 /// Calendar unit used to partition a period into report buckets.
@@ -475,5 +478,33 @@ mod tests {
             utc("2026-11-14T15:00:00Z")
         );
         assert!(parse_bound("7d", &z, true, now).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn enclosing_finds_the_interval_of_ascending_starts() {
+        let all: [i64; 5] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= all.len());
+        let starts = &all[..len];
+        // Equal neighbours occur when a zone skips a whole day.
+        kani::assume(starts.is_sorted());
+        let t: i64 = kani::any();
+
+        match enclosing(starts, &t) {
+            Some(i) => {
+                assert!(i >= 1 && i < len);
+                assert!(starts[i - 1] <= t && t < starts[i]);
+            }
+            None => assert!(len == 0 || t < starts[0] || t >= starts[len - 1]),
+        }
+        kani::cover!(enclosing(starts, &t).is_some());
+        kani::cover!(len == all.len() && enclosing(starts, &t).is_none());
+        kani::cover!(len >= 3 && starts[1] == starts[2] && enclosing(starts, &t) == Some(3));
     }
 }

@@ -240,6 +240,89 @@ impl CoverageSummary {
     }
 }
 
+/// Whether the non-empty record range `[from, to)` overlaps `[start, end)`.
+fn overlaps<T: Ord>(from: T, to: T, start: T, end: T) -> bool {
+    from < end && to > start && from < to
+}
+
+/// Splits `[start, end)` into segments of equal value. `span` returns a
+/// record's `(start, end, recorded_at)`, and `decide` receives the most
+/// recently recorded records covering a segment, or none.
+fn summarize_points<R, T: Ord + Copy, V: PartialEq>(
+    records: &[R],
+    start: T,
+    end: T,
+    span: impl Fn(&R) -> (T, T, T),
+    decide: impl Fn(&[&R]) -> V,
+) -> Vec<(T, T, V)> {
+    let mut segments: Vec<(T, T, V)> = Vec::with_capacity(2 * records.len() + 1);
+    let mut latest = Vec::with_capacity(records.len());
+    let (mut a, last) = (start.min(end), start.max(end));
+    while a < last {
+        let b = next_segment(records, a, start, end, &span, &mut latest);
+        let value = decide(&latest);
+        match segments.last_mut() {
+            Some(previous) if previous.2 == value && previous.1 == a => previous.1 = b,
+            _ => segments.push((a, b, value)),
+        }
+        a = b;
+    }
+    segments
+}
+
+/// Returns where the segment starting at `a` ends, which is the next record
+/// boundary, and leaves the most recently recorded records covering it in
+/// `latest`.
+fn next_segment<'r, R, T: Ord + Copy>(
+    records: &'r [R],
+    a: T,
+    start: T,
+    end: T,
+    span: impl Fn(&R) -> (T, T, T),
+    latest: &mut Vec<&'r R>,
+) -> T {
+    // One pass in a plain loop: sorting all the boundaries or chaining
+    // iterators is too costly for the model checker.
+    let mut b = start.max(end);
+    let mut latest_at = None;
+    latest.clear();
+    for r in records {
+        let (from, to, at) = span(r);
+        if !overlaps(from, to, start, end) {
+            continue;
+        }
+        for bound in [from.max(start), to.min(end)] {
+            if bound > a {
+                b = b.min(bound);
+            }
+        }
+        // Records recorded at the same instant that disagree are all kept
+        // (never complete), so the result does not depend on record order.
+        if from > a || to <= a || latest_at.is_some_and(|newest| at < newest) {
+            continue;
+        }
+        if latest_at != Some(at) {
+            latest.clear();
+            latest_at = Some(at);
+        }
+        latest.push(r);
+    }
+    b
+}
+
+/// Combined status of the segments of `[start, end)`.
+fn overall_status<T: Ord>(
+    start: T,
+    end: T,
+    segments: impl Iterator<Item = CoverageStatus>,
+) -> CoverageStatus {
+    if start >= end {
+        CoverageStatus::Complete
+    } else {
+        CoverageStatus::combine(segments)
+    }
+}
+
 /// Computes coverage of `kind` over `[start, end)`. For every instant the
 /// most recently recorded record wins; instants with no record are
 /// `NotYetSynced`.
@@ -252,64 +335,33 @@ pub fn summarize(
 ) -> CoverageSummary {
     let mut relevant: Vec<&CoverageRecord> = records
         .iter()
-        .filter(|r| r.kind == kind && r.start < end && r.end > start && r.start < r.end)
+        .filter(|r| r.kind == kind && overlaps(r.start, r.end, start, end))
         .collect();
     relevant.sort_by_key(|r| r.recorded_at);
 
-    let mut points = vec![start, end];
-    for r in &relevant {
-        points.push(r.start.max(start));
-        points.push(r.end.min(end));
-    }
-    points.sort();
-    points.dedup();
+    let segments: Vec<CoverageSegment> = summarize_points(
+        &relevant,
+        start,
+        end,
+        |r| (r.start, r.end, r.recorded_at),
+        |latest| {
+            let status = CoverageStatus::combine(latest.iter().map(|r| r.status));
+            let mut reasons: Vec<String> = latest.iter().filter_map(|r| r.reason.clone()).collect();
+            reasons.sort();
+            reasons.dedup();
+            (status, (!reasons.is_empty()).then(|| reasons.join("; ")))
+        },
+    )
+    .into_iter()
+    .map(|(start, end, (status, reason))| CoverageSegment {
+        start,
+        end,
+        status,
+        reason,
+    })
+    .collect();
 
-    let mut segments: Vec<CoverageSegment> = Vec::new();
-    for w in points.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        if a >= b {
-            continue;
-        }
-        // The most recent records covering this segment decide its status.
-        // Records recorded at the same instant that disagree are combined
-        // (never complete), so the result does not depend on record order.
-        let covering: Vec<&&CoverageRecord> = relevant
-            .iter()
-            .filter(|r| r.start <= a && r.end >= b)
-            .collect();
-        let (status, reason) = covering.iter().map(|r| r.recorded_at).max().map_or(
-            (CoverageStatus::NotYetSynced, None),
-            |latest_at| {
-                let latest: Vec<&&CoverageRecord> = covering
-                    .into_iter()
-                    .filter(|r| r.recorded_at == latest_at)
-                    .collect();
-                let status = CoverageStatus::combine(latest.iter().map(|r| r.status));
-                let mut reasons: Vec<String> =
-                    latest.iter().filter_map(|r| r.reason.clone()).collect();
-                reasons.sort();
-                reasons.dedup();
-                (status, (!reasons.is_empty()).then(|| reasons.join("; ")))
-            },
-        );
-        match segments.last_mut() {
-            Some(last) if last.status == status && last.reason == reason && last.end == a => {
-                last.end = b;
-            }
-            _ => segments.push(CoverageSegment {
-                start: a,
-                end: b,
-                status,
-                reason,
-            }),
-        }
-    }
-
-    let status = if start >= end {
-        CoverageStatus::Complete
-    } else {
-        CoverageStatus::combine(segments.iter().map(|s| s.status))
-    };
+    let status = overall_status(start, end, segments.iter().map(|s| s.status));
     let mut scopes: Vec<String> = relevant.iter().map(|r| r.description.clone()).collect();
     scopes.sort();
     scopes.dedup();
@@ -408,5 +460,201 @@ mod tests {
         assert_eq!(CoverageStatus::combine([Complete, NotYetSynced]), Partial);
         assert_eq!(CoverageStatus::combine([NotAvailable]), NotAvailable);
         assert_eq!(CoverageStatus::combine([]), NotYetSynced);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_status() -> CoverageStatus {
+        match kani::any::<u8>() {
+            0 => CoverageStatus::Complete,
+            1 => CoverageStatus::Partial,
+            2 => CoverageStatus::NotAvailable,
+            3 => CoverageStatus::NotYetSynced,
+            _ => CoverageStatus::Unknown,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn combine_complete_iff_nonempty_and_all_complete() {
+        let parts = [any_status(), any_status(), any_status()];
+        let len: usize = kani::any();
+        kani::assume(len <= parts.len());
+        let parts = &parts[..len];
+
+        let combined = CoverageStatus::combine(parts.iter().copied());
+        let all_complete = parts.iter().all(|s| s.is_complete());
+
+        assert_eq!(combined.is_complete(), !parts.is_empty() && all_complete);
+        kani::cover!(combined.is_complete());
+        kani::cover!(parts.is_empty());
+        kani::cover!(!parts.is_empty() && !combined.is_complete());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn combine_ignores_order_of_three_parts() {
+        let [a, b, c] = [any_status(), any_status(), any_status()];
+        let combined = CoverageStatus::combine([a, b, c]);
+
+        // These two swaps generate every permutation of three parts.
+        assert_eq!(CoverageStatus::combine([b, a, c]), combined);
+        assert_eq!(CoverageStatus::combine([a, c, b]), combined);
+        kani::cover!(a != b && b != c && a != c);
+    }
+
+    const MAX_RECORDS: usize = 3;
+
+    #[derive(Clone, Copy)]
+    struct Record {
+        start: u8,
+        end: u8,
+        at: u8,
+        status: CoverageStatus,
+    }
+
+    // A record with `start >= end` is ignored, so a fixed-size array also
+    // stands for every shorter record list.
+    fn any_records<const N: usize>() -> [Record; N] {
+        [(); N].map(|()| Record {
+            start: kani::any(),
+            end: kani::any(),
+            at: kani::any(),
+            status: any_status(),
+        })
+    }
+
+    fn span(r: &Record) -> (u8, u8, u8) {
+        (r.start, r.end, r.at)
+    }
+
+    fn decide(latest: &[&Record]) -> CoverageStatus {
+        CoverageStatus::combine(latest.iter().map(|r| r.status))
+    }
+
+    /// Any step of the `summarize_points` loop: the segment starting at `a`.
+    fn step(records: &[Record], a: u8, start: u8, end: u8) -> (u8, CoverageStatus) {
+        let mut latest = Vec::with_capacity(records.len());
+        let b = next_segment(records, a, start, end, span, &mut latest);
+        (b, decide(&latest))
+    }
+
+    /// What the status of `point` must be, stated without the kernel.
+    fn expected_status(records: &[Record], point: u8) -> CoverageStatus {
+        let mut latest_at = None;
+        for r in records {
+            if r.start <= point && point < r.end {
+                latest_at = latest_at.max(Some(r.at));
+            }
+        }
+        let mut expected = None;
+        for r in records {
+            if r.start <= point && point < r.end && Some(r.at) == latest_at {
+                expected = match expected {
+                    None => Some(r.status),
+                    Some(status) if status == r.status => Some(status),
+                    Some(_) => Some(CoverageStatus::Partial),
+                };
+            }
+        }
+        expected.unwrap_or(CoverageStatus::NotYetSynced)
+    }
+
+    // The loop starts at `start` and stops at `end`, so by induction this
+    // makes the segments a partition of `[start, end)` for any record values.
+    // A reversed range is excluded: `[1, 0)` yields one segment `[0, 1)`.
+    // Callers of `summarize` pass periods, which are ordered.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn each_step_advances_within_the_range() {
+        let records: [Record; MAX_RECORDS] = any_records();
+        let (start, end, a): (u8, u8, u8) = (kani::any(), kani::any(), kani::any());
+        kani::assume(start <= a && a < end);
+
+        let (b, _) = step(&records, a, start, end);
+
+        assert!(a < b && b <= end);
+        kani::cover!(b < end);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn point_status_is_decided_by_latest_covering_records() {
+        let records: [Record; MAX_RECORDS] = any_records();
+        let (start, end, a, point): (u8, u8, u8, u8) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(start <= a && a <= point && point < end);
+
+        let (b, status) = step(&records, a, start, end);
+        kani::assume(point < b);
+
+        assert_eq!(status, expected_status(&records, point));
+        kani::cover!(status.is_complete() && a < point);
+        kani::cover!(status == CoverageStatus::Partial);
+    }
+
+    // Equal steps for any `a` mean equal segments, and adjacent swaps generate
+    // every permutation.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn steps_ignore_record_order() {
+        let mut records: [Record; MAX_RECORDS] = any_records();
+        let (start, end, a): (u8, u8, u8) = (kani::any(), kani::any(), kani::any());
+        kani::assume(start <= a && a < end);
+        let swapped: usize = kani::any();
+        kani::assume(swapped < MAX_RECORDS - 1);
+
+        let before = step(&records, a, start, end);
+        records.swap(swapped, swapped + 1);
+        let after = step(&records, a, start, end);
+
+        assert_eq!(before, after);
+        kani::cover!(before.1.is_complete() && swapped == 1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn overall_complete_only_if_every_segment_is_complete() {
+        // Three records have at most six boundaries inside the period.
+        let segments = [(); 2 * MAX_RECORDS + 1].map(|()| any_status());
+        let len: usize = kani::any();
+        kani::assume(len <= segments.len());
+        let segments = &segments[..len];
+        let (start, end): (u8, u8) = (kani::any(), kani::any());
+        kani::assume(start < end);
+
+        let overall = overall_status(start, end, segments.iter().copied());
+
+        if overall.is_complete() {
+            assert!(segments.iter().all(|s| s.is_complete()));
+        }
+        kani::cover!(overall.is_complete());
+        kani::cover!(!overall.is_complete());
+    }
+
+    // The whole kernel, merging included, as far as the solver gets.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn whole_kernel_with_one_record() {
+        let records: [Record; 1] = any_records();
+        let (start, end, point): (u8, u8, u8) = (kani::any(), kani::any(), kani::any());
+        kani::assume(start <= end);
+
+        let segments = summarize_points(&records, start, end, span, decide);
+
+        let mut covered_to = start;
+        for &(a, b, status) in &segments {
+            assert_eq!(a, covered_to);
+            assert!(a < b);
+            if a <= point && point < b {
+                assert_eq!(status, expected_status(&records, point));
+            }
+            covered_to = b;
+        }
+        assert_eq!(covered_to, end);
+        kani::cover!(segments.len() == 3);
     }
 }

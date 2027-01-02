@@ -2,6 +2,8 @@
 //!
 //! These helpers sanitize untrusted text and restrict URLs to GitHub hosts.
 
+use std::iter::Peekable;
+
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -12,23 +14,37 @@ use unicode_width::UnicodeWidthStr;
 #[must_use]
 pub fn sanitize_line(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => skip_escape(&mut chars),
-            // C1 control introducers (CSI, OSC, DCS, ...) used as single bytes.
-            '\u{9b}' => skip_csi(&mut chars),
-            '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
-            '\n' | '\r' | '\t' => {
-                if !out.ends_with(' ') {
-                    out.push(' ');
-                }
-            }
-            c if is_unsafe_char(c) => {}
-            c => out.push(c),
-        }
-    }
+    sanitize_chars(input.chars(), |c| out.push(c));
     out
+}
+
+// Modelled in `verification/lean`; keep both in step.
+fn sanitize_chars(input: impl Iterator<Item = char>, mut emit: impl FnMut(char)) {
+    let mut chars = input.peekable();
+    let mut after_space = false;
+    while let Some(c) = chars.next() {
+        let kept = match c {
+            '\u{1b}' => {
+                skip_escape(&mut chars);
+                continue;
+            }
+            // C1 control introducers (CSI, OSC, DCS, ...) used as single bytes.
+            '\u{9b}' => {
+                skip_csi(&mut chars);
+                continue;
+            }
+            '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => {
+                skip_string(&mut chars);
+                continue;
+            }
+            '\n' | '\r' | '\t' if after_space => continue,
+            '\n' | '\r' | '\t' => ' ',
+            c if is_unsafe_char(c) => continue,
+            c => c,
+        };
+        after_space = kept == ' ';
+        emit(kept);
+    }
 }
 
 /// Like [`sanitize_line`] for one line of code or diff: tabs become four
@@ -53,7 +69,7 @@ fn is_unsafe_char(c: char) -> bool {
         || c == '\u{feff}'
 }
 
-fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+fn skip_escape(chars: &mut Peekable<impl Iterator<Item = char>>) {
     match chars.peek() {
         Some('[') => {
             chars.next();
@@ -74,7 +90,7 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+fn skip_csi(chars: &mut Peekable<impl Iterator<Item = char>>) {
     // Parameters and intermediates, then one final byte in 0x40..=0x7e.
     for c in chars.by_ref() {
         if ('\u{40}'..='\u{7e}').contains(&c) {
@@ -86,7 +102,7 @@ fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+fn skip_string(chars: &mut Peekable<impl Iterator<Item = char>>) {
     // Terminated by BEL, ST (ESC \) or C1 ST.
     while let Some(c) = chars.next() {
         match c {
@@ -290,5 +306,86 @@ mod tests {
             validate_github_url("https://github.com/a b", &hosts),
             Err(UrlError::InvalidCharacters)
         );
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const MAX: usize = 4;
+
+    // Plain indexing: a slice iterator's pointer arithmetic is too costly.
+    struct Chars {
+        buf: [char; MAX],
+        next: usize,
+        len: usize,
+    }
+
+    impl Iterator for Chars {
+        type Item = char;
+
+        fn next(&mut self) -> Option<char> {
+            if self.next >= self.len {
+                return None;
+            }
+            self.next += 1;
+            Some(self.buf[self.next - 1])
+        }
+    }
+
+    // A fixed buffer: symbolic UTF-8 encoding into a `String` is too costly.
+    fn run(buf: [char; MAX], len: usize) -> ([char; MAX], usize) {
+        let input = Chars { buf, next: 0, len };
+        let mut out = ['\0'; MAX];
+        let mut len = 0;
+        sanitize_chars(input, |c| {
+            out[len] = c;
+            len += 1;
+        });
+        (out, len)
+    }
+
+    fn any_len() -> usize {
+        let len: usize = kani::any();
+        kani::assume(len <= MAX);
+        len
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn sanitized_text_has_no_unsafe_char() {
+        let input: [char; MAX] = kani::any();
+        let len = any_len();
+        let (out, n) = run(input, len);
+
+        let i: usize = kani::any();
+        kani::assume(i < n);
+        let c = out[i];
+        assert!(!is_unsafe_char(c));
+        assert!(c != '\u{1b}' && c != '\n' && c != '\r' && c != '\t');
+        assert!(!('\u{80}'..='\u{9f}').contains(&c));
+
+        kani::cover!(n == MAX);
+        kani::cover!(n < len);
+        kani::cover!(c == ' ' && input[0] == '\n');
+        kani::cover!(len == MAX && input[0] == '\u{1b}' && input[1] == '[' && n > 0);
+        kani::cover!(len == MAX && input[0] == '\u{9d}' && input[1] == '\u{1b}' && n > 0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn sanitizing_twice_changes_nothing() {
+        let input: [char; MAX] = kani::any();
+        let len = any_len();
+        let (once, n) = run(input, len);
+        let (twice, m) = run(once, n);
+
+        assert!(m == n);
+        let i: usize = kani::any();
+        kani::assume(i < n);
+        assert!(twice[i] == once[i]);
+
+        kani::cover!(n > 0 && n < len);
     }
 }
