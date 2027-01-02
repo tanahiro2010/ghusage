@@ -599,7 +599,7 @@ fn pushed_from(prefix: &str, count: usize, newest: &str) -> Vec<Value> {
     let newest = ts(newest);
     (0..count)
         .map(|n| {
-            let at = newest - jiff::SignedDuration::from_mins(n as i64);
+            let at = newest - jiff::SignedDuration::from_mins(i64::try_from(n).unwrap());
             let name = format!("{prefix}{n}");
             listed(
                 &format!("R_{name}"),
@@ -668,7 +668,9 @@ async fn an_unchanged_full_first_page_is_reused_and_the_next_page_still_fetched(
     assert_eq!(not_modified, 0);
     // Both pages are stored: the second one is the last.
     assert_eq!(stored.len(), 2);
-    assert!(stored.iter().any(|r| !r.url.contains("&page=")));
+    // The linked first page is not under its URL, where older versions
+    // would find it and stop after it.
+    assert!(stored.iter().any(|r| r.url.ends_with("#first-page")));
     listing_requests(&server).await;
 
     // A repository on the second page pushed since, still older than all
@@ -678,8 +680,8 @@ async fn an_unchanged_full_first_page_is_reused_and_the_next_page_still_fetched(
         0,
         listed("R_y", "acme", "y", false, Some("2024-01-12T00:00:00Z")),
     );
-    let pages = vec![page1, changed];
-    TaggedListing::mount(&server, pages.clone()).await;
+    let listing = vec![page1, changed];
+    TaggedListing::mount(&server, listing.clone()).await;
     let (second, _, not_modified) = list_pushed(&server, stored).await;
     assert_eq!(not_modified, 1);
     assert_eq!(
@@ -690,7 +692,7 @@ async fn an_unchanged_full_first_page_is_reused_and_the_next_page_still_fetched(
     assert_eq!(second[100], "y");
 
     // Exactly what fetching everything returns.
-    TaggedListing::mount(&server, pages).await;
+    TaggedListing::mount(&server, listing).await;
     let (plain, _, _) = list_pushed(&server, Vec::new()).await;
     assert_eq!(second, plain);
 }
@@ -709,13 +711,13 @@ async fn an_unchanged_first_page_reaching_older_repositories_ends_the_listing() 
         Some("2023-06-01T00:00:00Z"),
     ));
     let page2 = pushed_from("q", 3, "2023-05-01T00:00:00Z");
-    let pages = vec![page1, page2];
-    TaggedListing::mount(&server, pages.clone()).await;
+    let listing = vec![page1, page2];
+    TaggedListing::mount(&server, listing.clone()).await;
     let (first, stored, _) = list_pushed(&server, Vec::new()).await;
     assert_eq!(first.len(), 99);
     assert_eq!(listing_requests(&server).await, vec![("1".into(), false)]);
 
-    TaggedListing::mount(&server, pages).await;
+    TaggedListing::mount(&server, listing).await;
     let (second, _, not_modified) = list_pushed(&server, stored).await;
     assert_eq!(not_modified, 1);
     assert_eq!(listing_requests(&server).await, vec![("1".into(), true)]);
@@ -745,8 +747,8 @@ async fn a_changed_first_page_is_fetched_and_stored_again() {
         page1[99].clone(),
         listed("R_old", "acme", "old", false, Some("2023-06-01T00:00:00Z")),
     ];
-    let pages = vec![new1, new2];
-    TaggedListing::mount(&server, pages.clone()).await;
+    let listing = vec![new1, new2];
+    TaggedListing::mount(&server, listing.clone()).await;
     let (second, restored, not_modified) = list_pushed(&server, stored.clone()).await;
     assert_eq!(not_modified, 0);
     assert_eq!(
@@ -763,7 +765,7 @@ async fn a_changed_first_page_is_fetched_and_stored_again() {
     assert_ne!(first_page(&restored), first_page(&stored));
 
     // The new page is what is reused from now on.
-    TaggedListing::mount(&server, pages).await;
+    TaggedListing::mount(&server, listing).await;
     let (third, _, not_modified) = list_pushed(&server, restored).await;
     assert_eq!(not_modified, 2);
     assert_eq!(third, second);

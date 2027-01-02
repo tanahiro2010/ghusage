@@ -806,7 +806,7 @@ impl Transport {
         let validators = if self.is_search(url) {
             None
         } else {
-            self.responses.validators(url)
+            self.responses.validators(url, first_page)
         };
         let resp = self
             .send(Method::GET, url, None, None, validators.as_ref(), None)
@@ -815,7 +815,7 @@ impl Transport {
             && let Some(v) = validators
         {
             let value = parse_json(&v.body, url)?;
-            self.responses.reused(url);
+            self.responses.reused(url, &v);
             self.with_stats(|s| s.not_modified += 1);
             return Ok((value, resp.headers, true));
         }
