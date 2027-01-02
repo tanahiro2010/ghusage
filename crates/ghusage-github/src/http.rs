@@ -774,10 +774,39 @@ impl Transport {
     /// stored body; a 2xx answer is used and stored instead. Searches are
     /// never sent conditionally.
     pub(crate) async fn get_json(&self, url: &Url) -> Result<(Value, HeaderMap), ApiError> {
+        let (value, headers, _) = self.get_stored_json(url, false).await?;
+        Ok((value, headers))
+    }
+
+    /// `GET` of the first page of a listing the caller pages through
+    /// itself, returning the page and the URL of the next page. Like
+    /// [`Self::get_json`], but the page is stored and asked conditionally
+    /// even when it links onward. A 304 carries no `Link` header, so a
+    /// reused page is followed by its second page exactly when it is full.
+    pub(crate) async fn get_first_page(&self, url: &Url) -> Result<(Value, Option<Url>), ApiError> {
+        let (value, headers, reused) = self.get_stored_json(url, true).await?;
+        let next = if reused {
+            conditional::is_full_page(url, &value).then(|| {
+                let mut next = url.clone();
+                next.query_pairs_mut().append_pair("page", "2");
+                next
+            })
+        } else {
+            self.next_link(&headers)?
+        };
+        Ok((value, next))
+    }
+
+    /// [`Self::get_json`], also telling whether the stored body was reused.
+    async fn get_stored_json(
+        &self,
+        url: &Url,
+        first_page: bool,
+    ) -> Result<(Value, HeaderMap, bool), ApiError> {
         let validators = if self.is_search(url) {
             None
         } else {
-            self.responses.validators(url)
+            self.responses.validators(url, first_page)
         };
         let resp = self
             .send(Method::GET, url, None, None, validators.as_ref(), None)
@@ -786,16 +815,16 @@ impl Transport {
             && let Some(v) = validators
         {
             let value = parse_json(&v.body, url)?;
-            self.responses.reused(url);
+            self.responses.reused(url, &v);
             self.with_stats(|s| s.not_modified += 1);
-            return Ok((value, resp.headers));
+            return Ok((value, resp.headers, true));
         }
         let value = parse_json(&resp.body, url)?;
         if !self.is_search(url) {
             self.responses
-                .answered(url, &resp.headers, &resp.body, &value);
+                .answered(url, &resp.headers, &resp.body, &value, first_page);
         }
-        Ok((value, resp.headers))
+        Ok((value, resp.headers, false))
     }
 
     /// The turn of a search of `rank` that starts now.

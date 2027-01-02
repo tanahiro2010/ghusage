@@ -11,6 +11,11 @@
 //! to other pages (`Link` header) or that holds as many items as a page can
 //! hold may be followed by pages a 304 would not tell about (a 304 carries
 //! no `Link` header), so such answers are never asked conditionally.
+//! The exception is the first page of a listing whose caller pages through
+//! it itself: it is stored when it is full and links onward, so a reused
+//! full first page always means a second page to fetch. Such a page is kept
+//! under a key of its own ([`first_page_key`]): older versions sharing the
+//! cache would reuse it under the URL and stop after it.
 //! Searches are never stored (GitHub does not support them).
 //!
 //! Stored responses are kept per credential (a fingerprint of the token,
@@ -34,7 +39,8 @@ const DEFAULT_PER_PAGE: usize = 30;
 /// A stored REST response with its validators.
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredResponse {
-    /// The full request URL, query included.
+    /// The full request URL, query included; for a linked first page, the
+    /// key of [`first_page_key`].
     pub url: String,
     /// The `ETag` GitHub sent with the body.
     pub etag: Option<String>,
@@ -177,38 +183,50 @@ impl ResponseStore {
     }
 
     /// The validators to send for `url`, when a stored response is usable.
-    /// A damaged one is dropped and the request goes out without validators.
-    pub(crate) fn validators(&self, url: &Url) -> Option<Validators> {
+    /// A damaged one is dropped. With `first_page`, a linked first page
+    /// stored for the URL is preferred.
+    pub(crate) fn validators(&self, url: &Url, first_page: bool) -> Option<Validators> {
         let mut s = self.state();
-        let key = url.as_str();
-        if !Self::handles(&s, key) {
+        if !Self::handles(&s, url.as_str()) {
             return None;
         }
-        let entry = s.entries.get(key)?;
-        if entry.intact() {
-            return Some(Arc::clone(entry));
+        let linked = first_page.then(|| first_page_key(url));
+        for key in linked.into_iter().chain([url.as_str().to_string()]) {
+            let Some(entry) = s.entries.get(&key) else {
+                continue;
+            };
+            if entry.intact() {
+                return Some(Arc::clone(entry));
+            }
+            s.entries.remove(&key);
+            s.removed.insert(key);
         }
-        s.entries.remove(key);
-        s.removed.insert(key.to_string());
         None
     }
 
-    /// Records that the stored response for `url` was reused.
-    pub(crate) fn reused(&self, url: &Url) {
+    /// Records that `response`, sent as validators for `url`, was reused.
+    pub(crate) fn reused(&self, url: &Url, response: &StoredResponse) {
         let mut s = self.state();
         if Self::handles(&s, url.as_str()) {
-            s.reused.insert(url.as_str().to_string());
+            s.reused.insert(response.url.clone());
         }
     }
 
     /// Records a 2xx answer for `url`: stores it when it can be reused
-    /// later, otherwise stops using what was stored for the URL.
-    pub(crate) fn answered(&self, url: &Url, headers: &HeaderMap, body: &[u8], value: &Value) {
+    /// later, otherwise stops using what was stored for the URL. With
+    /// `first_page`, a full page that links onward can be reused as well.
+    pub(crate) fn answered(
+        &self,
+        url: &Url,
+        headers: &HeaderMap,
+        body: &[u8],
+        value: &Value,
+        first_page: bool,
+    ) {
         let mut s = self.state();
         if !Self::handles(&s, url.as_str()) {
             return;
         }
-        let key = url.as_str().to_string();
         let header = |name: &str| {
             headers
                 .get(name)
@@ -217,12 +235,20 @@ impl ResponseStore {
                 .filter(|v| !v.is_empty())
         };
         let (etag, last_modified) = (header("etag"), header("last-modified"));
-        let complete = headers.get("link").is_none()
-            && value
-                .as_array()
-                .is_none_or(|items| items.len() < per_page(url));
+        let linked = headers.get("link").is_some();
+        let full = is_full_page(url, value);
+        let linked_first_page = first_page && linked && full;
+        let reusable = (!linked && !full) || linked_first_page;
+        let mut key = url.as_str().to_string();
+        let mut other = first_page_key(url);
+        if linked_first_page {
+            std::mem::swap(&mut key, &mut other);
+        }
+        if first_page {
+            s.forget(other);
+        }
         s.reused.remove(&key);
-        if complete && (etag.is_some() || last_modified.is_some()) {
+        if reusable && (etag.is_some() || last_modified.is_some()) {
             let entry = Arc::new(StoredResponse {
                 url: key.clone(),
                 etag,
@@ -234,12 +260,33 @@ impl ResponseStore {
             s.entries.insert(key.clone(), Arc::clone(&entry));
             s.stored.insert(key, entry);
         } else {
-            s.stored.remove(&key);
-            if s.entries.remove(&key).is_some() {
-                s.removed.insert(key);
-            }
+            s.forget(key);
         }
     }
+}
+
+impl State {
+    /// Stops using what is stored under `key`.
+    fn forget(&mut self, key: String) {
+        self.stored.remove(&key);
+        self.reused.remove(&key);
+        if self.entries.remove(&key).is_some() {
+            self.removed.insert(key);
+        }
+    }
+}
+
+/// The key a linked first page of `url` is stored under. No request URL has
+/// a fragment, so a lookup by URL never finds it.
+fn first_page_key(url: &Url) -> String {
+    format!("{url}#first-page")
+}
+
+/// Whether `value`, the answer to `url`, holds as many items as a page can.
+pub(crate) fn is_full_page(url: &Url, value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.len() >= per_page(url))
 }
 
 /// Items a page of `url` can hold.
@@ -293,8 +340,8 @@ mod tests {
     fn nothing_is_stored_or_sent_until_responses_are_loaded() {
         let store = ResponseStore::default();
         let u = url("https://api.github.com/user");
-        store.answered(&u, &tagged(), b"{}", &serde_json::json!({}));
-        assert!(store.validators(&u).is_none());
+        store.answered(&u, &tagged(), b"{}", &serde_json::json!({}), false);
+        assert!(store.validators(&u, false).is_none());
         assert!(store.take_changes().is_empty());
     }
 
@@ -304,8 +351,14 @@ mod tests {
         store.load(Vec::new());
         let u = url("https://api.github.com/repos/o/r/commits?per_page=100");
         let body = br#"[{"sha":"a"}]"#;
-        store.answered(&u, &tagged(), body, &serde_json::from_slice(body).unwrap());
-        let v = store.validators(&u).unwrap();
+        store.answered(
+            &u,
+            &tagged(),
+            body,
+            &serde_json::from_slice(body).unwrap(),
+            false,
+        );
+        let v = store.validators(&u, false).unwrap();
         assert_eq!(v.etag.as_deref(), Some("W/\"abc\""));
         assert_eq!(v.body, body);
         let changes = store.take_changes();
@@ -333,14 +386,46 @@ mod tests {
                 body: b"[]".to_vec(),
                 body_sha256: sha256_hex(b"[]"),
             }]);
-            store.answered(&u, &headers, body, &serde_json::from_slice(body).unwrap());
-            assert!(store.validators(&u).is_none());
+            store.answered(
+                &u,
+                &headers,
+                body,
+                &serde_json::from_slice(body).unwrap(),
+                false,
+            );
+            assert!(store.validators(&u, false).is_none());
             let changes = store.take_changes();
             assert_eq!(changes.stored, Vec::new());
             assert_eq!(changes.removed, vec![u.to_string()]);
         }
         // Without `per_page`, a page holds 30 items.
         assert_eq!(per_page(&url("https://api.github.com/user/repos")), 30);
+    }
+
+    #[test]
+    fn a_first_page_is_stored_when_full_and_linked_or_neither() {
+        let u = url("https://api.github.com/user/repos?per_page=2");
+        let full = br#"[{"id":1},{"id":2}]"#;
+        let one = br#"[{"id":1}]"#;
+        let mut linked = tagged();
+        linked.insert("link", HeaderValue::from_static("<x>; rel=\"next\""));
+        for (headers, body, kept) in [
+            (linked.clone(), &full[..], true),
+            (tagged(), &one[..], true),
+            (linked, &one[..], false),
+            (tagged(), &full[..], false),
+        ] {
+            let store = ResponseStore::default();
+            store.load(Vec::new());
+            store.answered(
+                &u,
+                &headers,
+                body,
+                &serde_json::from_slice(body).unwrap(),
+                true,
+            );
+            assert_eq!(store.validators(&u, true).is_some(), kept);
+        }
     }
 
     #[test]
@@ -354,7 +439,7 @@ mod tests {
             body: b"{\"a\":".to_vec(),
             body_sha256: sha256_hex(b"{\"a\":1}"),
         }]);
-        assert!(store.validators(&u).is_none());
+        assert!(store.validators(&u, false).is_none());
         assert_eq!(store.take_changes().removed, vec![u.to_string()]);
     }
 
@@ -374,10 +459,10 @@ mod tests {
         let other = url("https://api.github.com/repos/o/r/commits/a");
         let store = ResponseStore::default();
         store.load_only(&user, Some(stored(&user, "W/\"u\"", b"{}")));
-        assert!(store.validators(&user).is_some());
-        store.answered(&other, &tagged(), b"{}", &serde_json::json!({}));
-        assert!(store.validators(&other).is_none());
-        store.reused(&user);
+        assert!(store.validators(&user, false).is_some());
+        store.answered(&other, &tagged(), b"{}", &serde_json::json!({}), false);
+        assert!(store.validators(&other, false).is_none());
+        store.reused(&user, &stored(&user, "W/\"u\"", b"{}"));
         let changes = store.take_changes();
         assert_eq!(changes.stored, Vec::new());
         assert_eq!(changes.reused, vec![user.to_string()]);
@@ -405,10 +490,11 @@ mod tests {
             &tagged(),
             body,
             &serde_json::from_slice(body).unwrap(),
+            false,
         );
         store.load(in_db.clone());
-        assert_eq!(store.validators(&user).unwrap().body, body);
-        assert_eq!(store.validators(&listing).unwrap().body, b"[]");
+        assert_eq!(store.validators(&user, false).unwrap().body, body);
+        assert_eq!(store.validators(&listing, false).unwrap().body, b"[]");
         let changes = store.take_changes();
         assert_eq!(changes.stored.len(), 1);
         assert_eq!(changes.stored[0].body, body);
@@ -416,10 +502,10 @@ mod tests {
         // `GET /user` answered with 304, then the rest loaded.
         let store = ResponseStore::default();
         store.load_only(&user, Some(in_db[0].clone()));
-        assert!(store.validators(&user).is_some());
-        store.reused(&user);
+        assert!(store.validators(&user, false).is_some());
+        store.reused(&user, &stored(&user, "W/\"u\"", b"{}"));
         store.load(in_db.clone());
-        assert!(store.validators(&other).is_some());
+        assert!(store.validators(&other, false).is_some());
         assert_eq!(store.take_changes().reused, vec![user.to_string()]);
 
         // A response no longer usable is not loaded again.
@@ -431,9 +517,10 @@ mod tests {
             &tagged(),
             full,
             &serde_json::from_slice(full).unwrap(),
+            false,
         );
         store.load(in_db);
-        assert!(store.validators(&gone).is_none());
+        assert!(store.validators(&gone, false).is_none());
         assert_eq!(store.take_changes().removed, vec![gone.to_string()]);
     }
 
@@ -443,12 +530,12 @@ mod tests {
         let other = url("https://api.github.com/repos/o/r/commits/a");
         let store = ResponseStore::default();
         store.load(vec![stored(&other, "W/\"o\"", b"{}")]);
-        store.answered(&user, &tagged(), b"{}", &serde_json::json!({}));
+        store.answered(&user, &tagged(), b"{}", &serde_json::json!({}), false);
         store.load_only(&user, None);
-        assert!(store.validators(&user).is_none());
+        assert!(store.validators(&user, false).is_none());
         assert!(store.take_changes().is_empty());
         store.load(Vec::new());
-        assert!(store.validators(&other).is_none());
+        assert!(store.validators(&other, false).is_none());
     }
 
     #[test]
@@ -460,5 +547,26 @@ mod tests {
         assert!(!a.contains("tokenA"));
         assert_eq!(credential_fingerprint(None), "anonymous");
         assert_ne!(a, credential_fingerprint(None));
+    }
+
+    #[test]
+    fn a_linked_first_page_is_invisible_to_a_lookup_by_url() {
+        let u = url("https://api.github.com/user/repos?per_page=1");
+        let mut linked = tagged();
+        linked.insert("link", HeaderValue::from_static("<x>; rel=\"next\""));
+        let body = br#"[{"id":1}]"#;
+        let value = serde_json::from_slice(body).unwrap();
+        let store = ResponseStore::default();
+        store.load(Vec::new());
+        store.answered(&u, &linked, body, &value, true);
+        let saved = store.take_changes().stored;
+        assert_eq!(saved.len(), 1);
+        assert_ne!(saved[0].url, u.as_str());
+
+        let later = ResponseStore::default();
+        later.load(saved);
+        // Older versions look up the URL alone.
+        assert!(later.validators(&u, false).is_none());
+        assert!(later.validators(&u, true).is_some());
     }
 }

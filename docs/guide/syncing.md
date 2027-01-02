@@ -418,7 +418,10 @@ takes about as long to answer a 304 as a full response.
 - Only responses that are complete in themselves are kept: a page that
   links to other pages, or that holds as many items as a page can, is
   always fetched in full (a 304 does not say whether pages were added
-  after it).
+  after it). The exception is the first page of the repository listing
+  when it is full and links to a next page: it is kept, and when it is
+  answered with 304 the second page is still fetched unless the first page
+  already reaches repositories pushed before the range.
 - Searches (`/search/...`) and GraphQL queries are never conditional.
 - Kept responses belong to the token they were fetched with: they are
   stored under a fingerprint (a SHA-256 hash) of the token, never the token
