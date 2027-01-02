@@ -466,6 +466,14 @@ pub fn scrub_names(text: &str, public: &BTreeSet<String>) -> String {
         while i < chars.len() && is_name_char(chars[i]) {
             i += 1;
         }
+        // In an API path (`/repos/owner/name/...`) the name comes after
+        // `repos`, and the rest of the path belongs to that repository.
+        let slash_before = start > 0 && chars[start - 1] == '/';
+        if slash_before && chars[start..i].iter().copied().eq("repos".chars()) {
+            out.extend(&chars[start..i]);
+            continue;
+        }
+        let in_api_path = chars[..start].ends_with(&['/', 'r', 'e', 'p', 'o', 's', '/']);
         if i + 1 < chars.len() && chars[i] == '/' && is_name_char(chars[i + 1]) {
             let mut j = i + 1;
             while j < chars.len() && is_name_char(chars[j]) {
@@ -475,13 +483,27 @@ pub fn scrub_names(text: &str, public: &BTreeSet<String>) -> String {
             // Trailing dots are punctuation, not part of the name.
             let trimmed = full.trim_end_matches('.');
             let end = start + trimmed.chars().count();
-            if public.contains(&trimmed.to_ascii_lowercase()) {
-                out.push_str(trimmed);
-                i = end;
+            let is_public = public.contains(&trimmed.to_ascii_lowercase());
+            out.push_str(if is_public {
+                trimmed
+            } else {
+                "[private repository]"
+            });
+            i = end;
+            if in_api_path {
+                while i < chars.len()
+                    && !chars[i].is_whitespace()
+                    && !matches!(chars[i], ':' | ';' | ',' | ')')
+                {
+                    if is_public {
+                        out.push(chars[i]);
+                    }
+                    i += 1;
+                }
+            }
+            if is_public {
                 continue;
             }
-            out.push_str("[private repository]");
-            i = end;
             // Drop a following `#number`.
             if i < chars.len() && chars[i] == '#' {
                 let mut k = i + 1;
@@ -800,6 +822,13 @@ mod scrub_tests {
         assert_eq!(
             scrub_names("ends with acme/x.", &public),
             "ends with [private repository]."
+        );
+        assert_eq!(
+            scrub_names(
+                "GET /repos/acme/secret/contents/src/plan.rs: 404; GET /repos/Octo/App/commits/abc",
+                &public
+            ),
+            "GET /repos/[private repository]: 404; GET /repos/Octo/App/commits/abc"
         );
     }
 }

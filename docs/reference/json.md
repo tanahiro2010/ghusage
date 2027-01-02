@@ -509,7 +509,7 @@ way.
 | Pull request and issue URLs | empty string |
 | Review, comment and event URLs, repository URLs | `null` |
 | Review thread file paths, label and milestone names, previous titles, CI check names | removed |
-| Repository names in coverage reasons and in `sync` failures | `[private repository]` (any repository not known to be public) |
+| Repository names in coverage reasons, in `sync` failures and in the `last_sync.message` of `cache status` | `[private repository]` (any repository not known to be public) |
 | `ghusage commit` of a repository not known to be public | repository `private/repo-<8 hex characters>`, `url` `null`, message `[private]`, file paths `[private]`, no previous paths, diffs and git names removed |
 
 Logins of people (yours and others') and GitHub node IDs are not hidden.

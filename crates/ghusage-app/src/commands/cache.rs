@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use ghusage_core::coverage::{self, CoverageSummary, DataKind};
@@ -6,6 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::commands::open_cache::{lock, open};
 use crate::error::Result;
+use crate::report::scrub_names;
 use crate::session::SessionConfig;
 
 /// Summary of the most recent synchronization run.
@@ -46,17 +48,20 @@ pub struct CacheStatus {
     pub coverage_last_30_days: Vec<CoverageSummary>,
 }
 
-/// Reads cache status and recent coverage for the selected account.
+/// Reads cache status and recent coverage for the selected account. With
+/// `redact_private`, names of repositories not known to be public are
+/// removed from the sync message and coverage reasons.
 pub fn cache_status(
     cfg: &SessionConfig,
     user: Option<&str>,
     now: Timestamp,
+    redact_private: bool,
 ) -> Result<CacheStatus> {
     let cache = open(cfg)?;
     let stats = cache.store.stats()?;
     let login = cache.store.meta(crate::sync::META_VIEWER_LOGIN)?;
     let account = user.map(str::to_owned).or(login);
-    let last_sync = account
+    let mut last_sync = account
         .as_deref()
         .map(|account| cache.store.last_sync_run(account))
         .transpose()?
@@ -68,7 +73,7 @@ pub fn cache_status(
             message: run.message,
         });
     let period = Period::new(now - SignedDuration::from_secs(30 * 24 * 60 * 60), now)?;
-    let coverage_last_30_days = account
+    let mut coverage_last_30_days = account
         .as_deref()
         .map(|account| -> Result<Vec<CoverageSummary>> {
             let records = cache.store.coverage(account)?;
@@ -79,6 +84,23 @@ pub fn cache_status(
         })
         .transpose()?
         .unwrap_or_default();
+    if let (true, Some(account)) = (redact_private, account.as_deref()) {
+        let public: BTreeSet<String> = cache
+            .store
+            .account_repositories(account)?
+            .iter()
+            .filter(|r| r.visibility.is_public())
+            .map(|r| r.full_name().to_ascii_lowercase())
+            .collect();
+        let messages = last_sync.iter_mut().filter_map(|s| s.message.as_mut());
+        let reasons = coverage_last_30_days
+            .iter_mut()
+            .flat_map(|c| &mut c.segments)
+            .filter_map(|s| s.reason.as_mut());
+        for text in messages.chain(reasons) {
+            *text = scrub_names(text, &public);
+        }
+    }
     Ok(CacheStatus {
         path: cache.data_dir.map(|dir| crate::paths::db_path(&dir)),
         file_size_bytes: stats.file_size_bytes,
