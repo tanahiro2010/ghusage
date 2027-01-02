@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.5.2](https://github.com/tanahiro2010/ghusage/compare/v0.5.1...v0.5.2) - 2027-01-02
+
+- perf(storage): lower the SQLite page cache to 2 MiB by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/194
+- fix(sync): do not record time after the sync started as complete by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/196
+- test: add Kani, Lean and TLA+ verification of core logic by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/197
+
 ## [v0.5.1](https://github.com/tanahiro2010/ghusage/compare/v0.5.0...v0.5.1) - 2026-12-31
 
 - perf(core): map instants to local dates through precomputed day starts by @tanahiro2010 in https://github.com/tanahiro2010/ghusage/pull/189
