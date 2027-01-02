@@ -49,8 +49,8 @@ Paths are under `crates/`; `sync/` is `ghusage-app/src/sync/`.
 | `WriteCoverage` | `sync/prs.rs:367`-`:404`, `sync/issues.rs:147` |
 | `PlanListings` | `sync/commits.rs:368` |
 | `Cursor`, `Left` | `sync/commits.rs`, `ListedBefore::load` and `left_to_list` |
-| `ListComplete` | `sync/commits.rs:809`, `:831`-`:872` |
-| `ListPartial`, `ListError` | `sync/commits.rs:806`-`:822` |
+| `ListComplete` | `sync/commits.rs:851`, `:892`-`:935` |
+| `ListPartial`, `ListError` | `sync/commits.rs:848`-`:864` |
 | `PersistRange` | `sync/commits.rs:21`, `:98`, `:176` |
 | `Record` (latest record wins, ends at the run start) | `ghusage-core/src/coverage.rs`, `write.rs:955`, `sync/batch.rs` `record` |
 | `Upsert` (unique event id) | `write.rs:627` |

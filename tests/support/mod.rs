@@ -1725,8 +1725,8 @@ pub(crate) fn search_query(req: &Request) -> String {
 }
 
 /// The commit search results of `commits` that a query with `user:` or
-/// `-user:` for `login` leaves in, as GitHub filters them by repository
-/// owner.
+/// `-user:` for `login` and `-repo:` leaves in, as GitHub filters them by
+/// repository owner and name.
 pub(crate) fn commits_in_scope(commits: &[Value], login: &str, q: &str) -> Vec<Value> {
     let words: Vec<&str> = q.split(' ').collect();
     let own = |c: &Value| {
@@ -1736,9 +1736,16 @@ pub(crate) fn commits_in_scope(commits: &[Value], login: &str, q: &str) -> Vec<V
     };
     let only_own = words.contains(&format!("user:{login}").as_str());
     let no_own = words.contains(&format!("-user:{login}").as_str());
+    let excluded = |c: &Value| {
+        let name = c["repository"]["full_name"].as_str().unwrap_or_default();
+        words.iter().any(|w| {
+            w.strip_prefix("-repo:")
+                .is_some_and(|r| r.eq_ignore_ascii_case(name))
+        })
+    };
     commits
         .iter()
-        .filter(|c| (!only_own || own(c)) && (!no_own || !own(c)))
+        .filter(|c| (!only_own || own(c)) && (!no_own || !own(c)) && !excluded(c))
         .cloned()
         .collect()
 }

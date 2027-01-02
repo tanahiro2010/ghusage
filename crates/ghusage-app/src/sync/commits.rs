@@ -390,7 +390,9 @@ async fn sync_listed_commits(
     // Every range's commit search runs alongside the repository list and the
     // listing of the default branches of the repositories in it, which
     // depend on no search. A search that waits for a rate limit (this one or
-    // that of pull requests or issues) does not hold them up.
+    // that of pull requests or issues) does not hold them up. The commit
+    // search of a range starts once that range is listed, and leaves out the
+    // repositories the listing read completely.
     //
     // The subject's own repositories are left out of the search when the
     // repository list has them all: a commit dated in a range was pushed
@@ -403,11 +405,26 @@ async fn sync_listed_commits(
         CommitSearchScope::All
     };
     let known = &*known_repos;
+    let (listed_senders, listed_receivers): (Vec<_>, Vec<_>) =
+        ranges.iter().map(|_| tokio::sync::oneshot::channel()).unzip();
     let searches = async {
-        futures::future::try_join_all(ranges.iter().map(|range| {
-            client.search_commits_in(&subject.login, *range, opts.public_only, scope)
-        }))
-        .await
+        let searches = ranges.iter().zip(listed_receivers).map(|(range, listed)| {
+            async move {
+                // Nothing is sent when listing failed the whole sync.
+                let excluded: Vec<String> = listed.await.unwrap_or_default();
+                client
+                    .search_commits_in(
+                        &subject.login,
+                        *range,
+                        opts.public_only,
+                        scope,
+                        &excluded,
+                    )
+                    .await
+            }
+        });
+        futures::future::try_join_all(searches)
+            .await
         .map_err(AppError::from)
     };
     let pushed_listings = async {
@@ -417,7 +434,7 @@ async fn sync_listed_commits(
             Err(e) => (Vec::new(), Some(format!("repository list failed: {e}"))),
         };
         let mut listings = Vec::with_capacity(ranges.len());
-        for range in ranges {
+        for (range, excluded) in ranges.iter().zip(listed_senders) {
             let candidates = pushed_candidates(&pushed, *range);
             let mut listed = Listings {
                 repository_ids: candidates.keys().cloned().collect(),
@@ -434,6 +451,7 @@ async fn sync_listed_commits(
                 early,
                 known,
                 &pushed,
+                Some(excluded),
             )
             .await?;
             listings.push(listed);
@@ -589,6 +607,7 @@ async fn sync_commit_range(
             early,
             known_repos,
             pushed,
+            None,
         )
         .await?;
 
@@ -647,6 +666,7 @@ async fn search_own_commits(
             range,
             opts.public_only,
             CommitSearchScope::OwnRepositories,
+            &[],
         )
         .await?)
 }
@@ -722,6 +742,10 @@ struct Listings {
 /// A listing started early is used instead of listing again, and what an
 /// interrupted sync listed already is not listed again (see
 /// [`ListedBefore`]).
+///
+/// `excluded` receives, as soon as every listing has been read and before
+/// they are all stored (which waits for the subject to be confirmed), the
+/// repositories commit search can leave out (see [`excludable`]).
 async fn list_default_branches(
     sh: &Shared<'_, '_>,
     range: Period,
@@ -731,6 +755,7 @@ async fn list_default_branches(
     early: &EarlyListings,
     known: &HashMap<String, Repository>,
     pushed: &[PushedRepository],
+    excluded: Option<tokio::sync::oneshot::Sender<Vec<String>>>,
 ) -> Result<()> {
     let (client, subject, opts, progress) = (sh.client, sh.subject, sh.opts, sh.progress);
     let mut jobs = Vec::new();
@@ -782,7 +807,24 @@ async fn list_default_branches(
         }
     }))
     .buffer_unordered(opts.concurrency.clamp(1, 16));
-    while let Some((repo, before, res)) = stream.next().await {
+    let (read_sender, mut read) = futures::channel::mpsc::unbounded();
+    let reading = async move {
+        let mut complete = Vec::new();
+        while let Some((repo, before, res)) = stream.next().await {
+            if let Some(count) = excludable(&repo, &subject.login, before.as_ref(), &res) {
+                complete.push((count, repo.full_name()));
+            }
+            // The receiver is only gone once storing failed.
+            read_sender.unbounded_send((repo, before, res)).ok();
+        }
+        if let Some(excluded) = excluded {
+            complete.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            excluded.send(complete.into_iter().map(|(_, name)| name).collect()).ok();
+        }
+        Ok::<_, AppError>(())
+    };
+    let storing = async {
+    while let Some((repo, before, res)) = read.next().await {
         listed.done += 1;
         let own = repo.owner.eq_ignore_ascii_case(&subject.login);
         if own && !res.as_ref().is_ok_and(|found| found.status.is_complete()) {
@@ -821,7 +863,26 @@ async fn list_default_branches(
             Err(e) => listed.failed.push(format!("{}: {e}", repo.full_name())),
         }
     }
+        Ok(())
+    };
+    tokio::try_join!(reading, storing)?;
     Ok(())
+}
+
+/// The number of commits listed, when commit search need not return those of
+/// `repo`: another owner's repository whose whole range this sync listed
+/// completely. What an interrupted sync listed (`before`) is not in the
+/// result, and the subject's own repositories are not searched anyway.
+fn excludable(
+    repo: &Repository,
+    login: &str,
+    before: Option<&ListedBefore>,
+    res: &std::result::Result<Fetched<Vec<CommitRecord>>, ApiError>,
+) -> Option<usize> {
+    let found = res.as_ref().ok()?;
+    let whole = before.is_none() && found.status.is_complete();
+    let others = !repo.owner.eq_ignore_ascii_case(login);
+    (whole && others && !found.items.is_empty()).then_some(found.items.len())
 }
 
 /// Stores the commits of one complete default branch listing of `repo` in

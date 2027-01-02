@@ -62,6 +62,13 @@ one of them fails or is incomplete. With `--user`, the other user's own
 repositories stay in commit search unless `--public-only` is given, since
 their repository list has only public repositories.
 
+Commit search for a range starts once step 1 has listed that range, and also
+leaves out (`-repo:`) the other owners' repositories whose whole range was
+listed completely and had commits of yours, those with the most first, as far
+as they fit in the query. This saves search pages. A repository whose listing
+failed or was incomplete, or was partly done by an interrupted sync, stays in
+the search. If GitHub rejects the query, it is sent again without `-repo:`.
+
 Commit search also finds your commits in repositories you are not known to
 be related to. Some of them are legitimate: with `--user`, for example, a
 repository where the other user pushes directly as a collaborator is not in

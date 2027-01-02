@@ -703,19 +703,33 @@ impl GitHubClient {
         period: Period,
         public_only: bool,
     ) -> Result<Fetched<Vec<CommitRecord>>, ApiError> {
-        self.search_commits_in(author_login, period, public_only, CommitSearchScope::All)
+        let scope = CommitSearchScope::All;
+        self.search_commits_in(author_login, period, public_only, scope, &[])
             .await
     }
 
-    /// [`Self::search_commits`] limited to the repositories of `scope`.
+    /// [`Self::search_commits`] limited to the repositories of `scope`,
+    /// leaving out those in `excluded` (`owner/name`) whose commits the
+    /// caller already has. Only as many of them are left out, from the
+    /// start of the list, as fit in the query; when GitHub rejects the
+    /// query (HTTP 422), none are.
     pub async fn search_commits_in(
         &self,
         author_login: &str,
         period: Period,
         public_only: bool,
         scope: CommitSearchScope,
+        excluded: &[String],
     ) -> Result<Fetched<Vec<CommitRecord>>, ApiError> {
-        search::commits(&self.transport, author_login, period, public_only, scope).await
+        search::commits(
+            &self.transport,
+            author_login,
+            period,
+            public_only,
+            scope,
+            excluded,
+        )
+        .await
     }
 
     /// Repositories pushed to at or after `pushed_since`, newest push first.

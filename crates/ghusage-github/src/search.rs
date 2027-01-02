@@ -24,6 +24,10 @@ use crate::{ApiError, CommitRecord, CommitSearchScope, Fetched, IssueKind, Issue
 /// GitHub returns at most this many results per search query.
 const SEARCH_CAP: u64 = 1000;
 
+/// Longest run of `-repo:` qualifiers added to a commit search. GitHub
+/// applied 4,300 characters of them when tried; it documents no limit.
+const MAX_EXCLUSIONS_LEN: usize = 4000;
+
 /// Results per search page (the most GitHub allows).
 const PER_PAGE: u64 = 100;
 
@@ -374,12 +378,27 @@ pub(crate) fn finish<T>(items: T, reasons: Vec<String>) -> Fetched<T> {
     }
 }
 
+/// The `-repo:` qualifiers of the repositories from the start of `excluded`
+/// that fit in [`MAX_EXCLUSIONS_LEN`].
+fn exclusion_qualifiers(excluded: &[String]) -> String {
+    let mut qualifiers = String::new();
+    for name in excluded {
+        let qualifier = format!(" -repo:{name}");
+        if qualifiers.len() + qualifier.len() > MAX_EXCLUSIONS_LEN {
+            break;
+        }
+        qualifiers.push_str(&qualifier);
+    }
+    qualifiers
+}
+
 pub(crate) async fn commits(
     t: &Transport,
     author_login: &str,
     period: Period,
     public_only: bool,
     scope: CommitSearchScope,
+    excluded: &[String],
 ) -> Result<Fetched<Vec<CommitRecord>>, ApiError> {
     let visibility = if public_only { " is:public" } else { "" };
     let owner = match scope {
@@ -387,19 +406,32 @@ pub(crate) async fn commits(
         CommitSearchScope::OthersRepositories => format!(" -user:{author_login}"),
         CommitSearchScope::OwnRepositories => format!(" user:{author_login}"),
     };
-    let mut items = Vec::new();
-    let mut reasons = search(
-        t,
-        SearchRank::Commits,
-        "commits",
-        "committer-date",
-        Some(committer_second),
-        Range::of(period),
-        |range| format!("author:{author_login} committer-date:{range}{owner}{visibility}"),
-        |v| serde_json::from_value::<SearchCommit>(v).ok(),
-        |page| items.extend(page),
-    )
-    .await?;
+    let mut exclusions = exclusion_qualifiers(excluded);
+    let (items, mut reasons) = loop {
+        let mut items = Vec::new();
+        let searched = search(
+            t,
+            SearchRank::Commits,
+            "commits",
+            "committer-date",
+            Some(committer_second),
+            Range::of(period),
+            |range| {
+                format!(
+                    "author:{author_login} committer-date:{range}{owner}{exclusions}{visibility}"
+                )
+            },
+            |v| serde_json::from_value::<SearchCommit>(v).ok(),
+            |page| items.extend(page),
+        )
+        .await;
+        match searched {
+            Err(ApiError::Http { status: 422, .. }) if !exclusions.is_empty() => {
+                exclusions.clear();
+            }
+            searched => break (items, searched?),
+        }
+    };
     let now = Timestamp::now();
     let mut seen = HashSet::new();
     let mut records = Vec::new();

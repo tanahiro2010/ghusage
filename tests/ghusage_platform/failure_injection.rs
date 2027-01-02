@@ -522,9 +522,12 @@ async fn malformed_responses_do_not_crash_and_are_not_complete() {
         .as_object_mut()
         .unwrap()
         .remove("createdAt");
-    // A commit search result without a SHA.
+    // A commit search result without a SHA, in a repository that is not
+    // listed and so stays in the search.
     let mut broken = world.commits[0].clone();
     broken.as_object_mut().unwrap().remove("sha");
+    broken["repository"]["name"] = json!("elsewhere");
+    broken["repository"]["full_name"] = json!("acme/elsewhere");
     world.commits.push(broken);
     let server = serve(&world).await;
     // PR #10: truncated JSON.

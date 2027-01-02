@@ -85,8 +85,10 @@ async fn initial_sync_then_offline_reports_match_the_fixture() {
     r.expect_code(0).assert_clean();
     let s = r.json();
     assert_eq!(s["status"], "complete");
-    // Commit search returns 5 items (including the bot's and the unlinked one).
-    assert_eq!(s["commits_found"], 5);
+    // acme/widget's listing has sha 1, so commit search leaves the
+    // repository out, and with it the mock's bot and unlinked commits there
+    // (GitHub's `author:` search would not return those): sha 1, 2 and 3.
+    assert_eq!(s["commits_found"], 3);
     assert_eq!(s["pull_requests_found"], 3);
     assert_eq!(s["pull_requests_fetched"], 3);
     assert_eq!(s["issues_fetched"], 2);
@@ -1103,9 +1105,9 @@ async fn commits_missing_from_search_are_found_on_default_branches_and_counted_o
     r.expect_code(0).assert_clean();
     let s = r.json();
     assert_eq!(s["status"], "complete");
-    // Search: 5 items; the listings add sha 40 and sha 21 (sha 1, 2 and 3
-    // are found by both and counted once).
-    assert_eq!(s["commits_found"], 7);
+    // The listings have sha 1, 2 and 3, and also sha 40 and sha 21; commit
+    // search leaves the listed repositories out, so each is counted once.
+    assert_eq!(s["commits_found"], 5);
     let reqs = requests(&server).await;
     assert_eq!(request_count(&reqs, "/user/repos"), 1);
     for repo in ["acme/widget", "me/dotfiles", "acme/secret"] {
@@ -4084,6 +4086,10 @@ async fn commits_in_my_repositories_come_from_their_default_branches_once() {
     assert_ne!(queries, Vec::<String>::new());
     for q in &queries {
         assert!(q.contains(&format!(" -user:{ME}")), "{q}");
+        // acme/widget was listed completely, so it is left out too; my own
+        // repositories are already.
+        assert!(q.contains(" -repo:acme/widget"), "{q}");
+        assert!(!q.contains(&format!("-repo:{ME}/")), "{q}");
     }
     let o = env.offline_json(&["overview"]).await.json();
     assert_eq!(o["metrics"]["commits"], 6);
@@ -4183,6 +4189,37 @@ async fn my_repositories_are_not_searched_again_when_their_listings_succeed() {
         !queries.iter().any(|q| q.contains(&format!(" user:{ME}"))),
         "{queries:?}"
     );
+    // The repository whose listing failed stays in the search.
+    assert!(
+        !queries.iter().any(|q| q.contains("-repo:acme/widget")),
+        "{queries:?}"
+    );
     let o = env.offline_json(&["overview"]).await.json();
     assert_eq!(o["metrics"]["commits"], 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_listed_partially_stays_in_the_commit_search() {
+    // The listing of acme/widget has sha 1 and an unreadable commit.
+    let world = World::base();
+    let server = serve(&world).await;
+    let mut listing = world.repos[0].default_branch.clone();
+    listing.push(json!({}));
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widget/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(listing))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let env = Env::new(&server);
+    env.sync(&[]).await.expect_code(4);
+    let queries = commit_search_queries(&requests(&server).await);
+    assert_ne!(queries, Vec::<String>::new());
+    assert!(
+        !queries.iter().any(|q| q.contains("-repo:acme/widget")),
+        "{queries:?}"
+    );
+    let o = env.offline_json(&["overview"]).await.json();
+    assert_eq!(o["metrics"]["commits"], 6);
+    assert_eq!(coverage_status(&o, "commits"), "partial");
 }

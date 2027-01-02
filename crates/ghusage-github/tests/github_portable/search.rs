@@ -3,7 +3,7 @@
 use crate::common::*;
 use ghusage_core::coverage::CoverageStatus;
 use ghusage_core::model::{ActorKind, EventId, EventType, Source, Visibility};
-use ghusage_github::{ApiError, IssueKind};
+use ghusage_github::{ApiError, CommitSearchScope, IssueKind};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param, query_param_contains, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1308,4 +1308,75 @@ async fn results_added_while_paging_are_still_fetched() {
         .unwrap();
     assert_eq!(r.status, CoverageStatus::Complete);
     assert_eq!(r.items.len(), 250);
+}
+
+async fn search_excluding(server: &MockServer, excluded: &[String]) -> Vec<String> {
+    let r = client(server)
+        .search_commits_in(LOGIN, jan1(), false, CommitSearchScope::All, excluded)
+        .await
+        .unwrap();
+    assert_eq!(r.status, CoverageStatus::Complete);
+    queries(server).await
+}
+
+#[tokio::test]
+async fn excluded_repositories_are_left_out_of_every_query_of_the_search() {
+    let excluding = |lo, hi| format!("{} -repo:acme/widget -repo:acme/tool", commit_q(lo, hi));
+    let all = commits_on_jan1(&gadget(), 0, 1451);
+    let server = MockServer::start().await;
+    mount_search(
+        &server,
+        &excluding(JAN1, JAN1_END),
+        "a",
+        1451,
+        &all[0..1000],
+        None,
+    )
+    .await;
+    let rest = excluding("2024-01-01T00:16:39+00:00", JAN1_END);
+    mount_search(&server, &rest, "b", 452, &all[999..], None).await;
+    let excluded = ["acme/widget".to_owned(), "acme/tool".to_owned()];
+    let sent = search_excluding(&server, &excluded).await;
+    assert_eq!(sent, [excluding(JAN1, JAN1_END), rest]);
+}
+
+#[tokio::test]
+async fn a_rejected_query_is_sent_again_without_exclusions() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search/commits"))
+        .and(query_param_contains("q", "-repo:"))
+        .respond_with(ResponseTemplate::new(422))
+        .expect(1)
+        .mount(&server)
+        .await;
+    first_page(
+        &server,
+        "commits",
+        &commit_q(JAN1, JAN1_END),
+        search_page(0, false, vec![]),
+        None,
+    )
+    .await;
+    let sent = search_excluding(&server, &["acme/widget".to_owned()]).await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1], commit_q(JAN1, JAN1_END));
+}
+
+#[tokio::test]
+async fn only_the_first_exclusions_that_fit_in_the_query_are_sent() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(search_page(0, false, vec![])))
+        .mount(&server)
+        .await;
+    let excluded: Vec<String> = (0..300)
+        .map(|i| format!("acme/repository-{i:03}"))
+        .collect();
+    let sent = search_excluding(&server, &excluded).await;
+    let q = &sent[0];
+    assert!(q.contains(" -repo:acme/repository-000 "), "{q}");
+    assert!(!q.contains("repository-299"), "{q}");
+    assert!((3900..4100).contains(&q.len()), "{}", q.len());
 }
