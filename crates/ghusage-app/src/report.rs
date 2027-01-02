@@ -16,6 +16,8 @@ use ghusage_core::metrics::{
 use ghusage_core::model::{ActorKind, EventType, PrState, Visibility};
 use ghusage_core::time::{Granularity, Period, Zone};
 
+use crate::freshness::NotFetched;
+
 /// Version of the JSON output schema.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -113,6 +115,8 @@ pub struct Report {
     pub synced_at: Option<Timestamp>,
     /// Whether private repository details were redacted.
     pub private_repositories_redacted: bool,
+    /// Set when nothing was fetched from GitHub for this result.
+    pub not_fetched_from_github: Option<NotFetched>,
     /// Pull request activity rows, when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull_requests: Option<Vec<PrRow>>,
@@ -230,6 +234,7 @@ fn build_on(ds: &Dataset, opts: &metrics::Options, ctx: &QueryContext, kind: Rep
         coverage: coverage_for(ds, ctx.period),
         synced_at: ctx.synced_at,
         private_repositories_redacted: ctx.redact_private,
+        not_fetched_from_github: None,
         pull_requests: None,
         intensity: None,
         timing: None,
@@ -666,6 +671,8 @@ pub struct PrReport {
     pub synced_at: Option<Timestamp>,
     /// Whether private repository details were redacted.
     pub private_repositories_redacted: bool,
+    /// Set when nothing was fetched from GitHub for this result.
+    pub not_fetched_from_github: Option<NotFetched>,
 }
 
 /// Builds the detail report of one pull request.
@@ -732,6 +739,7 @@ pub fn pr_report(
         coverage: pr.coverage,
         synced_at: pr.synced_at,
         private_repositories_redacted: redact_private,
+        not_fetched_from_github: None,
     })
 }
 

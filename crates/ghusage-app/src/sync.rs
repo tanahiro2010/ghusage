@@ -144,6 +144,10 @@ pub struct SyncReport {
     /// ran to the end.
     #[serde(skip)]
     pub failed_phases: Vec<String>,
+    /// Whether commits were saved or a range was fetched without failures,
+    /// which the counts of fetched pull requests and issues do not show.
+    #[serde(skip)]
+    pub stored_data: bool,
     /// Coverage records written by the run.
     pub coverage: Vec<CoverageRecord>,
     /// API request statistics for the run.
@@ -181,6 +185,16 @@ impl SyncReport {
         self.failures.is_empty() && self.coverage.iter().all(|c| c.status.is_complete())
     }
 
+    /// Whether a phase failed and nothing was fetched: the other phases
+    /// failed too, or had nothing to fetch.
+    #[must_use]
+    pub const fn fetched_nothing(&self) -> bool {
+        !self.failed_phases.is_empty()
+            && !self.stored_data
+            && self.pull_requests_fetched == 0
+            && self.issues_fetched == 0
+    }
+
     /// Takes the line counts fetched during the sync, or why they were not,
     /// when the sync was asked for them.
     pub fn take_line_counts(&mut self) -> Option<Result<LineCountSync>> {
@@ -198,3 +212,20 @@ include!("sync/line_counts.rs");
 include!("sync/prs.rs");
 include!("sync/issues.rs");
 include!("sync/commits.rs");
+
+#[cfg(test)]
+mod fetched_nothing_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_phase_with_nothing_else_to_fetch_fetched_nothing() {
+        // The other phases were already covered, so they fetched nothing.
+        let mut report = SyncReport {
+            failed_phases: vec!["issue sync failed".into()],
+            ..Default::default()
+        };
+        assert!(report.fetched_nothing());
+        report.stored_data = true;
+        assert!(!report.fetched_nothing());
+    }
+}

@@ -174,7 +174,9 @@ async fn persist_commit_range(
     }
     sh.writable().await?;
     sh.store.borrow_mut().apply(&batch)?;
-    sh.report.borrow_mut().coverage.extend(rec);
+    let mut report = sh.report.borrow_mut();
+    report.stored_data = true;
+    report.coverage.extend(rec);
     Ok(())
 }
 
@@ -870,6 +872,7 @@ async fn store_listing(
     }
     sh.writable().await?;
     sh.store.borrow_mut().apply(&batch)?;
+    sh.report.borrow_mut().stored_data = true;
     Ok(())
 }
 

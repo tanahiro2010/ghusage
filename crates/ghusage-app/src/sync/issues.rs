@@ -150,6 +150,7 @@ async fn sync_issues(
             ..Default::default()
         })?;
         let mut report = sh.report.borrow_mut();
+        report.stored_data |= failures.is_empty();
         report.coverage.extend(rec);
         report.failures.extend(failures);
     }

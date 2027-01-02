@@ -938,12 +938,9 @@ impl Session {
         Ok(ds)
     }
 
-    /// Returns when the latest sync run finished, if any.
+    /// Returns when the latest sync that fetched data finished, if any.
     pub fn last_synced_at(&self) -> Result<Option<Timestamp>> {
-        Ok(self
-            .store
-            .last_sync_run(&self.subject.login)?
-            .and_then(|r| r.finished_at))
+        Ok(self.store.last_data_sync_at(&self.subject.login)?)
     }
 }
 

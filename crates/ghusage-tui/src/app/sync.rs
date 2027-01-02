@@ -37,12 +37,17 @@ impl App {
                     self.sync.running = true;
                     self.sync.progress = Some(p);
                 }
+                SyncMsg::Unreachable => {
+                    self.replace_not_fetched(NotFetchedReason::Unreachable);
+                }
                 SyncMsg::RateLimit(r) => self.sync.rate_limit = Some(r),
                 SyncMsg::Finished {
                     complete,
                     failures,
                     summary,
+                    not_fetched,
                 } => {
+                    self.not_fetched = not_fetched;
                     self.sync.running = false;
                     self.sync.progress = None;
                     self.sync.last_complete = Some(complete);
@@ -55,9 +60,19 @@ impl App {
                     self.sync.running = false;
                     self.sync.progress = None;
                     self.sync.last_error = Some(e);
+                    if self.not_fetched == Some(NotFetchedReason::SyncPending) {
+                        self.not_fetched = Some(NotFetchedReason::SyncFailed);
+                    }
                 }
             }
         }
+
+    /// Keeps `None`: a later failure does not undo what was fetched.
+    const fn replace_not_fetched(&mut self, reason: NotFetchedReason) {
+        if self.not_fetched.is_some() {
+            self.not_fetched = Some(reason);
+        }
+    }
 
         /// The clock used for relative ranges.
     pub fn now(&self) -> Timestamp {

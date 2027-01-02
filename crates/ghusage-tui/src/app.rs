@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
+use ghusage_app::freshness::NotFetchedReason;
 use ghusage_app::report::{IssueReport, PrReport, QueryContext, Report, ReportKind};
 use ghusage_core::coverage::CoverageStatus;
 use ghusage_core::metrics::{
@@ -660,6 +661,9 @@ pub struct App {
     pub zone: Zone,
     /// Whether UI actions may start background synchronization.
     pub background_sync: bool,
+    /// Why what is shown was not fetched from GitHub; `None` once a
+    /// background sync fetched it.
+    pub not_fetched: Option<NotFetchedReason>,
 
     /// Currently visible screen.
     pub screen: Screen,

@@ -48,6 +48,7 @@ All period reports (`overview`, `daily`, `weekly`, `monthly`, `yearly`, `repos`,
 | `granularity` | string | `day`, `week`, `month` or `year`. Present only for `daily`, `weekly`, `monthly`, `yearly` |
 | `coverage` | array of [CoverageSummary](#coveragesummary) | One entry per data kind |
 | `synced_at` | timestamp or `null` | When the last sync of this account finished |
+| `not_fetched_from_github` | [NotFetched](#notfetched) or `null` | Set when this result was produced without getting data from GitHub; `null` when the command synced. Also in `pr` and `commit` output |
 | `private_repositories_redacted` | boolean | `true` when private names were hidden (JSON/CSV without `--include-private`) |
 
 Command-specific fields:
@@ -304,6 +305,17 @@ message.
 | `coverage` | Coverage status of this pull request's data |
 | `synced_at` | When the pull request was last fetched |
 | `private_repositories_redacted` | As in reports |
+
+### NotFetched
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `reason` | string | `offline`, `recently_synced` (within `--max-age`), `already_synced`, `already_cached`, `no_consent`, `account_refused`, `large_sync_refused`, `unreachable`, `sync_failed` or `sync_pending` |
+| `last_synced_at` | timestamp | When the data was last synced; left out when it never was |
+
+Table and Markdown output print the same fact as a line:
+`Not fetched from GitHub! (--offline; last sync: 2026-01-02 09:30)`.
+CSV output is unchanged.
 
 ### TimelineEntry
 

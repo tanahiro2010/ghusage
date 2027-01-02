@@ -26,6 +26,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use ghusage_app::AppError;
+use ghusage_app::freshness::NotFetchedReason;
 use ghusage_app::session::{Session, SessionConfig};
 use ghusage_core::metrics::Filter;
 use ghusage_core::time::{Period, Zone};
@@ -50,6 +51,8 @@ pub struct TuiOptions {
     pub session: SessionConfig,
     /// Fill missing data from GitHub in the background.
     pub background_sync: bool,
+    /// Why there is no background sync, when it is not `--offline`.
+    pub not_fetched: Option<NotFetchedReason>,
     /// Maximum concurrent background API requests.
     pub concurrency: usize,
     /// Which commit date counts for daily totals and period membership.
@@ -105,6 +108,7 @@ fn run_here(opts: TuiOptions) -> Result<(), TuiError> {
         },
     )?;
     app.commit_basis = opts.commit_basis;
+    app.not_fetched = opts.not_fetched.or(app.not_fetched);
     app.prepare();
 
     term::install_panic_hook();

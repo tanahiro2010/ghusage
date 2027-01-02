@@ -36,6 +36,7 @@ fn progress_and_completion_update_the_status_bar() {
     tx.send(SyncMsg::RateLimit("core 4990/5000".into()))
         .unwrap();
     tx.send(SyncMsg::Finished {
+        not_fetched: None,
         complete: false,
         failures: vec!["P9: \u{1b}[2Jtimeline unavailable".into()],
         summary: "partial".into(),

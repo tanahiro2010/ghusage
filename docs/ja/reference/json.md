@@ -35,6 +35,7 @@ ghusage prs --format csv > prs.csv
 | `granularity` | string | `day`、`week`、`month`、`year`。`daily`、`weekly`、`monthly`、`yearly` のときだけ入ります |
 | `coverage` | [CoverageSummary](#coveragesummary) の配列 | データの種類ごとに1要素 |
 | `synced_at` | タイムスタンプまたは `null` | このアカウントの最後の同期が終わった時刻 |
+| `not_fetched_from_github` | [NotFetched](#notfetched) または `null` | GitHub からデータを取得せずにこの結果を作ったときに入ります。同期したコマンドでは `null` です。`pr` と `commit` の出力にもあります |
 | `private_repositories_redacted` | boolean | private の名前を伏せたときに `true`(`--include-private` なしの JSON/CSV) |
 
 コマンドに固有のフィールド:
@@ -268,6 +269,17 @@ ghusage prs --format csv > prs.csv
 | `coverage` | このプルリクエストのデータのカバレッジの状態 |
 | `synced_at` | プルリクエストを最後に取得した時刻 |
 | `private_repositories_redacted` | レポートと同じ |
+
+### NotFetched
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `reason` | 文字列 | `offline`、`recently_synced`(`--max-age` 以内)、`already_synced`、`already_cached`、`no_consent`、`account_refused`、`large_sync_refused`、`unreachable`、`sync_failed`、`sync_pending` |
+| `last_synced_at` | タイムスタンプ | データを最後に同期した時刻。一度も同期していなければ出力しません |
+
+表形式と Markdown の出力には、同じ内容を 1 行で表示します。
+`Not fetched from GitHub! (--offline; last sync: 2026-01-02 09:30)`
+CSV の出力は変わりません。
 
 ### TimelineEntry
 

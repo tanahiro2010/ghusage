@@ -208,7 +208,10 @@ fn status_bar_says_data_is_cached_and_shows_coverage() {
     let app = app();
     let lines = render(&app, 160, 20);
     let status = lines.last().unwrap();
-    assert!(status.contains("cached"), "{status}");
+    assert!(
+        status.contains("Not fetched from GitHub! (--offline"),
+        "{status}"
+    );
     assert!(status.contains("coverage: complete"), "{status}");
     assert!(status.contains("offline"), "{status}");
 }

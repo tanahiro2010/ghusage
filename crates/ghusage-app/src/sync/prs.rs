@@ -402,7 +402,9 @@ async fn record_pr_coverage(
             coverage: rec.clone().into_iter().collect(),
             ..Default::default()
         })?;
-        sh.report.borrow_mut().coverage.extend(rec);
+        let mut report = sh.report.borrow_mut();
+        report.stored_data |= pr_failures.is_empty();
+        report.coverage.extend(rec);
     }
     let mut report = sh.report.borrow_mut();
     report.failures.extend(pr_failures);

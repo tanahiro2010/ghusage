@@ -9,6 +9,7 @@ use ghusage_tui::{TuiError, TuiOptions, run};
 
 fn options(dir: &std::path::Path, user: Option<&str>) -> TuiOptions {
     TuiOptions {
+        not_fetched: None,
         period: period_30d(),
         zone: zone(),
         filter: Filter::default(),

@@ -36,6 +36,11 @@ impl App {
                 base_filter: cfg.filter,
                 zone: cfg.zone,
                 background_sync: cfg.background_sync,
+                not_fetched: Some(if cfg.background_sync {
+                    NotFetchedReason::SyncPending
+                } else {
+                    NotFetchedReason::Offline
+                }),
                 screen: Screen::Dashboard,
                 period: cfg.period,
                 time_range: TimeRange::Initial,
